@@ -1265,8 +1265,10 @@ mod tests {
             })),
         })
         .unwrap();
-        assert!(set.contains("preshared_key="));
-        assert!(!set.contains(&"0".repeat(64)));
+        // The fixture's public key is all zeros, so the clear marker is
+        // matched on its own line instead of across the whole document.
+        assert!(set.contains(&format!("preshared_key={}\n", "01".repeat(32))));
+        assert!(!set.contains(&format!("preshared_key={}\n", "0".repeat(64))));
         let clear = render_uapi_patch(&WireGuardDevicePatch {
             private_key: FieldUpdate::Keep,
             listen_port: FieldUpdate::Keep,
