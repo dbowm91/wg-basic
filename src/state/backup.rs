@@ -553,7 +553,7 @@ fn open_read_only(path: &Path) -> Result<rusqlite::Connection, StateError> {
     // A normal read-only open of a WAL-mode database can still create -wal and
     // -shm sidecars. Immutable mode reads only the main file and guarantees
     // inspection never changes the candidate or depends on live WAL state.
-    // Portable (M001): canonicalize macOS symlink components before NOFOLLOW.
+    // Portable: canonicalize macOS symlink components before NOFOLLOW.
     let canonical = fs::canonicalize(path).map_err(|_| StateError::DatabaseOpenFailed)?;
     let uri_path = canonical.to_string_lossy();
     let mut uri = String::from("file:");

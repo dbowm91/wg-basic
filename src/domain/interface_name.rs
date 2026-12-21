@@ -90,7 +90,7 @@ mod tests {
         }
     }
 
-    /// M001: Darwin `utunN` names satisfy the same logical bounds, but they
+    /// Darwin `utunN` names satisfy the same logical bounds, but they
     /// are ephemeral locators, never logical identity. The logical name stays
     /// `wg0` while the OS locator churns.
     #[test]

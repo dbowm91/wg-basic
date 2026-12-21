@@ -71,7 +71,7 @@ fn systemd_installation_ownership_reinstall_and_service_credentials() {
         .unwrap();
     assert!(ldd.status.success(), "{}", output_text(&ldd));
     println!(
-        "M005 lifecycle artifact/host: version={} bytes={} sha256={} kernel={} systemd={} dependencies={}",
+        "Lifecycle artifact/host: version={} bytes={} sha256={} kernel={} systemd={} dependencies={}",
         String::from_utf8_lossy(&version.stdout).trim(),
         fs::metadata(&release_candidate).unwrap().len(),
         String::from_utf8_lossy(&digest.stdout)
@@ -167,7 +167,7 @@ fn systemd_installation_ownership_reinstall_and_service_credentials() {
             .unwrap()
             .len();
     println!(
-        "M005 fresh install footprint: binary_bytes={} metadata_bytes={} installed_product_bytes={} idle_rss_kib={{serve:{},netd:{}}} install_elapsed_ms={}",
+        "Fresh install footprint: binary_bytes={} metadata_bytes={} installed_product_bytes={} idle_rss_kib={{serve:{},netd:{}}} install_elapsed_ms={}",
         binary_bytes,
         metadata_bytes,
         binary_bytes + metadata_bytes,
@@ -460,7 +460,7 @@ fn set_admin_password_as_service_user() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"M005 disposable lifecycle password\n")
+        .write_all(b"disposable lifecycle password\n")
         .unwrap();
     let result = child.wait_with_output().unwrap();
     assert!(result.status.success(), "{}", output_text(&result));

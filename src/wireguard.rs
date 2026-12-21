@@ -14,7 +14,7 @@ pub use backend::WireGuardBackend;
 #[cfg(target_os = "macos")]
 pub use darwin_backend::{HelperIdentity, ManagedRuntime, RegistryError, RuntimeRegistry};
 
-/// The production Darwin WireGuard backend (C001).
+/// The production Darwin WireGuard backend.
 ///
 /// Darwin has no kernel WireGuard interface: a managed tunnel is a supervised
 /// `wireguard-go` helper that owns one `utunN` device and serves the UAPI

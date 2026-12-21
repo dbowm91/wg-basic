@@ -1,15 +1,15 @@
-//! Darwin launchd installation, artifact provenance, and recovery (M006).
+//! Darwin launchd installation, artifact provenance, and recovery.
 //!
-//! C002 scope: service identity, constrained plist rendering, canonical
-//! paths, owner receipts, helper provenance binding, the exact filesystem and
-//! IPC layout, and transactional install/uninstall semantics — all against an
-//! explicit root so fixtures run unprivileged in temp dirs.
+//! Service identity, constrained plist rendering, canonical paths, owner
+//! receipts, helper provenance binding, the exact filesystem and IPC layout,
+//! and transactional install/uninstall semantics — all against an explicit root
+//! so fixtures run unprivileged in temp dirs.
 //!
 //! This module stays free of process execution: the bounded `launchctl`
 //! invocations live in the separate `launchd_install` module so the pure
 //! layout contract stays statically checkable.
 //!
-//! ## Service identity (C002)
+//! ## Service identity
 //!
 //! - `netd` is the only root component. It owns the typed OS mutations.
 //! - `serve` is a dedicated, unprivileged local principal. It owns SQLite and
@@ -22,7 +22,7 @@
 //! reserved UID range is refused, because a renamed or reused identity is
 //! exactly how a "least privilege" daemon silently becomes someone else's.
 //!
-//! ## Filesystem and IPC layout (C002)
+//! ## Filesystem and IPC layout
 //!
 //! - `/var/db/wg-basic` is management-owned: the dedicated service account
 //!   owns it, mode `0700`. The management daemon is never root.
@@ -72,7 +72,7 @@ pub const STATE_PATH: &str = "/var/db/wg-basic/state.db";
 pub const RUNTIME_DIR: &str = "/var/run/wg-basic";
 pub const SOCKET_PATH: &str = "/var/run/wg-basic/netd.sock";
 pub const PLIST_DIR: &str = "/Library/LaunchDaemons";
-/// Native server target triples (support floor macOS 13+, M001; Apple silicon
+/// Native server target triples (support floor macOS 13+; Apple silicon
 /// only per ADR-009). The installer reads the platform's own closed set, so
 /// there is exactly one place where the supported target set is written down.
 pub const DARWIN_TARGETS: &[&str] = crate::platform::darwin::SUPPORTED_TARGETS;
@@ -742,7 +742,7 @@ pub fn installed_status(root: &Path) -> InstalledStatus {
 /// secret-bearing state dir + receipt for reinstall. Refuses when
 /// verification fails (modified/foreign content is never deleted by guess).
 /// Firewall detach + helper teardown ordering is enforced by the caller
-/// (M005 order) before this runs; global/foreign state is never touched.
+/// before this runs; global/foreign state is never touched.
 pub fn uninstall_preserving_state(root: &Path) -> Result<(), InstallError> {
     verify_installed_root(root)?;
     for owned in [
@@ -854,8 +854,8 @@ mod tests {
 
     #[test]
     fn the_boot_time_runtime_directory_is_created_when_it_is_missing() {
-        // C006: `/var/run` is recreated at every boot on macOS, so the daemon
-        // launchd starts at boot has to create its own runtime directory.
+        // `/var/run` is recreated at every boot on macOS, so the daemon launchd
+        // starts at boot has to create its own runtime directory.
         let root = temp_root("runtime-missing");
         let runtime = root.join("run").join("wg-basic");
         assert!(!runtime.exists());
@@ -881,8 +881,8 @@ mod tests {
 
     #[test]
     fn the_boot_time_runtime_directory_never_adopts_a_foreign_path() {
-        // C006: only a missing directory is created. A directory that is
-        // already there is left exactly as it is, and a symlink in its place
+        // Only a missing directory is created. A directory that is already there
+        // is left exactly as it is, and a symlink in its place
         // is refused rather than followed.
         let root = temp_root("runtime-foreign");
         let runtime = root.join("wg-basic");

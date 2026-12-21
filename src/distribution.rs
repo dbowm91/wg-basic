@@ -750,9 +750,7 @@ pub fn install_local(candidate: &Path) -> Result<(), String> {
         .as_ref()
         .is_some_and(|receipt| receipt.version != version)
     {
-        return Err(
-            "M002 supports exact-version repair only; version changes require the updater".into(),
-        );
+        return Err("Exact-version repair only; version changes require the updater".into());
     }
     let binary_sha256 = sha256(&fs::read(&candidate).map_err(|_| "candidate cannot be read")?);
     // An existing destination is replaceable only after the receipt and the

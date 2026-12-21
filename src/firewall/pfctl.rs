@@ -1,4 +1,4 @@
-//! Scoped observation and application of the host's packet filter (C003, C004).
+//! Scoped observation and application of the host's packet filter.
 //!
 //! This module is the only place in the product that asks the host's packet
 //! filter what it enforces, and the only place that writes to it. Its write

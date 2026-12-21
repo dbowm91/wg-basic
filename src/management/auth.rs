@@ -7,7 +7,7 @@
 //! an accident: it is what makes an offline attack against a stolen verifier
 //! expensive. It is also far too expensive to run on a Tokio worker thread, and
 //! unbounded concurrent verification is exactly the CPU/latency denial of
-//! service the roadmap warns about.
+//! service.
 //!
 //! So authentication is reached only through the bounded worker queue, like
 //! every other management operation. That is not an incidental consequence of
@@ -84,7 +84,7 @@ impl IssuedSession {
 /// What an operator may learn about the local administrator.
 ///
 /// Deliberately has no field for a verifier, a token, or a password, so this can
-/// be printed by the CLI and, in M003, returned by an endpoint.
+/// be printed by the CLI.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdminStatus {
     /// The principal's stable identity.
@@ -117,7 +117,7 @@ pub fn set_password_at(
     let auth = AuthService::new(&store);
     auth.set_password(username, password)?;
     // Re-read through the same safe projection the HTTP surface will use, so
-    // the CLI and M003 cannot report different things.
+    // the CLI and HTTP surface report the same view.
     auth.status()?.ok_or(AuthError::NoPrincipal)
 }
 
@@ -151,7 +151,6 @@ fn open_or_initialize(
     }
 }
 
-/// The measured Argon2id cost, for M003 throttling and CI evidence.
 #[derive(Clone, Copy, Debug)]
 pub struct VerificationCost {
     /// The wall-clock cost of one *verification*, which is what a login pays.
@@ -225,9 +224,8 @@ impl<'a> AuthService<'a> {
                     .ok_or(AuthError::NoPrincipal)
             }
             None => {
-                // Phase 7 supports one local administrator. Refusing a second
-                // distinct username keeps "who can log in" a single answer rather
-                // than a list an operator has to audit.
+                // Refusing a second distinct username keeps "who can log in" a single
+                // answer rather than a list an operator has to audit.
                 if self.store.principal_count().map_err(map_store_error)? > 0 {
                     return Err(AuthError::PrincipalExists);
                 }
@@ -352,9 +350,6 @@ impl<'a> AuthService<'a> {
         if count == 0 {
             return Ok(None);
         }
-        // Phase 7 provisions exactly one principal, so the first row is the
-        // administrator. Looking it up by username rather than "any row" keeps
-        // that explicit instead of relying on insertion order.
         let principal = self
             .store
             .principals()
@@ -375,8 +370,7 @@ impl<'a> AuthService<'a> {
     /// Measures one Argon2id hash and one verification.
     ///
     /// Both are reported because they are two different budgets: a login pays
-    /// the verify, and a password reset pays the hash. M003's throttling has to
-    /// size itself against the larger of the two.
+    /// the verify, and a password reset pays the hash.
     pub fn measure_verification(&self, password: &str) -> Result<VerificationCost, AuthError> {
         let hash_started = SystemTime::now();
         let verifier =
@@ -706,14 +700,14 @@ mod tests {
     }
 
     #[test]
-    fn a_second_distinct_username_is_refused_in_phase_7() {
+    fn a_second_distinct_username_is_refused() {
         let (_dir, store) = store();
         let auth = AuthService::new(&store);
         auth.set_password("admin", PASSWORD).unwrap();
         assert_eq!(
             auth.set_password("someone-else", PASSWORD).err(),
             Some(AuthError::PrincipalExists),
-            "Phase 7 operates exactly one local administrator"
+            "the product operates exactly one local administrator"
         );
     }
 
@@ -851,8 +845,8 @@ mod tests {
         // while a wrong password took ~300 ms. That gap *is* the username oracle,
         // and it is larger than anything a response body could leak. The
         // assertion is that the two refusals are within the same order of
-        // magnitude, not that they are bit-identical: the plan explicitly does
-        // not claim constant-time HTTP behaviour.
+        // magnitude, not that they are bit-identical: the product does not
+        // claim constant-time HTTP behaviour.
         let (_dir, store) = store();
         let auth = AuthService::new(&store);
         auth.set_password("admin", PASSWORD).unwrap();

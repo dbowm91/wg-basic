@@ -6,9 +6,8 @@
 //! A loopback listener is reachable by any process on the host and, through a
 //! browser, by any page the operator visits — that is DNS rebinding. The
 //! request's `Host` header is attacker-controlled in exactly that scenario, so
-//! "the listener is loopback" is not evidence of who is asking. The plan is
-//! explicit about this: trust must not be derived from `Host` merely because the
-//! socket is loopback.
+//! "the listener is loopback" is not evidence of who is asking: trust must not
+//! be derived from `Host` merely because the socket is loopback.
 //!
 //! So the operator states an allowed host set and, separately, a canonical
 //! external origin. Everything else follows from those two facts.
@@ -20,17 +19,17 @@
 //! | Loopback HTTP (default) | `127.0.0.1:8000` | `http://127.0.0.1:8000` | host-only, **not** `Secure` |
 //! | Loopback + HTTPS proxy | `127.0.0.1:8000` | `https://vpn.example.com` | `__Host-` prefix, `Secure` |
 //! | Explicit non-loopback | `0.0.0.0:8000` | stated explicitly | as per origin scheme |
-//! | TLS terminator on the listener | n/a in Phase 7 | — | — |
+//! | TLS terminator on the listener | not implemented | — | — |
 //!
 //! Direct TLS is explicitly not implemented. An HTTPS canonical origin means a
 //! reverse proxy terminates TLS in front of a loopback listener.
 //!
 //! # Non-loopback requires acknowledgement
 //!
-//! Binding off-host serves the management surface to the network. Phase 7 has no
-//! TLS of its own, so that is only acceptable behind a proxy the operator has
-//! configured — which is why it needs an explicit acknowledgement flag rather
-//! than being merely permitted.
+//! Binding off-host serves the management surface to the network. This service
+//! does not terminate TLS, so an off-host bind is only acceptable behind a proxy
+//! the operator has configured — which is why it needs an explicit acknowledgement
+//! flag rather than being merely permitted.
 
 use std::{fmt, net::IpAddr};
 
@@ -101,7 +100,7 @@ pub struct CanonicalOrigin {
 pub enum OriginScheme {
     /// Plain HTTP. Only ever correct on loopback without a proxy.
     Http,
-    /// HTTPS. Either terminated by a reverse proxy in Phase 7.
+    /// HTTPS, terminated by a reverse proxy.
     Https,
 }
 
@@ -683,7 +682,7 @@ mod tests {
         );
 
         // An acknowledged plaintext origin is the operator saying "I know", and
-        // is the only off-host profile Phase 7 permits.
+        // is the only off-host profile this service permits.
         let ok =
             OriginPolicy::acknowledged_off_host(routable, "http://vpn.example.com:8000").unwrap();
         assert!(ok.exposure.is_off_host());

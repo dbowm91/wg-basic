@@ -8,11 +8,11 @@
 //! # Module boundaries
 //!
 //! Each concern below is owned by exactly one module, and the layering is
-//! one-directional so a future surface cannot reach sideways into internals:
+//! one-directional so a surface cannot reach sideways into internals:
 //!
 //! - [`health`] owns the safe, non-secret health projection and how a recorded
 //!   convergence state is derived. It is the only module that describes what an
-//!   operator would see, so the Phase 7 surface has one subject to bind to.
+//!   operator would see.
 //! - [`error`] owns the failure taxonomy and the one rule that maps a failure
 //!   onto a retry decision. Retry policy is not spread across call sites.
 //! - [`coordinator`] owns the bounded single-slot coalescing rule: when writes

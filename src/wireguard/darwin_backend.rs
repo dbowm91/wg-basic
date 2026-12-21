@@ -1,4 +1,4 @@
-//! The production Darwin WireGuard backend (C001).
+//! The production Darwin WireGuard backend.
 //!
 //! Darwin has no kernel WireGuard interface. A managed tunnel is a supervised
 //! `wireguard-go` helper that owns one kernel-assigned `utunN` device and

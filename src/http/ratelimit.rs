@@ -2,7 +2,7 @@
 //!
 //! # This runs *before* Argon2, and that ordering is the whole point
 //!
-//! Measured at ~300 ms per verification and 19 MiB (M002 closure), one worker
+//! Measured at ~300 ms per verification and 19 MiB, one worker
 //! thread can service roughly sixteen verifications inside the five-second reply
 //! deadline. Everything beyond that is already a `503`. A limiter placed *after*
 //! hashing would therefore let an attacker spend 300 ms of the appliance's CPU

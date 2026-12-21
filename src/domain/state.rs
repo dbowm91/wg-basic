@@ -39,7 +39,7 @@ pub struct DesiredInterface {
     pub id: InterfaceId,
     pub name: InterfaceName,
     /// Whether wg-basic claims this link. Destructive reconciliation requires
-    /// `Managed` plus a durable owner tag supplied by a later milestone.
+    /// `Managed` plus a durable owner tag.
     pub ownership: OwnershipDeclaration,
     pub lifecycle: LinkLifecycle,
     /// Required for a present link and omitted for an absent link.

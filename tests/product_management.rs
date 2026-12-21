@@ -1,8 +1,8 @@
 #![cfg(unix)]
-//! Phase 8 M001 product-management evidence.
+//! Product-management evidence.
 //!
 //! These cases qualify the product layer with no HTTP surface present at all,
-//! which is the point of M001: setup, allocation, enable/disable, delete, audit
+//! which is the point: setup, allocation, enable/disable, delete, audit
 //! atomicity, and committed-vs-enforced receipts are correct before any route
 //! can reach them.
 //!
@@ -522,7 +522,7 @@ fn create_generates_a_key_allocates_the_next_address_and_returns_no_secret() {
     assert!(client.settings.enabled.is_enabled());
     assert_eq!(client.public_key.expose().len(), 44);
 
-    // The private key exists in durable state -- for M003's explicit export --
+    // The private key exists in durable state -- for the explicit export --
     // and the returned projection has no field that could carry it.
     let desired = store.load().unwrap();
     let peer = &desired.state.interfaces[0].peers[0];

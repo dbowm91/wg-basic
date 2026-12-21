@@ -1,7 +1,7 @@
 #![cfg(unix)]
-//! Phase 7 M003 qualification: the authenticated HTTP perimeter.
+//! The authenticated HTTP perimeter.
 //!
-//! M003's central claims are about *ordering* and *absence*:
+//! The central claims are about *ordering* and *absence*:
 //!
 //! * a foreign `Host` is refused **before** routing, so it cannot have a side
 //!   effect on any route;
@@ -329,9 +329,9 @@ fn a_login_must_be_json_and_a_simple_form_is_never_accepted() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn limiter_before_hashing() {
-    // The ordering claim. Argon2id costs ~300 ms and 19 MiB per verification
-    // (M002 closure), so a limiter applied after the hash would let an attacker
-    // spend the appliance's CPU on every request before anything refused it.
+    // The ordering claim. Argon2id costs ~300 ms and 19 MiB per verification,
+    // so a limiter applied after the hash would let an attacker spend the
+    // appliance's CPU on every request before anything refused it.
     //
     // This is proven by timing, not by inspection: a spent limiter must refuse
     // faster than a single Argon2 verification takes, and it must refuse the

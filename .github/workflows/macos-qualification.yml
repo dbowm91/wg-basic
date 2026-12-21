@@ -65,7 +65,7 @@ jobs:
         run: |
           cargo build --locked --bin wg-basic
           cargo test --locked --no-run --test wireguard_darwin_live
-      - name: Qualify M003/M004/M005/M006 live fixtures as root (disposable host)
+      - name: Qualify the macOS live fixtures as root (disposable host)
         run: |
           test_binary=$(find "$PWD/target/debug/deps" -maxdepth 1 -name 'wireguard_darwin_live-*' ! -name '*.*' | head -1)
           echo "live test binary: $test_binary"

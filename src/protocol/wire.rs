@@ -50,11 +50,11 @@ pub enum RequestOperation {
         wireguard_interface: InterfaceName,
         policy: Option<DesiredNetworkPolicy>,
     },
-    /// Generation-aware aggregate plan. This is the canonical Phase 6 path.
+    /// Generation-aware aggregate plan.
     PlanInstallationNetworkIntent {
         intent: InstallationNetworkIntent,
     },
-    /// Generation-aware aggregate apply. This is the canonical Phase 6 path.
+    /// Generation-aware aggregate apply.
     ApplyInstallationNetworkIntent {
         intent: InstallationNetworkIntent,
     },
@@ -91,11 +91,10 @@ pub enum ResponseBody {
     InstallationNetworkApplied(InstallationNetworkApplyBody),
 }
 
-/// Per-layer plan carried over the wire.
-///
-/// Deliberately a subset of the internal plan: interface and firewall layer
-/// summaries plus the ordering hint, and nothing that would expose rendered
-/// nftables source or key material.
+/// The per-layer plan carried over the wire. Deliberately a subset of the
+/// internal plan: interface and firewall layer summaries plus the ordering
+/// hint, and nothing that would expose rendered nftables source or key
+/// material.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstallationNetworkPlanBody {
@@ -106,7 +105,6 @@ pub struct InstallationNetworkPlanBody {
     pub firewall_plan: FirewallPlanSummary,
 }
 
-/// Generation-tagged aggregate receipt.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstallationNetworkApplyBody {

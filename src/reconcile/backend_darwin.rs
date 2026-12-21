@@ -1,4 +1,4 @@
-//! The Darwin network backend for the portable reconciliation service (C001).
+//! The Darwin network backend for the portable reconciliation service.
 //!
 //! Linux mutates the host through RTNETLINK. Darwin mutates it through the
 //! audited kernel boundary in [`wg_basic_darwin_sys`]: `getifaddrs` and the

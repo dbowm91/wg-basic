@@ -1,4 +1,4 @@
-//! Phase 7 M004 §9: performance and footprint evidence, captured on the real
+//! Performance and footprint evidence, captured on the real
 //! binary.
 //!
 //! # What this file is for, and what it is not
@@ -472,7 +472,7 @@ fn kib_to_mib(kib: u64) -> f64 {
     kib as f64 / 1024.0
 }
 
-/// §9: the whole footprint and latency picture, on the real release binary.
+/// The whole footprint and latency picture, on the real release binary.
 ///
 /// Nothing here asserts a wall-clock number. What it asserts is that every figure
 /// is *finite and of a sane order*, that the answers are bounded, and that the
@@ -584,7 +584,7 @@ fn the_management_surface_meets_its_footprint_and_latency_shape() {
 
     // --- Report, in the form the closure record needs. ---
     eprintln!(
-        "\n=== Phase 7 M004 footprint and latency (release binary) ===\n\
+        "\n=== Footprint and latency (release binary) ===\n\
          samples per figure: {SAMPLES} (median)\n\
          cold readiness (spawn to first accept): {cold_readiness:?}\n\
          /healthz latency (median):              {health_latency:?}\n\
@@ -659,7 +659,7 @@ fn the_management_surface_meets_its_footprint_and_latency_shape() {
     assert!(
         login_latency >= Duration::from_millis(1),
         "a login completed in {login_latency:?}, which suggests the Argon2id \
-         parameters were weakened. Phase 7 M002 fixed m=19456 KiB, t=2, p=1 and \
+         parameters were weakened. The Argon2id policy fixed m=19456 KiB, t=2, p=1 and \
          that must not be traded for latency."
     );
 
@@ -675,7 +675,7 @@ fn the_management_surface_meets_its_footprint_and_latency_shape() {
     netd.stop();
 }
 
-/// §9: worker queue capacity is a declared number, not a guess.
+/// Worker queue capacity is a declared number, not a guess.
 #[test]
 fn the_worker_queue_capacity_is_reported_against_its_own_bound() {
     // The limiter's global burst is what makes the queue hard to fill over HTTP,

@@ -35,7 +35,7 @@ impl FirewallService {
     /// Plans the owned table for one installation identity.
     ///
     /// `installation_id` selects which installation may own `inet wg_basic`.
-    /// A table carrying another installation's marker, or the historical M005
+    /// A table carrying another installation's marker, or the legacy
     /// product-only marker, is a conflict and is never adopted.
     pub fn plan(
         &self,

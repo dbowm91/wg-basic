@@ -1,5 +1,5 @@
 #![cfg(unix)]
-//! Phase 7 M004 §7: abuse and resource qualification.
+//! Abuse and resource qualification.
 //!
 //! # What "bounded" has to mean here
 //!
@@ -364,7 +364,7 @@ fn concurrently<T: Send>(count: usize, body: impl Fn(usize) -> T + Sync) -> Vec<
 // Worker queue saturation
 // ---------------------------------------------------------------------------
 
-/// §7: the worker queue is bounded and refuses rather than queueing.
+/// The worker queue is bounded and refuses rather than queueing.
 ///
 /// `Authenticate` is the only command that holds the worker thread for a
 /// measurable time (one Argon2id verification), so it is the only way to fill the
@@ -498,7 +498,7 @@ async fn the_worker_queue_is_bounded_and_refuses_rather_than_queueing() {
     drop(store);
 }
 
-/// §7: overload is reported as saturation, never as a wrong credential.
+/// Overload is reported as saturation, never as a wrong credential.
 ///
 /// The two must be distinguishable to *this* caller — the surface collapses them
 /// into one HTTP answer — but not to the worker, because the caller of the
@@ -549,7 +549,7 @@ async fn worker_overload_is_never_reported_as_a_credential_refusal() {
 // HTTP connection and in-flight saturation
 // ---------------------------------------------------------------------------
 
-/// §7: more concurrent connections than the limit still get bounded answers.
+/// More concurrent connections than the limit still get bounded answers.
 ///
 /// The excess connections are closed rather than parked, and the ones that are
 /// served are served normally. The assertion is on the *set* of outcomes: no
@@ -619,7 +619,7 @@ async fn more_connections_than_the_limit_are_answered_or_closed_never_queued() {
     harness.stop().await;
 }
 
-/// §7: the in-flight request ceiling does not become an unbounded wait.
+/// The in-flight request ceiling does not become an unbounded wait.
 ///
 /// Driven with requests that each hold a handler for a measurable time, so the
 /// ceiling is actually approached rather than merely configured.
@@ -695,7 +695,7 @@ async fn the_in_flight_ceiling_holds_under_a_slow_client_flood() {
 // Body bounds
 // ---------------------------------------------------------------------------
 
-/// §7: an oversized login body is refused before any credential work happens.
+/// An oversized login body is refused before any credential work happens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_oversized_login_body_is_refused_with_a_bounded_answer() {
     let scratch = Scratch::new();
@@ -735,7 +735,7 @@ async fn an_oversized_login_body_is_refused_with_a_bounded_answer() {
 // Login throttling
 // ---------------------------------------------------------------------------
 
-/// §7: repeated logins are throttled, and every refusal carries a way back.
+/// Repeated logins are throttled, and every refusal carries a way back.
 ///
 /// The important half is the second assertion: a throttled caller must be able to
 /// act on the answer, or the limiter is indistinguishable from an outage.
@@ -784,7 +784,7 @@ async fn repeated_logins_are_throttled_with_a_usable_retry_after() {
     harness.stop().await;
 }
 
-/// §7: the limiter is consulted before the credential check, so a flood of
+/// The limiter is consulted before the credential check, so a flood of
 /// *wrong* passwords costs one verification rather than one per attempt.
 ///
 /// This is the resource claim with teeth: if the limiter ran after the hash, a
@@ -841,7 +841,7 @@ async fn a_login_flood_costs_far_less_cpu_than_one_verification_per_attempt() {
 // Slow / stalled clients
 // ---------------------------------------------------------------------------
 
-/// §7: a client that never finishes its headers is dropped, not waited on.
+/// A client that never finishes its headers is dropped, not waited on.
 ///
 /// The test blocks on a read with its own deadline and asserts the *server* is
 /// the one that closed. A regression that removed the header read timeout would
@@ -881,7 +881,7 @@ async fn a_stalled_request_head_is_dropped_at_the_header_timeout() {
     harness.stop().await;
 }
 
-/// §7: a client that finishes its headers and then stalls on the body is dropped.
+/// A client that finishes its headers and then stalls on the body is dropped.
 ///
 /// Distinct from the header case: the body has its own deadline, so removing
 /// *that* bound is a separate regression from removing the header one.
@@ -923,7 +923,7 @@ async fn a_stalled_request_body_is_dropped_at_the_body_timeout() {
     harness.stop().await;
 }
 
-/// §7: a handler that never answers still produces a response.
+/// A handler that never answers still produces a response.
 ///
 /// The handler bound is what stops one slow request from holding a slot forever.
 /// To exercise it the worker has to be genuinely slow, which is exactly what one
@@ -959,7 +959,7 @@ async fn a_slow_handler_still_answers_within_the_handler_timeout() {
 // Shutdown
 // ---------------------------------------------------------------------------
 
-/// §7: shutdown with a request in flight drains it and still exits.
+/// Shutdown with a request in flight drains it and still exits.
 ///
 /// The request is a real login, so the worker is genuinely mid-verification when
 /// the shutdown arrives. Either outcome is acceptable — the in-flight request is
@@ -1078,7 +1078,7 @@ enum Outcome {
 // Expired session cleanup
 // ---------------------------------------------------------------------------
 
-/// §7: expired sessions are removed rather than accumulating.
+/// Expired sessions are removed rather than accumulating.
 ///
 /// Bounded cleanup matters for the same reason the limiter's peer map does: an
 /// appliance that is logged into and abandoned repeatedly would otherwise grow

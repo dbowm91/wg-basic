@@ -36,8 +36,8 @@
 //!
 //! `/healthz` therefore cannot be widened by editing [`Readiness`] — adding a
 //! reason changes what the operator log says and nothing about what an
-//! unauthenticated caller receives. That is the M003 carry-forward: the public
-//! contract is `ok` or `degraded`, full stop.
+//! unauthenticated caller receives. The public contract is `ok` or `degraded`,
+//! full stop.
 
 use crate::management::{ManagementHealth, StartupReconcile};
 
@@ -347,8 +347,8 @@ mod tests {
 
     #[test]
     fn the_public_projection_is_exactly_two_tokens() {
-        // The M003 carry-forward, asserted: whatever the reason, an anonymous
-        // caller sees `ok` or `degraded` and nothing else.
+        // Whatever the reason, an anonymous caller sees `ok` or `degraded` and
+        // nothing else.
         let mut states = vec![Readiness::Ready];
         for dependency in [
             Dependency::Database,

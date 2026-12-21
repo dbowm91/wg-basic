@@ -58,12 +58,13 @@ Linux job without any local gate failing. The feature variant does type-check
 them. Run it for any change to a shared model, type, or public API. It is a
 compilation check, not a substitute for the rootful suites.
 
-## macOS (Darwin) portability workflow (M001)
+## macOS (Darwin) portability workflow
 
 The portable control-plane, product, authentication, state, and HTTP layers
-compile and test natively on Apple Silicon. Linux remains canonical;
-a Darwin compile is not a working VPN server (no `utun`, PF, or
-launchd support until M003–M006; Darwin `netd` IPC landed in M002 — see below).
+compile and test natively on Apple Silicon. Linux remains canonical: the
+Darwin privileged service, the launchd deployment, and the `utun`/PF backends
+are exercised by the hosted live qualification on disposable runners, never by
+a development host — see below.
 
 Apple silicon is the only Darwin target for this line (ADR-009). The installer
 refuses every other triple with an actionable error, so an Intel Mac is not an
@@ -77,12 +78,11 @@ cargo test --locked
 cargo test --locked -p wg-basic-darwin-sys
 ```
 
-Darwin `serve`/`admin`/`state`/`health`/`doctor` run against an intentionally
-unsupported host backend: startup reconciliation reports backend-unavailable
-degradation, `doctor` reports `netd` unknown, and `netd`/`system`/`update`
-refuse with an actionable unsupported error rather than converging. Requires
-Xcode Command Line Tools (SDK 26.5 used for M001); without an SDK the Darwin
-target check fails intentionally instead of silently skipping.
+Darwin `serve`/`admin`/`state`/`health`/`doctor` are the same roles Linux
+serves, and `netd` and `system` install the Darwin deployment. `update`
+refuses with an actionable unsupported error: there is no Darwin release target
+or trust root. Requires Xcode Command Line Tools (SDK 26.5); without an SDK the
+Darwin target check fails intentionally instead of silently skipping.
 
 ```sh
 install -d -m 700 /tmp/wg-basic-runtime
@@ -101,7 +101,7 @@ Darwin `netd` serves the same narrow authorized UDS protocol as Linux, with
 `getpeereid(3)` peer credentials checked on every connection. Default policy
 is the current user only with no root bypass; pass `--allow-uid` explicitly
 for the management-service UID. Run both processes manually with documented
-identities (launchd service identities land in M006):
+identities (the launchd deployment defines them below):
 
 ```sh
 install -d -m 700 /tmp/wg-basic-runtime
@@ -112,8 +112,8 @@ In another terminal, `serve` reaches it only over the authorized socket, and
 `doctor --json` reports the Darwin capability snapshot (no Linux `CapEff`,
 Linux backends `unavailable`; helper/PF/launchd live behavior is qualified
 on disposable hosted runners, never on a development host — see below).
-Network operations beyond `ping`/`inspect_capabilities` return
-`UnsupportedBackend` until their milestone backends land.
+The typed operation set is the one Linux serves; the Darwin backends
+implement it.
 
 ## macOS hosted live qualification (M003–M006)
 
@@ -367,8 +367,8 @@ The gateway mode's qualification is separate work. It needs the
 administrator's attachment and a PF enabled by the administrator, not by the
 product — see the
 [operations runbook](operations-runbook.md#internet-eit-gateway-on-macos). The
-gateway's packet evidence is C004's own and is **not finished**; nothing here
-claims it.
+gateway's packet evidence comes from a controlled host carrying real traffic; a
+development host cannot produce it and nothing here claims it.
 
 ## Local netd
 

@@ -1,5 +1,5 @@
 #![cfg(unix)]
-//! M003–M006 Darwin privileged live qualification (disposable hosts only).
+//! Darwin privileged live qualification (disposable hosts only).
 //!
 //! These tests run **only** on ephemeral GitHub-hosted macOS runners with
 //! explicit opt-in (`WGB_DARWIN_LIVE=1`) as root. They are `#[ignore]`d by
@@ -13,35 +13,35 @@
 //! - every privileged fixture tears down to the pre-test interface inventory.
 //!
 //! What each test proves (and stops at):
-//! - `live_loopback_handshake_and_traffic` (M003): pinned-helper spawn via
+//! - `live_loopback_handshake_and_traffic`: pinned-helper spawn via
 //!   our fixed-argv supervisor, real `utun` delta mapping, live ownership
 //!   proof (+ foreign non-interference), typed UAPI set/get, loopback
 //!   handshake, tunnel ping, counters, kill/restart with renumber tolerance.
-//! - `live_route_inventory_preserved` (M004): address alias add/remove on a
+//! - `live_route_inventory_preserved`: address alias add/remove on a
 //!   live `utun`, real observation through the pure `plan_darwin`
 //!   (converged no-op, exact-identity removal, global-takeover refusal),
 //!   default-route + inventory preservation.
-//! - `live_pf_inventory_and_anchor_cycle` (M005): privileged PF inventory,
+//! - `live_pf_inventory_and_anchor_cycle`: privileged PF inventory,
 //!   read-only forwarding facts, rendered anchor parse check, dedicated
 //!   anchor load/verify/flush with explicit non-attachment recorded.
 //!   Forwarded/NAT traffic stays **unqualified** (advanced-admin-only).
-//! - `live_forwarding_and_unattached_anchor_probe` (M005): forwarding/PF
+//! - `live_forwarding_and_unattached_anchor_probe`: forwarding/PF
 //!   cycle with restore, anchor provably unattached even while PF runs, no
 //!   false convergence without attachment, and the platform's main-ruleset
 //!   guard recorded. Effective NAT traffic stays **unqualified**.
-//! - `live_launchd_bootstrap_cycle` (M006): rendered plist lint, system-domain
+//! - `live_launchd_bootstrap_cycle`: rendered plist lint, system-domain
 //!   bootstrap/print/bootout of the real `netd` binary, KeepAlive
 //!   re-supervision, DB-free state-dir preservation, and a reinstall cycle.
 //!   Reboot stays unqualified (hosted runners cannot reboot).
-//! - `live_c001_production_backend_owns_and_configures_a_managed_tunnel` (C001):
+//! - `live_c001_production_backend_owns_and_configures_a_managed_tunnel`:
 //!   the production backend's ownership contract — registry receipt, joint
 //!   ownership proof, production observe, reader restart, and a teardown that
 //!   leaves no device, socket, or receipt behind.
-//! - `live_c002_management_daemon_runs_unprivileged` (C002): the management
+//! - `live_c002_management_daemon_runs_unprivileged`: the management
 //!   daemon runs as the unprivileged `_wg-basic-serve` principal, the
 //!   privileged daemon runs as root, and the privileged socket is not readable
 //!   by anyone else.
-//! - `live_c001_darwin_backend_converges_a_product_shaped_desired_state` (C001):
+//! - `live_c001_darwin_backend_converges_a_product_shaped_desired_state`:
 //!   the Darwin backend converges a product-shaped desired state and the
 //!   managed device is observed with its addresses and routes.
 //!
@@ -76,7 +76,7 @@ use wg_basic::wireguard::darwin as wg_darwin;
 mod darwin_live_common;
 use darwin_live_common::*;
 
-/// M003 live: two pinned helpers peer over loopback, handshake, pass tunnel
+/// Two pinned helpers peer over loopback, handshake, pass tunnel
 /// traffic, survive kill/restart with renumber tolerance.
 #[test]
 #[ignore = "needs WGB_DARWIN_LIVE=1 as root on a disposable macOS host"]
@@ -390,7 +390,7 @@ fn live_loopback_handshake_and_traffic() {
     evidence.write();
 }
 
-/// M004 live: address alias add/remove on a real `utun`, real observation
+/// Address alias add/remove on a real `utun`, real observation
 /// through the pure planner, and default-route/inventory preservation.
 #[test]
 #[ignore = "needs WGB_DARWIN_LIVE=1 as root on a disposable macOS host"]
@@ -589,7 +589,7 @@ fn xml_escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// M005 live mechanics: privileged PF inventory, read-only forwarding facts,
+/// Live mechanics: privileged PF inventory, read-only forwarding facts,
 /// rendered-anchor parse check, and a dedicated anchor load/verify/flush
 /// cycle that stays explicitly unattached (no parent invocation, no `pfctl
 /// -e`, no forwarding change). Forwarded/NAT traffic stays unqualified.
@@ -666,7 +666,7 @@ fn live_pf_inventory_and_anchor_cycle() {
         "loaded anchor must list our tunnel rule"
     );
 
-    // C007: the attachment verifier is per rule class and token-exact, so the
+    // The attachment verifier is per rule class and token-exact, so the
     // fixture proves it against real `pfctl` output in both directions.
     //
     // Control A (negative): the main ruleset does not invoke the managed
@@ -875,7 +875,7 @@ fn echo_answers_cleanly(evidence: &mut Evidence, target: &str, attempts: usize) 
     false
 }
 
-/// M005 live platform proof: the forwarding toggle cycles and restores,
+/// Live platform proof: the forwarding toggle cycles and restores,
 /// PF enables/disables, the dedicated anchor stays provably unattached
 /// even while PF is enabled, and tunnel traffic without attachment
 /// provably fails (no false convergence). The main-ruleset replacement the
@@ -1187,7 +1187,7 @@ fn live_forwarding_and_unattached_anchor_probe() {
     evidence.write();
 }
 
-/// M006 live: rendered plist lint, system-domain bootstrap/print/bootout of
+/// Live: rendered plist lint, system-domain bootstrap/print/bootout of
 /// the real `netd` binary, KeepAlive re-supervision, and DB-free state
 /// preservation. Reboot/reinstall stay unqualified.
 #[test]
@@ -1201,7 +1201,7 @@ fn live_launchd_bootstrap_cycle() {
         "binary path must be absolute"
     );
 
-    // C002: the deployment layout is fixed. The live cycle installs the
+    // The deployment layout is fixed. The live cycle installs the
     // canonical layout instead of synthesising a private one, so the plists,
     // the binary, the helper, and the socket are exactly what an operator
     // would get from `system install`.
@@ -1385,7 +1385,7 @@ fn live_launchd_bootstrap_cycle() {
     evidence.write();
 }
 
-/// C001 live: the production Darwin path end to end.
+/// The production Darwin path end to end.
 ///
 /// The managed-runtime registry records the durable ownership claim, the
 /// backend re-proves it against the live host, the device is configured and
@@ -1532,7 +1532,7 @@ fn live_c001_production_backend_owns_and_configures_a_managed_tunnel() {
     evidence.write();
 }
 
-/// C002 live: the management daemon really runs unprivileged.
+/// The management daemon really runs unprivileged.
 ///
 /// The plist text is not the proof. This cycle preprovisiones a disposable
 /// management account, installs the canonical layout, bootstraps both roles,
@@ -1740,7 +1740,7 @@ fn live_c002_management_daemon_runs_unprivileged() {
     evidence.write();
 }
 
-/// C001 live: the Darwin backend converges a product-shaped desired state.
+/// The Darwin backend converges a product-shaped desired state.
 ///
 /// The product builds this shape: one managed interface with a private key, a
 /// listen port, host addresses, and the tunnel-pool route. The portable
@@ -1886,7 +1886,7 @@ fn live_c001_darwin_backend_converges_a_product_shaped_desired_state() {
     evidence.write();
 }
 
-/// C006 limitation probe: does a launchd job that removes its own plist and
+/// Limitation probe: does a launchd job that removes its own plist and
 /// then boots itself out leave a registration behind?
 ///
 /// The controlled cold-reboot fixture removes its own plist and spawns a

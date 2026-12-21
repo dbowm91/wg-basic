@@ -1,8 +1,8 @@
 #![cfg(unix)]
-//! Loopback integration tests for the Phase 7 management HTTP surface.
+//! Loopback integration tests for the management HTTP surface.
 //!
 //! These tests speak **real HTTP/1.1 over a real TCP socket** to a real EggServe
-//! runtime. That is deliberate: the properties M001–M003 have to prove — that the
+//! runtime. That is deliberate: the properties under test — that the
 //! surface binds loopback only, that a foreign `Host` is refused before routing,
 //! that every response on the wire carries the security headers, that an unsafe
 //! method without the exact `Origin` never reaches a handler, that a logout
@@ -459,10 +459,10 @@ async fn the_lifecycle_releases_the_state_store_before_it_returns() {
 }
 
 // ---------------------------------------------------------------------------
-// M003: the authenticated perimeter, observed on the wire.
+// The authenticated perimeter, observed on the wire.
 //
 // These are the properties that only exist once the transport, the service, and
-// the worker are assembled. Each one is a claim the closure record will rest on.
+// the worker are assembled. Each one is a claim about the assembled system.
 // ---------------------------------------------------------------------------
 
 /// The header names every management response must carry.

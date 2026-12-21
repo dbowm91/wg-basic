@@ -10,7 +10,6 @@ use crate::{
     state::{AttemptDisposition, StateError},
 };
 
-/// How a management operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ManagementError {
     #[error(transparent)]

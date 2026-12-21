@@ -35,7 +35,7 @@
 //! # No stack identification
 //!
 //! Nothing here names EggServe, Rust, Hyper, or wg-basic. Combined with the
-//! absent `Server` header pinned in M001, a probe learns nothing about the stack
+//! absent `Server` header, a probe learns nothing about the stack
 //! it is attacking.
 
 use eggserve_primitives::{HeaderBlock, Response};

@@ -1,4 +1,4 @@
-//! Phase 8 rootful product evidence.
+//! Rootful product evidence.
 //!
 //! Product claims that need a real kernel are made here, against a real `netd`
 //! inside disposable network namespaces and, where applicable, through the
@@ -12,7 +12,7 @@
 //!   and a later restart converges it.
 //!
 //! The outage case keeps durable commit and kernel application as separate
-//! observable facts. The M005 fixture additionally drives setup, client
+//! observable facts. The fixture additionally drives setup, client
 //! lifecycle, exports, enrollment, telemetry, and audit through the real HTTP
 //! route pipeline.
 //!
@@ -478,10 +478,10 @@ impl Installation {
     /// Restarts the management worker too, so its startup reconcile runs against
     /// the same durable state.
     ///
-    /// This is the claim plan §7 asks for -- "restart later reconciles it" -- and
-    /// it is stronger than issuing another command, because nothing is asking
-    /// for work: the worker comes up, reads the generation that was committed
-    /// while the backend was gone, and converges it on its own.
+    /// This is the "restart later reconciles it" claim, and it is stronger than
+    /// issuing another command, because nothing is asking for work: the worker
+    /// comes up, reads the generation that was committed while the backend was
+    /// gone, and converges it on its own.
     fn restart_worker(&mut self) {
         let replacement = spawn(WorkerConfig::new(
             self.scratch.state(),
@@ -1635,7 +1635,7 @@ async fn exported_client_config_establishes_a_real_kernel_handshake() {
     assert!(!final_audit.contains("PresharedKey"));
     assert!(!final_audit.contains(token));
     eprintln!(
-        "Phase 8 product fixture measurements: setup={setup_elapsed:?}; \
+        "Product fixture measurements: setup={setup_elapsed:?}; \
          safe server/dashboard read={dashboard_read_elapsed:?}; \
          client create including reconcile={create_elapsed_including_reconcile:?}; \
          live telemetry read={telemetry_elapsed:?}; \

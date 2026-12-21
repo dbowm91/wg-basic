@@ -691,7 +691,7 @@ pub fn sh_unchecked(evidence: &mut Evidence, program: &str, args: &[&str]) -> (b
     (output.status.success(), transcript)
 }
 
-/// M005 live platform proof: the forwarding toggle cycles and restores,
+/// Live platform proof: the forwarding toggle cycles and restores,
 /// PF enables/disables, the dedicated anchor stays provably unattached
 /// even while PF is enabled, and tunnel traffic without attachment
 /// provably fails (no false convergence). The main-ruleset replacement the
@@ -762,7 +762,7 @@ impl Drop for DisposableDeployment {
     }
 }
 
-/// The tunnel the C001 product-path qualification converges.
+/// The tunnel the product-path qualification converges.
 ///
 /// A private IPv4 pool and a documentation IPv6 prefix, so nothing here
 /// collides with the host's own network and no claim is made about a routed

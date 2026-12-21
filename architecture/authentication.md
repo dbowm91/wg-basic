@@ -23,7 +23,7 @@ stored-state rules are in [the state store](state-store.md).
 There is no password reset over HTTP, no session listing, and no second
 principal. Those are deliberately absent: an unauthenticated-adjacent route that
 lists sessions would be a disclosure problem, and a second principal has no
-operator story until Phase 8 defines one.
+operator story.
 
 ## Sessions survive a restart, and honour revocation
 

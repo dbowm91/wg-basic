@@ -26,7 +26,6 @@ use std::{
     time::Duration,
 };
 
-/// The outcome of one reconcile cycle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReconcileOutcome {
     /// The generation that was applied. It may be stale relative to the store.
@@ -76,8 +75,7 @@ impl ManagementRuntime {
     /// thread in [`super::worker`]. That is the ADR-003 boundary enforced by the
     /// compiler rather than by a review comment — no other module in the crate
     /// can reach SQLite through this accessor, and the HTTP boundary cannot
-    /// reach it at all. It was public before Phase 7 M002 had any caller; with
-    /// none, public was a promise the type system did not need to make.
+    /// reach it at all.
     pub(super) fn store(&self) -> &StateStore {
         &self.store
     }
@@ -402,8 +400,8 @@ impl ManagementRuntime {
     /// Makes one fresh, read-only WireGuard device observation for the worker.
     /// HTTP never sees the protocol response or talks to netd directly.
     ///
-    /// Portable (M001): on Darwin without a netd backend the request fails
-    /// with `BackendUnavailable` via `classify_io` rather than converging.
+    /// Without a Darwin netd backend, this returns `BackendUnavailable` via
+    /// `classify_io`.
     pub fn observe_wireguard_device(
         &self,
         interface: crate::domain::InterfaceName,
@@ -685,9 +683,6 @@ fn disposition_for(body: &InstallationNetworkApplyBody) -> AttemptDisposition {
 ///
 /// Returns `None` for an installation that manages no interface, which is a
 /// normal empty state rather than an error.
-///
-/// Portable (M001): the same projection runs on Linux and Darwin; Darwin
-/// applies nothing until M004–M005.
 fn build_intent(
     installation_id: InstallationId,
     generation: DesiredGeneration,
@@ -725,9 +720,6 @@ fn build_intent(
 /// Projects a coherent read-only state snapshot into the exact typed intent
 /// sent to netd. Doctor uses this to request a plan without opening the
 /// migrating management store or applying anything.
-///
-/// Portable (M001): Darwin callers project the same typed intent but must not
-/// claim convergence; the backend reports unsupported until M004–M005.
 pub fn project_diagnostic_intent(
     installation_id: InstallationId,
     generation: DesiredGeneration,

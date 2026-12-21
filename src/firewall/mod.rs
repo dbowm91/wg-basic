@@ -7,26 +7,26 @@
 //! - [`planner`] turns an observation into a deterministic action plan
 //!   (portable, pure);
 //! - [`nft`] owns every Linux process, filesystem, and rendering boundary
-//!   (Linux only; Darwin gains its PF backend in M005, never by reusing this
-//!   module's owner-table claims);
+//!   (Linux only; the Darwin PF backend never reuses this module's owner-table
+//!   claims);
 //! - [`service`] serializes application and reports the receipt (Linux
 //!   backend);
 //! - [`pfctl`] reads the host's packet filter and applies the installation's
 //!   own anchor to it (Darwin only; scoped, never the root ruleset, never a
 //!   foreign anchor, never a global toggle);
-//! - [`service_darwin`] owns the Darwin host-only (C001), routed-LAN (C003), and
-//!   gateway (C004) contracts: it refuses any policy it cannot prove, and
+//! - [`service_darwin`] owns the Darwin host-only, routed-LAN, and gateway
+//!   contracts: it refuses any policy it cannot prove, and
 //!   writes only the installation's own anchor file and anchor.
 //!
 //! On Linux `nft` is invoked directly with internally rendered input. No caller
 //! can supply nft source, and the sole owned table is `inet wg_basic`. Do not
-//! copy these owner-table claims into PF: M005 anchors must actually be
+//! copy these owner-table claims into PF: the PF anchors must actually be
 //! reachable by parent filter/NAT rules.
 
 #[cfg(target_os = "linux")]
 mod nft;
-/// Darwin PF/NAT anchor model and advanced-admin policy (M005 policy scope;
-/// pure rendering/verification, no `pfctl` execution yet).
+/// Darwin PF/NAT anchor model and advanced-admin policy (pure rendering and
+/// verification; no `pfctl` execution).
 mod pf;
 #[cfg(target_os = "macos")]
 mod pfctl;

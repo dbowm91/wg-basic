@@ -1,12 +1,11 @@
-//! Darwin userspace WireGuard backend (M003): pinned `wireguard-go` helper,
-//! UAPI codec, supervised foreground lifecycle, and utun ownership proof.
+//! Darwin userspace WireGuard helpers: pinned `wireguard-go` provenance, the
+//! bounded UAPI text codec, and the utun ownership proof.
 //!
-//! Only the parts that are safe without privilege live here yet: helper
-//! provenance constants, fixed-argv supervision config, the bounded UAPI
-//! text codec, and the pure ownership verifier. Live `observe`/`apply`
-//! against a real `utun` stay `UnsupportedBackend` until a disposable,
-//! explicitly opted-in privileged host qualifies the handshake (M003 stop
-//! gate); no mock traffic is ever presented as a handshake.
+//! The parts that need no privilege live here: helper provenance constants,
+//! the fixed-argv supervision config, the bounded UAPI codec, and the pure
+//! ownership verifier. The live `observe`/`apply` path against a real `utun`
+//! lives in [`super::darwin_backend`], which drives the supervised helper;
+//! no mock traffic is ever presented as a handshake.
 //!
 //! Upstream facts (pinned, verified from source at the pinned revision):
 //! - argv is exactly `["<absolute-helper>", "utun"]`; the Darwin `tun`
@@ -33,7 +32,7 @@ use std::{
 
 use ipnet::IpNet;
 
-/// Pinned upstream helper provenance (M003).
+/// Pinned upstream helper provenance.
 pub const HELPER_UPSTREAM: &str = "https://github.com/WireGuard/wireguard-go";
 pub const HELPER_VERSION_TAG: &str = "0.0.20250522";
 /// Peeled commit of the version tag (`git rev-parse 0.0.20250522^{}`).
@@ -41,8 +40,7 @@ pub const HELPER_COMMIT: &str = "f333402bd9cbe0f3eeb02507bd14e23d7d639280";
 /// Upstream license, verified in the pinned tree (`LICENSE` + SPDX headers).
 pub const HELPER_LICENSE: &str = "MIT";
 /// Dev-built reference hash (darwin/arm64, `go build` at the pinned tag).
-/// Production bundling, reproducibility, and signing land in M006; this hash
-/// pins the M003 design reference, not a release artifact.
+/// This hash pins the design reference, not a release artifact.
 pub const HELPER_DEV_REFERENCE_SHA256: &str =
     "1339b938a4c2d5553faf02229ea229f355f4b9426e17c75fecaa2f393cb04da9";
 /// Fixed helper interface argument: the kernel assigns the `utunN` number.

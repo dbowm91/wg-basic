@@ -38,8 +38,8 @@ use std::{future::Future, net::SocketAddr, path::PathBuf, sync::Arc};
 
 /// The global login budget: a burst of 20 verifications.
 ///
-/// Sized from M002's measurement rather than picked. One verification costs
-/// ~300 ms of the appliance's CPU, so 20 in flight is ~6 s of work — already past
+/// Sized from the measured cost; each verification costs ~300 ms of the
+/// appliance's CPU, so 20 in flight is ~6 s of work — already past
 /// the worker's five-second reply deadline, so the surplus must be refused
 /// rather than queued. See [`Bucket`] and `tests/authenticated_api.rs`.
 const DEFAULT_LOGIN_GLOBAL_BUCKET: Bucket = Bucket {
@@ -91,8 +91,8 @@ impl ServeConfig {
             OriginPolicy::loopback_only(http.bind())
         } else {
             // A routable bind with no canonical origin to check `Host` against
-            // would accept any `Host`, which is the rebinding hole M003 exists to
-            // close. So the default refuses rather than defaults to permissive.
+            // would accept any `Host`, which is the rebinding hole this policy closes.
+            // So the default refuses rather than defaults to permissive.
             return Err(HttpError::OffHostNeedsAcknowledgement);
         };
         Ok(Self {
@@ -482,8 +482,8 @@ mod tests {
 
     #[test]
     fn a_routable_bind_is_refused_without_the_acknowledgement() {
-        // The M003 position: a routable listener has no `Host` to check against
-        // unless the operator states a canonical origin, so the default refuses.
+        // A routable listener has no `Host` to check against unless the operator
+        // states a canonical origin, so the default refuses.
         // Silently accepting any `Host` would reintroduce DNS rebinding.
         let scratch = Scratch::new();
         let error = ServeConfig::new(

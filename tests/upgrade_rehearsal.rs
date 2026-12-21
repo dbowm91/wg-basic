@@ -1,7 +1,7 @@
 #![cfg(unix)]
-//! State-compatibility portion of the Phase 9 old/new binary rehearsal.
+//! State-compatibility portion of the old/new binary rehearsal.
 //!
-//! The dedicated CI job builds the immutable Phase 8 binary separately and
+//! The dedicated CI job builds the immutable baseline binary separately and
 //! passes its absolute path in `WGB_OLD_BINARY`. Rootful product/traffic
 //! qualification remains a separate fixture because this test owns no host
 //! networking.
@@ -296,7 +296,7 @@ fn config_digest(addr: SocketAddr, cookie: &str, client_id: &str) -> String {
 }
 
 #[test]
-#[ignore = "requires a separately built immutable Phase 8 binary; run in upgrade-rehearsal CI"]
+#[ignore = "requires a separately built immutable baseline binary; run in upgrade-rehearsal CI"]
 fn real_v4_state_migrates_refuses_old_binary_and_rolls_back_with_v4_artifact() {
     let old = std::env::var("WGB_OLD_BINARY").expect("CI provides WGB_OLD_BINARY");
     let old = std::fs::canonicalize(old).unwrap();

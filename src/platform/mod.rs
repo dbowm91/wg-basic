@@ -1,9 +1,8 @@
 //! Portable platform boundary for Linux and Darwin (macOS) server targets.
 //!
-//! M001 establishes the rule the later macOS milestones build on: the
-//! authoritative identity of a managed tunnel is logical and OS-neutral, while
-//! every OS-assigned locator is ephemeral observation metadata that can never
-//! prove ownership on its own.
+//! The rule every backend is built on: the authoritative identity of a
+//! managed tunnel is logical and OS-neutral, while every OS-assigned locator
+//! is ephemeral observation metadata that can never prove ownership on its own.
 //!
 //! - Logical identity: [`LogicalTunnel`] (`InstallationId` + `InterfaceId` +
 //!   managed [`InterfaceName`]). Stable across reboots, utun renumbering, and
@@ -20,8 +19,7 @@
 //!
 //! [`BackendCapability`] keeps three states distinct: a backend that is
 //! installed and usable, one that is known-unsupported on this OS, and one
-//! whose support has not been qualified yet. M001 reports the Darwin network
-//! backends as unsupported/unknown, never as available.
+//! whose support has not been qualified yet.
 
 use crate::domain::{InstallationId, InterfaceId, InterfaceName, OwnerTag};
 
@@ -64,9 +62,11 @@ impl Platform {
         }
     }
 
-    /// Whether the privileged network backends are implemented on this OS.
+    /// Whether the native network backend is enabled for this platform.
     ///
-    /// M001: only Linux. Darwin reports unsupported until M002–M005 close.
+    /// Reports `true` for Linux only. The Darwin and Windows backends are
+    /// implemented too, so this flag does not describe them, and no production
+    /// path consults it.
     pub fn has_native_network_backend(self) -> bool {
         matches!(self, Self::Linux)
     }
@@ -181,7 +181,7 @@ mod tests {
     }
 
     #[test]
-    fn only_linux_reports_a_native_network_backend_in_m001() {
+    fn only_linux_reports_a_native_network_backend() {
         assert!(Platform::Linux.has_native_network_backend());
         assert!(!Platform::Darwin.has_native_network_backend());
         assert!(!Platform::Windows.has_native_network_backend());
@@ -191,8 +191,8 @@ mod tests {
     #[test]
     fn capability_states_stay_distinct() {
         assert!(BackendCapability::Supported.is_supported());
-        assert!(!BackendCapability::Unsupported("m001").is_supported());
-        assert!(!BackendCapability::Unknown("m002").is_supported());
+        assert!(!BackendCapability::Unsupported("a").is_supported());
+        assert!(!BackendCapability::Unknown("b").is_supported());
         assert_ne!(
             BackendCapability::Unsupported("a"),
             BackendCapability::Unknown("a"),
@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn wire_protocol_stays_pinned_through_the_portability_refactor() {
-        // M001 changes no wire bytes: version stays 1 and the two operations
+        // The wire bytes are unchanged: version stays 1 and the two operations
         // pinned by the architecture guard keep their snake_case tags.
         assert_eq!(PROTOCOL_VERSION, 1);
         let ping = serde_json::to_string(&RequestOperation::Ping).unwrap();

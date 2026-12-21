@@ -230,9 +230,8 @@ impl StateStore {
 
     /// Every persisted principal.
     ///
-    /// Phase 7 provisions exactly one, so this is normally a single row; it
-    /// exists so the status projection reads a named set rather than reaching
-    /// for "some row" and depending on insertion order.
+    /// The status projection reads a named set rather than reaching for "some"
+    /// row and depending on insertion order.
     pub fn principals(&self) -> Result<Vec<PrincipalRecord>, StateError> {
         let connection = self.lock()?;
         let mut statement = connection

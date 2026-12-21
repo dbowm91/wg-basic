@@ -1,4 +1,4 @@
-//! Bounded launchd control and the Darwin installer (C002).
+//! Bounded launchd control and the Darwin installer.
 //!
 //! This is the only module in the product that executes a process on Darwin,
 //! and the only process it executes is `launchctl`:
@@ -179,7 +179,6 @@ pub struct DarwinSystemStatus {
     pub serve_registered: bool,
 }
 
-/// Reads the installed deployment status.
 pub fn status(root: &Path) -> DarwinSystemStatus {
     DarwinSystemStatus {
         layout: launchd::installed_status(root),

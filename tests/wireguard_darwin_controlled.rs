@@ -1,4 +1,4 @@
-//! C001/C002 controlled-host Darwin qualifications (disposable hosts only).
+//! Controlled-host Darwin qualifications (disposable hosts only).
 //!
 //! These qualifications need a host that a GitHub-hosted runner cannot be:
 //!
@@ -27,9 +27,9 @@ use wg_basic::launchd;
 mod darwin_live_common;
 use darwin_live_common::*;
 
-/// C001 live: the product path, end to end, against an off-host Linux peer.
+/// The product path, end to end, against an off-host Linux peer.
 ///
-/// The other C001 fixture proves the production backend's ownership contract
+/// The other fixture proves the production backend's ownership contract
 /// in isolation. This one proves the path an operator actually takes: the
 /// product's own installer, the real privileged daemon, the real unprivileged
 /// management daemon, the real authenticated HTTP surface, and a second,
@@ -466,7 +466,7 @@ fn live_c001_product_path_carries_traffic_to_an_off_host_linux_peer() {
 }
 
 // ---------------------------------------------------------------------------
-// C002: the cold-reboot leg
+// The cold-reboot leg
 // ---------------------------------------------------------------------------
 
 /// The directory the qualification owns across the reboot.
@@ -509,7 +509,7 @@ fn kernel_boot_time(evidence: &mut Evidence) -> u64 {
     seconds
 }
 
-/// C002 live: a cold reboot preserves the deployment.
+/// A cold reboot preserves the deployment.
 ///
 /// A restart is not a reboot, and the plist text is not the proof. This cycle
 /// installs the deployment, configures a server and enrolls a client through

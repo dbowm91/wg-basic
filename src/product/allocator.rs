@@ -271,7 +271,6 @@ pub fn allocate_ipv4(
     context.allocate(request)
 }
 
-/// Narrows any address column to IPv4, which is the only family M001 allocates.
 pub fn ipv4_of(address: IpAddr) -> Option<Ipv4Addr> {
     match address {
         IpAddr::V4(v4) => Some(v4),

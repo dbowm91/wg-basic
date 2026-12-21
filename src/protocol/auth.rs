@@ -27,7 +27,7 @@ impl AuthorizationPolicy {
         Self::new([nix::unistd::geteuid().as_raw(), 0])
     }
 
-    /// Darwin default (M002): this user only — root is not a universal
+    /// Darwin default: this user only — root is not a universal
     /// bypass. An operator that runs netd as root and serve as another user
     /// passes `--allow-uid <serve-uid>` explicitly.
     pub fn current_user() -> Self {
@@ -79,7 +79,7 @@ mod tests {
 
     #[test]
     fn darwin_default_policy_has_no_root_bypass() {
-        // M002: Darwin netd authorizes only its effective UID by default.
+        // Darwin netd authorizes only its effective UID by default.
         // Root is rejected unless explicitly allowlisted via `--allow-uid 0`.
         let policy = AuthorizationPolicy::current_user();
         assert!(policy.permits(nix::unistd::geteuid().as_raw()));

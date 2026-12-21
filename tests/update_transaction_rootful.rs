@@ -26,7 +26,7 @@ const BINARY: &str = env!("CARGO_BIN_EXE_wg-basic");
 const FIXTURE: &str = "/run/wg-basic-update-fixture";
 const IDENTITY_HELPER: &str = "/var/lib/wg-basic/.update-fixture-controller";
 const CANDIDATE_VERSION: &str = "0.1.1";
-const ADMIN_PASSWORD: &str = "C002 disposable update qualification password";
+const ADMIN_PASSWORD: &str = "disposable update qualification password";
 
 fn command(args: &[&str]) -> Output {
     Command::new(BINARY).args(args).output().unwrap()
@@ -82,7 +82,7 @@ fn database_identity() -> (i64, String, i64, i64) {
 }
 
 fn typed_state_identity() -> serde_json::Value {
-    // The immutable pre-v5 service fixture intentionally has only the Phase 9
+    // The immutable pre-v5 service fixture intentionally has only the older
     // state CLI. Use the current test controller for its schema-4 projection;
     // after migration, use the installed candidate, which understands v6.
     let identity_binary = if database_identity().0 == 4 {
@@ -949,7 +949,7 @@ fn print_update_storage_receipt() {
     let runtime_old_bytes =
         bytes(&Path::new("/usr/local/bin").join(format!(".wg-basic-old-{transaction_id}")));
     println!(
-        "C002 update storage receipt: state_and_wal_bytes={state_bytes} backup_bytes={backup_bytes} old_binary_bytes={old_binary_bytes} candidate_bytes={candidate_bytes} install_metadata_bytes={metadata_bytes} journal_bytes={journal_bytes} runtime_old_copy_bytes={runtime_old_bytes}"
+        "Update storage receipt: state_and_wal_bytes={state_bytes} backup_bytes={backup_bytes} old_binary_bytes={old_binary_bytes} candidate_bytes={candidate_bytes} install_metadata_bytes={metadata_bytes} journal_bytes={journal_bytes} runtime_old_copy_bytes={runtime_old_bytes}"
     );
 }
 
@@ -994,7 +994,7 @@ fn make_signed_fixture() {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     println!(
-        "C002 signed candidate: target={target} bytes={} sha256={digest}",
+        "Signed candidate: target={target} bytes={} sha256={digest}",
         artifact.len()
     );
     let mut manifest: serde_json::Value = serde_json::from_slice(include_bytes!(
@@ -1010,7 +1010,7 @@ fn make_signed_fixture() {
     }]);
     let bytes = serde_json::to_vec(&manifest).unwrap();
     println!(
-        "C002 signed fixture manifest: bytes={} sha256={}",
+        "Signed fixture manifest: bytes={} sha256={}",
         bytes.len(),
         Sha256::digest(&bytes)
             .iter()
@@ -1163,7 +1163,7 @@ fn signed_systemd_update_rolls_back_and_retries() {
     )
     .unwrap();
     println!(
-        "C002 installed old release: version={} target={} bytes={} sha256={}",
+        "Installed old release: version={} target={} bytes={} sha256={}",
         installed_receipt["version"].as_str().unwrap(),
         installed_receipt["target"].as_str().unwrap(),
         fs::metadata(distribution::BINARY_PATH).unwrap().len(),

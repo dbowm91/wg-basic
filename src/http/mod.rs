@@ -15,8 +15,8 @@
 //! # What the surface may say
 //!
 //! Everything rendered here is bounded by construction. Bodies are fixed
-//! literals, never formatted from an error, a path, or an internal type. M001
-//! additionally reduces `/healthz` to a two-state liveness answer, so it cannot
+//! literals, never formatted from an error, a path, or an internal type. The
+//! public `/healthz` answer is a two-state liveness answer, so it cannot
 //! disclose an installation ID, a generation, a filesystem path, a desired-state
 //! fact, or a backend failure detail.
 //!
@@ -25,7 +25,7 @@
 //! Per ADR-003 the service embeds `eggserve-server` and `eggserve-primitives`
 //! directly. There is deliberately no `eggserve-core`, no `eggserve-static`, and
 //! no router framework: assets are embedded by this crate, and routing is a
-//! closed match over the routes M001–M004 define.
+//! closed match over the API routes.
 
 pub mod api;
 pub mod assets;

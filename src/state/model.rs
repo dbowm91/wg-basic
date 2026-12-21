@@ -89,8 +89,8 @@ impl AttemptDisposition {
 
 /// Recorded reconciliation evidence.
 ///
-/// M001 persists this shape but does not yet drive kernel reconciliation from it;
-/// later milestones populate it.
+/// Evidence is weaker than desired state: an attempt that was recorded never
+/// implies the kernel reached the desired state.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ConvergenceRecord {
     pub last_attempted_generation: Option<DesiredGeneration>,

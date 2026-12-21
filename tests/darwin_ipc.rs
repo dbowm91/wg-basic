@@ -1,11 +1,11 @@
-//! M002 Darwin privileged IPC qualification (native macOS only).
+//! Darwin privileged IPC qualification (native macOS only).
 //!
 //! Ports netd's narrow authorized UDS service to macOS with the
 //! Apple-documented `getpeereid(3)` credential source. Proves authorized
 //! serve-to-netd communication, unauthorized rejection, no root bypass by
 //! default, bounded framing, socket ownership/stale-inode lifecycle, and
 //! SIGTERM/restart behavior against the real `netd` binary. No tunnel, route,
-//! PF, or launchd behavior is claimed here (M003–M006).
+//! PF, or launchd behavior is claimed here.
 
 #![cfg(target_os = "macos")]
 
@@ -105,7 +105,7 @@ fn authorized_peer_ping_and_capability_snapshot_over_getpeereid() {
     assert_eq!(snapshot.os, std::env::consts::OS);
     assert_eq!(snapshot.effective_uid, current_uid());
     assert!(snapshot.runtime_directory_safe);
-    // M002: Linux backends unavailable on Darwin; helper/PF untested until M003/M005.
+    // Linux backends are unavailable on Darwin; helper and PF behavior are not qualified here.
     assert_eq!(
         snapshot.wireguard_control,
         wg_basic::protocol::CapabilityState::Unavailable
@@ -287,7 +287,7 @@ fn sigterm_drains_and_restart_rebinds() {
 #[test]
 fn serve_reaches_netd_only_through_the_authorized_socket() {
     // Unprivileged serve never performs privileged operations directly: with
-    // M002 netd running, serve's live probe answers; without netd it reports
+    // With netd running, serve's live probe answers; without netd it reports
     // unanswered. Either way serve never touches the kernel itself.
     use wg_basic::management::ManagementRuntime;
 

@@ -6,11 +6,6 @@
 //! and address control, route mutation) and the main crate deliberately keeps
 //! `#![forbid(unsafe_code)]`.
 //!
-//! The M002 implementation plan anticipated exactly this shape: "If FFI unsafe
-//! is unavoidable, isolate audited unsafe in a tiny OS boundary via explicit
-//! ADR/lint exception rather than weakening crate-wide forbid(unsafe_code)."
-//! Concretely:
-//!
 //! - this crate is `#![deny(unsafe_code)]` and enables `unsafe` in exactly one
 //!   module, [`ffi`];
 //! - the public API is fully typed and safe: no raw pointers, file descriptors,

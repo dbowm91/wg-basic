@@ -1,4 +1,4 @@
-//! The Darwin reconciliation service (C001).
+//! The Darwin reconciliation service.
 //!
 //! The service is the same portable object as the Linux one: it validates the
 //! desired state, observes the host, plans with the portable planner, applies

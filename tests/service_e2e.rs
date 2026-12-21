@@ -1,16 +1,16 @@
 #![cfg(unix)]
-//! Phase 7 M004 §6: end-to-end service qualification against real processes.
+//! End-to-end service qualification against real processes.
 //!
-//! M001 note: the four netd-dependent tests are Linux-only until M002
-//! implements Darwin IPC. Helpers used only by those tests are dead code on
-//! Darwin by construction.
+//! The four netd-dependent tests are Linux-only; Darwin netd has its own IPC
+//! implementation. Helpers used only by those tests are dead code on Darwin by
+//! construction.
 //!
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 //!
 //! # Why this file spawns binaries
 //!
-//! Every other Phase 7 test drives an in-process harness. That is the right unit
-//! for a route, a policy, or a session — but it cannot see the things M004
+//! Every other test drives an in-process harness. That is the right unit
+//! for a route, a policy, or a session — but it cannot see the things this
 //! claims:
 //!
 //! * that the **process topology** is what the plan says it is: an unprivileged
@@ -18,7 +18,7 @@
 //!   socket, with `serve` neither spawning nor elevating anything;
 //! * that the **CLI** provisions the credential the HTTP surface then accepts —
 //!   two different entry points into one store, which is exactly the seam that
-//!   broke during M003;
+//!   broke before;
 //! * that **startup reconciliation** ran and what it concluded;
 //! * that a **restart of a real process** preserves a real session cookie.
 //!
@@ -143,7 +143,7 @@ impl Child_ {
 
     /// Whether the child process is still running.
     ///
-    /// Portable (M001): `ps -p` works on Linux and Darwin; the prior
+    /// `ps -p` works on Linux and Darwin; the prior
     /// `/proc/<pid>` read was Linux-only.
     fn is_alive(&self) -> bool {
         std::process::Command::new("ps")
@@ -181,8 +181,8 @@ impl Child_ {
 
     /// Stops the child and returns its exit status.
     ///
-    /// `SIGTERM` rather than `SIGKILL`, because the graceful path is what M004
-    /// qualified: a process that ignores the signal would fail here.
+    /// `SIGTERM` rather than `SIGKILL`, because the graceful path is what
+    /// was qualified: a process that ignores the signal would fail here.
     fn stop(&mut self) -> Option<i32> {
         if self.child.try_wait().ok().flatten().is_some() {
             return self
@@ -595,10 +595,10 @@ fn await_listener(addr: SocketAddr, child: &Child_, name: &str) {
     }
 }
 
-/// §6: the whole required flow, across a real `serve` restart.
+/// The whole required flow, across a real `serve` restart.
 ///
 /// Steps 1 through 9 of the plan, in order, against real processes.
-/// Linux-only in M001: requires netd; Darwin netd lands in M002.
+/// Linux-only: requires netd.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_required_service_flow_survives_a_real_serve_restart() {
@@ -608,7 +608,7 @@ fn the_required_service_flow_survives_a_real_serve_restart() {
     // --- 1. Create the local administrator through the CLI. ---
     // A password arrives on stdin only. The CLI refuses it in `argv` and in the
     // environment because both leak through `/proc`; this is the same seam that
-    // was found broken during M003, so it is exercised here rather than assumed.
+    // was found broken, so it is exercised here rather than assumed.
     let created = cli_ok(
         &[
             "admin",
@@ -684,7 +684,7 @@ fn the_required_service_flow_survives_a_real_serve_restart() {
     );
     // The recorded half is still honest about there being nothing applied yet:
     // the live probe answers "is it up", the record answers "has it converged",
-    // and conflating them is exactly the gap M004 found.
+    // and conflating them is exactly the gap this fixture exists to close.
     assert_eq!(
         projected["health"]["netd_reachable"],
         serde_json::json!(false),
@@ -780,15 +780,16 @@ fn the_required_service_flow_survives_a_real_serve_restart() {
     drop(netd);
 }
 
-/// §6 and §11.8: `serve` never spawns or elevates netd.
+/// `serve` never spawns or elevates netd.
 ///
 /// Asserted from the child's own process tree rather than from the code: after
 /// `serve` starts, the only process holding the netd socket is the one this test
 /// started. If `serve` spawned or elevated a backend, a second holder would
 /// appear.
-/// Linux-only in M001: the second half starts netd; Darwin netd lands in M002.
-// The first half (serve degraded without netd, no children) is qualified by
-/// the M001 Darwin smoke test instead.
+///
+/// Linux-only: the second half starts netd.
+// The first half (serve degraded without netd) has a Darwin counterpart in
+// `tests/darwin_ipc.rs`; the child-process check does not.
 #[cfg(target_os = "linux")]
 #[test]
 fn serve_does_not_spawn_or_elevate_netd() {
@@ -864,12 +865,12 @@ fn serve_does_not_spawn_or_elevate_netd() {
     drop(netd);
 }
 
-/// §6 acceptance 5: the perimeter is load-bearing over the real wire.
+/// The perimeter is load-bearing over the real wire.
 ///
 /// Every check here is against a real child process and a real socket. If the
 /// Host/Origin/CSRF checks only held in an in-process harness, these would fail.
 ///
-/// Linux-only in M001: starts netd; Darwin netd lands in M002.
+/// Linux-only: starts netd.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_security_perimeter_holds_over_the_real_wire() {

@@ -138,7 +138,7 @@ fn literal(status: StatusCode, body: &'static str) -> Response {
     )
 }
 
-/// `200 ok` or `200 degraded` — the entire M001 health answer.
+/// `200 ok` or `200 degraded` — the entire health answer.
 pub fn liveness(answer: Liveness) -> Response {
     literal(answer.status(), answer.as_str())
 }
