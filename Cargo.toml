@@ -75,7 +75,7 @@ tokio = { version = "1.44", features = [
     "time",
 ] }
 uuid = { version = "1.18", features = ["v4", "serde"] }
-x25519-dalek = { version = "2.0.1", features = ["getrandom", "static_secrets", "zeroize"] }
+x25519-dalek = { version = "3.0", features = ["getrandom", "static_secrets", "zeroize"] }
 zeroize = "1.8"
 
 [target.'cfg(unix)'.dependencies]
