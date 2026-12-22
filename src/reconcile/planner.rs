@@ -190,6 +190,7 @@ pub(crate) fn plan_execution(
                 require_owned(observed, owner_tag)?;
             }
             plan_wireguard(desired, observed, created, psk_cache, &mut mutations)?;
+            #[cfg(target_os = "linux")]
             plan_link_mtu(desired, observed, &mut mutations);
             plan_addresses(desired, observed, &mut mutations)?;
             plan_routes(desired, observed, &mut mutations)?;

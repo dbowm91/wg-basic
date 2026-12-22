@@ -60,6 +60,7 @@ impl ReconcileBackend for WindowsNetworkBackend {
             ifindex: Some(index),
             link_kind: Some(ObservedLinkKind::WireGuard),
             admin_up,
+            link_mtu: None,
             addresses,
             routes,
             unsupported_route_count: 0,
@@ -105,6 +106,7 @@ impl ReconcileBackend for WindowsNetworkBackend {
             }
             Mutation::AddRoute(route) => apply_route(interface, &route, true),
             Mutation::RemoveRoute(route) => apply_route(interface, &route, false),
+            Mutation::SetLinkMtu(_) => Err(ReconcileError::BackendFailure),
         }
     }
 }
