@@ -29,6 +29,10 @@ pub mod darwin;
 mod linux;
 mod model;
 mod planner;
+mod psk_cache;
+
+/// Typical WireGuard tunnel MTU used when product projection does not specify one.
+pub const DEFAULT_WIREGUARD_LINK_MTU: u16 = 1420;
 #[cfg(target_os = "linux")]
 mod service;
 #[cfg(target_os = "macos")]
@@ -56,6 +60,7 @@ pub use service_other::ReconciliationService;
 #[cfg(target_os = "windows")]
 pub use service_windows::ReconciliationService;
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) use apply::ReconcileBackend;
 pub(crate) use planner::Mutation;
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

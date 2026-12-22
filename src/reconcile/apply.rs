@@ -19,6 +19,7 @@ use super::model::{
     ReconcilePlanSummary, SafeFailureCategory,
 };
 use super::planner::{plan_execution, Mutation};
+use super::psk_cache::PresharedKeyApplyCache;
 use crate::domain::{InterfaceName, OwnerTag};
 use crate::wireguard::WireGuardValidationError;
 
@@ -26,6 +27,7 @@ use crate::wireguard::WireGuardValidationError;
 ///
 /// The backend observes the host and applies one planned mutation at a time.
 /// It never decides *what* to change: that is the portable planner's job.
+#[allow(dead_code)]
 pub(crate) trait ReconcileBackend {
     /// Observes one managed interface.
     ///
@@ -40,6 +42,27 @@ pub(crate) trait ReconcileBackend {
 
     /// Applies one planned mutation.
     fn apply(&self, interface: &InterfaceName, mutation: Mutation) -> Result<(), ReconcileError>;
+
+    /// Applies a planned sequence. Backends may coalesce or batch mutations.
+    fn apply_mutations(
+        &self,
+        interface: &InterfaceName,
+        mutations: Vec<Mutation>,
+    ) -> Result<(), MutationBatchError> {
+        for (index, mutation) in mutations.into_iter().enumerate() {
+            if let Err(error) = self.apply(interface, mutation) {
+                return Err(MutationBatchError { index, error });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The index of the first failed mutation and its error.
+#[derive(Debug)]
+pub(crate) struct MutationBatchError {
+    pub(crate) index: usize,
+    pub(crate) error: ReconcileError,
 }
 
 /// Whether a plan has reached the desired state.
@@ -49,7 +72,7 @@ pub(crate) trait ReconcileBackend {
 /// be confirmed by reading it back. A leftover clear is not accepted, because
 /// presence of a key is observable and a clear that is still planned did not
 /// stick.
-fn plan_reached(plan: &super::planner::ExecutionPlan) -> bool {
+pub(crate) fn plan_reached(plan: &super::planner::ExecutionPlan) -> bool {
     plan.mutations.iter().all(is_unconfirmed_preshared_set)
 }
 
@@ -73,12 +96,22 @@ fn is_unconfirmed_preshared_set(mutation: &Mutation) -> bool {
 }
 
 /// Observes, plans, applies, and verifies one desired managed interface.
+#[allow(dead_code)]
 pub(crate) fn apply_with_backend(
     desired: &DesiredManagedInterface,
     backend: &impl ReconcileBackend,
 ) -> Result<ApplyReceipt, ReconcileError> {
+    apply_with_backend_and_cache(desired, backend, None)
+}
+
+#[allow(dead_code)]
+pub(crate) fn apply_with_backend_and_cache(
+    desired: &DesiredManagedInterface,
+    backend: &impl ReconcileBackend,
+    psk_cache: Option<&PresharedKeyApplyCache>,
+) -> Result<ApplyReceipt, ReconcileError> {
     let before = backend.observe(&desired.interface, &desired.owner_tag)?;
-    let plan = plan_execution(desired, &before)?;
+    let plan = plan_execution(desired, &before, psk_cache)?;
     if plan.mutations.is_empty() {
         return Ok(ApplyReceipt {
             interface: desired.interface.clone(),
@@ -91,31 +124,33 @@ pub(crate) fn apply_with_backend(
         });
     }
     let planned_actions = plan.summary.actions;
-    let mut completed_actions = 0;
-    for (index, mutation) in plan.mutations.into_iter().enumerate() {
-        if let Err(error) = backend.apply(&desired.interface, mutation) {
-            let observed_after = backend.observe(&desired.interface, &desired.owner_tag).ok();
-            let raced_to_desired = observed_after.as_ref().is_some_and(|observed| {
-                plan_execution(desired, observed).is_ok_and(|remaining| plan_reached(&remaining))
-            });
-            return Ok(ApplyReceipt {
-                interface: desired.interface.clone(),
-                status: if raced_to_desired {
-                    ApplyStatus::AlreadyConverged
-                } else if completed_actions == 0 {
-                    ApplyStatus::FailedBeforeMutation
-                } else {
-                    ApplyStatus::PartialFailure
-                },
-                failed_action: Some(planned_actions[index].clone()),
-                failure: (!raced_to_desired).then_some(failure_category(&error)),
-                planned_actions,
-                completed_actions,
-                observed_after,
-            });
-        }
-        completed_actions += 1;
+    let mutation_count = planned_actions.len();
+    if let Err(MutationBatchError { index, error }) =
+        backend.apply_mutations(&desired.interface, plan.mutations)
+    {
+        let completed_actions = index;
+        let observed_after = backend.observe(&desired.interface, &desired.owner_tag).ok();
+        let raced_to_desired = observed_after.as_ref().is_some_and(|observed| {
+            plan_execution(desired, observed, psk_cache)
+                .is_ok_and(|remaining| plan_reached(&remaining))
+        });
+        return Ok(ApplyReceipt {
+            interface: desired.interface.clone(),
+            status: if raced_to_desired {
+                ApplyStatus::AlreadyConverged
+            } else if completed_actions == 0 {
+                ApplyStatus::FailedBeforeMutation
+            } else {
+                ApplyStatus::PartialFailure
+            },
+            failed_action: Some(planned_actions[index].clone()),
+            failure: (!raced_to_desired).then_some(failure_category(&error)),
+            planned_actions,
+            completed_actions,
+            observed_after,
+        });
     }
+    let completed_actions = mutation_count;
     let observed_after = match backend.observe(&desired.interface, &desired.owner_tag) {
         Ok(observed) => observed,
         Err(error) => {
@@ -130,8 +165,13 @@ pub(crate) fn apply_with_backend(
             })
         }
     };
-    let converged =
-        plan_execution(desired, &observed_after).is_ok_and(|remaining| plan_reached(&remaining));
+    let converged = plan_execution(desired, &observed_after, psk_cache)
+        .is_ok_and(|remaining| plan_reached(&remaining));
+    if converged {
+        if let Some(cache) = psk_cache {
+            cache.record_desired_interface(desired);
+        }
+    }
     Ok(ApplyReceipt {
         interface: desired.interface.clone(),
         status: if converged {
@@ -170,7 +210,8 @@ pub(crate) fn failure_category(error: &ReconcileError) -> SafeFailureCategory {
 pub(crate) fn plan_with_backend(
     desired: &DesiredManagedInterface,
     backend: &impl ReconcileBackend,
+    psk_cache: Option<&PresharedKeyApplyCache>,
 ) -> Result<ReconcilePlanSummary, ReconcileError> {
     let observed = backend.observe(&desired.interface, &desired.owner_tag)?;
-    super::planner::plan_managed_interface(desired, &observed)
+    Ok(super::planner::plan_execution(desired, &observed, psk_cache)?.summary)
 }

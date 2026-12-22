@@ -268,6 +268,7 @@ mod tests {
                     ownership: crate::reconcile::OwnershipDeclaration::Managed,
                     lifecycle: crate::reconcile::LinkLifecycle::Present,
                     admin_up: Some(true),
+                    link_mtu: None,
                     owner_tag: crate::domain::OwnerTag::new(
                         crate::domain::InstallationId::new(),
                         crate::domain::InterfaceId::new(),

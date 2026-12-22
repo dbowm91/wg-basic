@@ -208,6 +208,7 @@ fn kernel_reconciliation_manages_link_address_and_route_and_preserves_other_link
         ownership: OwnershipDeclaration::Managed,
         lifecycle: LinkLifecycle::Present,
         admin_up: Some(true),
+        link_mtu: None,
         owner_tag: OwnerTag::new(installation, owner),
         wireguard: Some(DesiredWireGuardConfiguration {
             private_key: PrivateKey::new(private_key.clone()).unwrap(),
@@ -240,6 +241,7 @@ fn kernel_reconciliation_manages_link_address_and_route_and_preserves_other_link
                 ownership: OwnershipDeclaration::Managed,
                 lifecycle: LinkLifecycle::Present,
                 admin_up: Some(true),
+                link_mtu: None,
                 owner_tag: OwnerTag::new(InstallationId::new(), InterfaceId::new()),
                 wireguard: None,
                 addresses: Vec::new(),
@@ -262,6 +264,7 @@ fn kernel_reconciliation_manages_link_address_and_route_and_preserves_other_link
         ownership: OwnershipDeclaration::Managed,
         lifecycle: LinkLifecycle::Absent,
         admin_up: None,
+        link_mtu: None,
         // Deletion is ownership-gated, so the remove intent must carry the same
         // durable tag that was stamped when the link was created.
         owner_tag: OwnerTag::new(installation, owner),

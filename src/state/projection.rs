@@ -196,6 +196,9 @@ fn project_interface(
         })
         .collect();
 
+    let link_mtu = wireguard
+        .as_ref()
+        .map(|_| crate::reconcile::DEFAULT_WIREGUARD_LINK_MTU);
     Ok(DesiredManagedInterface {
         interface: interface.name.clone(),
         owner_tag: crate::domain::OwnerTag::new(installation_id, interface.id),
@@ -208,6 +211,7 @@ fn project_interface(
             LinkLifecycle::Absent => crate::reconcile::LinkLifecycle::Absent,
         },
         admin_up: interface.admin_up,
+        link_mtu,
         wireguard,
         addresses,
         routes,

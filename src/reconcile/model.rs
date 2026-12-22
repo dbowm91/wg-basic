@@ -54,6 +54,9 @@ pub struct DesiredManagedInterface {
     pub lifecycle: LinkLifecycle,
     /// Required for a present link and omitted for an absent link.
     pub admin_up: Option<bool>,
+    /// Link-layer MTU for a present managed interface. Omitted means do not manage MTU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_mtu: Option<u16>,
     /// The durable ownership proof written as the link's kernel alias.
     ///
     /// This is derived by the management side from the installation and
@@ -103,6 +106,12 @@ impl DesiredManagedInterface {
         }
         if self.addresses.len() > MAX_MANAGED_ADDRESSES || self.routes.len() > MAX_MANAGED_ROUTES {
             return Err(ReconcileError::ResourceLimitExceeded);
+        }
+        if self
+            .link_mtu
+            .is_some_and(|mtu| !(1280..=9000).contains(&mtu))
+        {
+            return Err(ReconcileError::InvalidDesiredState);
         }
         let mut addresses = std::collections::HashSet::new();
         for address in &self.addresses {
@@ -177,6 +186,7 @@ pub struct ObservedManagedInterface {
     pub ifindex: Option<u32>,
     pub link_kind: Option<ObservedLinkKind>,
     pub admin_up: Option<bool>,
+    pub link_mtu: Option<u16>,
     pub addresses: Vec<IpNet>,
     /// Main-table unicast routes that use this interface.
     pub routes: Vec<ObservedRoute>,
@@ -202,6 +212,7 @@ pub enum MutationKind {
     RemoveRoute,
     SetLinkUp,
     SetLinkDown,
+    SetLinkMtu,
     DeleteLink,
 }
 
@@ -220,6 +231,7 @@ impl MutationKind {
             MutationKind::RemoveRoute => "remove_route",
             MutationKind::SetLinkUp => "set_link_up",
             MutationKind::SetLinkDown => "set_link_down",
+            MutationKind::SetLinkMtu => "set_link_mtu",
             MutationKind::DeleteLink => "delete_link",
         }
     }

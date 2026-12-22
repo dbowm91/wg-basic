@@ -9,6 +9,7 @@ use super::model::{
     ObservedManagedInterface, ObservedRoute, OwnershipDeclaration, PlannedAction, ReconcileError,
     ReconcilePlanSummary, ResourcePresence,
 };
+use super::psk_cache::PresharedKeyApplyCache;
 use crate::{
     domain::{AliasMatch, NetworkPrefix, OwnerTag, PrivateKey},
     wireguard::{
@@ -19,7 +20,7 @@ use crate::{
 use ipnet::IpNet;
 use std::net::{IpAddr, Ipv4Addr};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Mutation {
     CreateWireGuardLink { owner_tag: OwnerTag },
     ConfigureWireGuard(WireGuardDevicePatch),
@@ -28,6 +29,7 @@ pub(crate) enum Mutation {
     AddRoute(ObservedRoute),
     RemoveRoute(ObservedRoute),
     SetLinkUp(bool),
+    SetLinkMtu(u16),
     DeleteLink,
 }
 
@@ -44,6 +46,7 @@ impl Mutation {
             Self::RemoveRoute(route) => (MutationKind::RemoveRoute, route_target(route)),
             Self::SetLinkUp(true) => (MutationKind::SetLinkUp, "link".into()),
             Self::SetLinkUp(false) => (MutationKind::SetLinkDown, "link".into()),
+            Self::SetLinkMtu(mtu) => (MutationKind::SetLinkMtu, mtu.to_string()),
             Self::DeleteLink => (MutationKind::DeleteLink, "wireguard".into()),
         };
         PlannedAction { kind, target }
@@ -90,12 +93,13 @@ pub fn plan_managed_interface(
     desired: &DesiredManagedInterface,
     observed: &ObservedManagedInterface,
 ) -> Result<ReconcilePlanSummary, ReconcileError> {
-    Ok(plan_execution(desired, observed)?.summary)
+    Ok(plan_execution(desired, observed, None)?.summary)
 }
 
 pub(crate) fn plan_execution(
     desired: &DesiredManagedInterface,
     observed: &ObservedManagedInterface,
+    psk_cache: Option<&PresharedKeyApplyCache>,
 ) -> Result<ExecutionPlan, ReconcileError> {
     desired.validate()?;
     let owner_tag = &desired.owner_tag;
@@ -185,7 +189,8 @@ pub(crate) fn plan_execution(
                 // addresses, routes, or admin state is repaired back to desired.
                 require_owned(observed, owner_tag)?;
             }
-            plan_wireguard(desired, observed, created, &mut mutations)?;
+            plan_wireguard(desired, observed, created, psk_cache, &mut mutations)?;
+            plan_link_mtu(desired, observed, &mut mutations);
             plan_addresses(desired, observed, &mut mutations)?;
             plan_routes(desired, observed, &mut mutations)?;
             if mutations
@@ -289,10 +294,24 @@ fn plan_routes(
     Ok(())
 }
 
+fn plan_link_mtu(
+    desired: &DesiredManagedInterface,
+    observed: &ObservedManagedInterface,
+    mutations: &mut Vec<Mutation>,
+) {
+    let Some(desired_mtu) = desired.link_mtu else {
+        return;
+    };
+    if observed.link_mtu != Some(desired_mtu) {
+        mutations.push(Mutation::SetLinkMtu(desired_mtu));
+    }
+}
+
 fn plan_wireguard(
     desired: &DesiredManagedInterface,
     observed: &ObservedManagedInterface,
     created: bool,
+    psk_cache: Option<&PresharedKeyApplyCache>,
     mutations: &mut Vec<Mutation>,
 ) -> Result<(), ReconcileError> {
     let Some(desired_wg) = &desired.wireguard else {
@@ -399,6 +418,13 @@ fn plan_wireguard(
                 // only when the observation still reports one, so a peer that
                 // never had a key does not become a mutation on every plan.
                 let preshared_key = match (&peer.preshared_key, current.preshared_key_configured) {
+                    (Some(key), true)
+                        if psk_cache.is_some_and(|cache| {
+                            cache.satisfied(&desired.interface, &peer.public_key, key)
+                        }) =>
+                    {
+                        FieldUpdate::Keep
+                    }
                     (Some(key), _) => FieldUpdate::Set(key.clone()),
                     (None, true) => FieldUpdate::Clear,
                     (None, false) => FieldUpdate::Keep,
@@ -496,6 +522,7 @@ mod tests {
             ifindex: Some(7),
             link_kind: Some(ObservedLinkKind::WireGuard),
             admin_up: Some(false),
+            link_mtu: None,
             addresses: Vec::new(),
             routes: Vec::new(),
             unsupported_route_count: 0,
@@ -511,6 +538,7 @@ mod tests {
             ownership: OwnershipDeclaration::Managed,
             lifecycle: LinkLifecycle::Present,
             admin_up: Some(true),
+            link_mtu: None,
             owner_tag: owner_tag(),
             wireguard: None,
             addresses: vec![DesiredAddress {
@@ -531,7 +559,7 @@ mod tests {
         missing.ifindex = None;
         missing.link_kind = None;
         missing.admin_up = None;
-        let plan = plan_execution(&desired(), &missing).unwrap();
+        let plan = plan_execution(&desired(), &missing, None).unwrap();
         assert_eq!(
             plan.summary
                 .actions
@@ -645,6 +673,58 @@ mod tests {
     }
 
     #[test]
+    fn a_satisfied_preshared_key_is_not_replanned_when_cached() {
+        let keypair = crate::wireguard::generate_keypair().unwrap();
+        let public_key = derive_public_key(&keypair.private_key).unwrap();
+        let peer_key =
+            PublicKey::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()).unwrap();
+        let allowed_ips: Vec<NetworkPrefix> = vec!["10.9.0.2/32".parse().unwrap()];
+        let stored =
+            crate::domain::PresharedKey::new("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into())
+                .unwrap();
+        let mut wanted = DesiredManagedInterface {
+            addresses: Vec::new(),
+            routes: Vec::new(),
+            ..desired()
+        };
+        wanted.wireguard = Some(DesiredWireGuardConfiguration {
+            private_key: keypair.private_key,
+            listen_port: 51820,
+            peers: vec![DesiredManagedPeer {
+                public_key: peer_key.clone(),
+                preshared_key: Some(stored.clone()),
+                allowed_ips: allowed_ips.clone(),
+                persistent_keepalive_seconds: Some(25),
+                endpoint: Some("198.51.100.8:51820".parse().unwrap()),
+            }],
+            manage_all_peers: true,
+        });
+        let mut state = observed();
+        state.admin_up = Some(true);
+        state.wireguard = Some(ObservedWireGuardDevice {
+            interface: name(),
+            public_key: Some(public_key),
+            listen_port: Some(51820),
+            peers: vec![crate::wireguard::ObservedWireGuardPeer {
+                public_key: peer_key,
+                allowed_ips,
+                persistent_keepalive_seconds: Some(25),
+                endpoint: Some("198.51.100.8:51820".parse().unwrap()),
+                latest_handshake: None,
+                rx_bytes: None,
+                tx_bytes: None,
+                preshared_key_configured: true,
+            }],
+        });
+        let cache = super::super::psk_cache::PresharedKeyApplyCache::default();
+        cache.record_desired_interface(&wanted);
+        assert!(plan_execution(&wanted, &state, Some(&cache))
+            .unwrap()
+            .mutations
+            .is_empty());
+    }
+
+    #[test]
     fn a_stored_preshared_key_is_set_and_a_leftover_key_is_cleared() {
         let keypair = crate::wireguard::generate_keypair().unwrap();
         let public_key = derive_public_key(&keypair.private_key).unwrap();
@@ -688,7 +768,7 @@ mod tests {
                 preshared_key_configured: false,
             }],
         });
-        let planned = plan_execution(&wanted, &state).unwrap();
+        let planned = plan_execution(&wanted, &state, None).unwrap();
         assert!(matches!(
             planned.mutations.as_slice(),
             [Mutation::ConfigureWireGuard(patch)]
@@ -700,7 +780,7 @@ mod tests {
         ));
         wanted.wireguard.as_mut().unwrap().peers[0].preshared_key = None;
         state.wireguard.as_mut().unwrap().peers[0].preshared_key_configured = true;
-        let planned = plan_execution(&wanted, &state).unwrap();
+        let planned = plan_execution(&wanted, &state, None).unwrap();
         assert!(matches!(
             planned.mutations.as_slice(),
             [Mutation::ConfigureWireGuard(patch)]
@@ -711,7 +791,7 @@ mod tests {
                 )
         ));
         state.wireguard.as_mut().unwrap().peers[0].preshared_key_configured = false;
-        assert!(plan_execution(&wanted, &state)
+        assert!(plan_execution(&wanted, &state, None)
             .unwrap()
             .mutations
             .is_empty());
@@ -741,6 +821,7 @@ mod tests {
             ifindex: None,
             link_kind: None,
             admin_up: None,
+            link_mtu: None,
             addresses: Vec::new(),
             routes: Vec::new(),
             unsupported_route_count: 0,
@@ -748,7 +829,7 @@ mod tests {
             duplicate_owner_tag: false,
             wireguard: None,
         };
-        let plan = plan_execution(&desired, &observed).unwrap();
+        let plan = plan_execution(&desired, &observed, None).unwrap();
         assert!(
             plan.mutations
                 .iter()
@@ -764,7 +845,8 @@ mod tests {
         // External drift in admin state is repaired because ownership is proven.
         let mut drifted = observed.clone();
         drifted.admin_up = Some(false);
-        let plan = plan_execution(&desired, &drifted).expect("a matching tag proves ownership");
+        let plan =
+            plan_execution(&desired, &drifted, None).expect("a matching tag proves ownership");
         assert!(!plan.mutations.is_empty());
     }
 
@@ -773,7 +855,7 @@ mod tests {
         let desired = desired();
         let observed = with_alias(&desired, None);
         assert!(matches!(
-            plan_execution(&desired, &observed),
+            plan_execution(&desired, &observed, None),
             Err(ReconcileError::OwnerTagMissing)
         ));
     }
@@ -785,7 +867,7 @@ mod tests {
             let observed = with_alias(&desired, Some(alias));
             assert!(
                 matches!(
-                    plan_execution(&desired, &observed),
+                    plan_execution(&desired, &observed, None),
                     Err(ReconcileError::OwnerTagMissing)
                 ),
                 "alias {alias:?} must not prove ownership"
@@ -801,7 +883,7 @@ mod tests {
             OwnerTag::new(InstallationId::new(), desired.owner_tag.interface_id());
         let observed = with_alias(&desired, Some(&other_installation.as_str()));
         assert!(matches!(
-            plan_execution(&desired, &observed),
+            plan_execution(&desired, &observed, None),
             Err(ReconcileError::OwnerTagForeign)
         ));
 
@@ -809,7 +891,7 @@ mod tests {
             OwnerTag::new(desired.owner_tag.installation_id(), InterfaceId::new());
         let observed = with_alias(&desired, Some(&other_interface.as_str()));
         assert!(matches!(
-            plan_execution(&desired, &observed),
+            plan_execution(&desired, &observed, None),
             Err(ReconcileError::OwnerTagForeign)
         ));
     }
@@ -820,7 +902,7 @@ mod tests {
         let mut observed = owned(&desired);
         observed.duplicate_owner_tag = true;
         assert!(matches!(
-            plan_execution(&desired, &observed),
+            plan_execution(&desired, &observed, None),
             Err(ReconcileError::OwnerTagDuplicated)
         ));
         assert!(
@@ -839,7 +921,8 @@ mod tests {
         desired.routes.clear();
         let observed = with_alias(&desired, Some("someone elses uplink"));
         // Deletion must be as ownership-gated as mutation.
-        let error = plan_execution(&desired, &observed).expect_err("unowned deletion must fail");
+        let error =
+            plan_execution(&desired, &observed, None).expect_err("unowned deletion must fail");
         assert!(
             matches!(error, ReconcileError::OwnerTagMissing),
             "unexpected error for an unowned delete: {error:?}"
@@ -852,7 +935,7 @@ mod tests {
         let mut observed = owned(&desired);
         observed.link_kind = Some(ObservedLinkKind::Other);
         assert!(matches!(
-            plan_execution(&desired, &observed),
+            plan_execution(&desired, &observed, None),
             Err(ReconcileError::WrongLinkKind)
         ));
     }

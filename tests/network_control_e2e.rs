@@ -332,6 +332,7 @@ fn managed_interface(
         ownership: OwnershipDeclaration::Managed,
         lifecycle: LinkLifecycle::Present,
         admin_up: Some(true),
+        link_mtu: None,
         owner_tag,
         wireguard: Some(DesiredWireGuardConfiguration {
             private_key: PrivateKey::new(private_key).unwrap(),
@@ -888,6 +889,7 @@ fn three_namespace_wireguard_forwarding_nat_restart_and_preservation() {
         ownership: OwnershipDeclaration::Managed,
         lifecycle: LinkLifecycle::Absent,
         admin_up: None,
+        link_mtu: None,
         owner_tag: server_owner.clone(),
         wireguard: None,
         addresses: vec![
