@@ -45,17 +45,18 @@ pub const ENROLL_JS: &str = include_str!("assets/enroll.js");
 
 /// The total embedded payload, as a ceiling rather than an observation.
 ///
-/// 48 KiB bounds the full management shell: independent IPv4/IPv6 route
+/// 52 KiB bounds the full management shell: independent IPv4/IPv6 route
 /// controls, the platform setup form, client expiry, preshared-key controls,
-/// and the client MTU field. The complete same-origin UI stays small enough
-/// to review.
-pub const MAX_EMBEDDED_ASSET_BYTES: usize = 48 * 1024;
+/// the client MTU field, and setup-flow operator guidance in the same page.
+/// The complete same-origin UI stays small enough to review.
+pub const MAX_EMBEDDED_ASSET_BYTES: usize = 52 * 1024;
 
 /// The largest single embedded asset, as a ceiling.
 ///
 /// The client script crossed 24 KiB when setup, expiry, preshared-key, and
-/// MTU controls landed in the same file.
-pub const MAX_EMBEDDED_ASSET_BYTES_EACH: usize = 28 * 1024;
+/// MTU controls landed in the same file, and again when phone-setup guidance
+/// joined the same script.
+pub const MAX_EMBEDDED_ASSET_BYTES_EACH: usize = 30 * 1024;
 
 /// One embedded asset: where it is served, what it is, and what it contains.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -340,7 +341,7 @@ mod tests {
         assert!(APP_JS.contains(".checked"));
         assert!(INDEX_HTML.contains("name=\"ipv4_forwarding_required\" type=\"checkbox\" checked"));
         assert!(INDEX_HTML.contains("name=\"masquerade\" type=\"checkbox\" checked"));
-        assert!(INDEX_HTML.contains("value=\"eth0\""));
+        assert!(INDEX_HTML.contains("placeholder=\"eth0 or wlan0\""));
     }
 
     #[test]

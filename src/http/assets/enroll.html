@@ -1,4 +1,25 @@
 <!doctype html>
-<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>WireGuard enrollment</title><main><h1>WireGuard enrollment</h1><p id="status">Preparing your configuration…</p><a id="download" hidden>Download configuration</a></main>
-<script src="/assets/enroll.js" defer></script></html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>wg-basic · Enrollment</title>
+    <link rel="stylesheet" href="/assets/app.css" />
+    <link rel="icon" href="data:," />
+  </head>
+  <body>
+    <main>
+      <h1>WireGuard enrollment</h1>
+      <p id="status">Preparing your configuration…</p>
+      <a id="download" hidden>Download configuration</a>
+      <ol id="import-steps" hidden>
+        <li>Download the file below.</li>
+        <li>In WireGuard: Import from file and select the .conf.</li>
+        <li>Enable the tunnel; confirm handshake in the console.</li>
+      </ol>
+      <p id="qr-note" class="help" hidden>No QR here—scan a QR from another screen in WireGuard if you have one.</p>
+    </main>
+    <script src="/assets/enroll.js" defer></script>
+  </body>
+</html>
