@@ -22,9 +22,6 @@
     el.textContent = text;
     el.hidden = false;
   };
-  // The status banner follows the operator's attention: while the client editor
-  // is open it lives inside the dialog, so a conflict or a pending-enforcement
-  // notice is read where it was raised rather than behind the modal backdrop.
   const moveBanner = (host) => { const el = banner(); if (el.parentElement !== host) host.insertBefore(el, host.firstElementChild); };
   const json = (response) => response.json().catch(() => ({}));
 
@@ -69,7 +66,7 @@
     }
     const name = field.value.trim().toLowerCase();
     if (name === "eth0") {
-      note.textContent = "Pi on Wi‑Fi often needs wlan0, not eth0.";
+      note.textContent = "Pi on Wi‑Fi: try wlan0, not eth0.";
       note.hidden = false;
     } else {
       note.hidden = true;
@@ -108,14 +105,12 @@
 
   function explainMutation(response, result, removing) {
     if (response.status === 409) {
-      void loadConsole().then(() => message("Configuration changed elsewhere. Current state has been refreshed; review it and try again.", "warning"));
+      void loadConsole().then(() => message("State changed elsewhere; view refreshed.", "warning"));
       return false;
     }
-    if (!response.ok) { message("The change could not be saved. Check the values and try again.", "danger"); return false; }
+    if (!response.ok) { message("Save failed. Check values.", "danger"); return false; }
     if (response.status === 202 || result.enforcement !== "converged") {
-      message(removing
-        ? "Saved, but network access has not been confirmed revoked. The server is still applying this change."
-        : "Saved; network application is pending or degraded. The server is still applying this change.", "warning");
+      message(removing ? "Saved; revoke pending." : "Saved; apply pending.", "warning");
     } else clearBanner();
     generation = result.generation;
     return true;
@@ -163,7 +158,7 @@
     clearBanner();
     const healthResponse = await api("GET", "/api/v1/health");
     const serverResponse = await api("GET", "/api/v1/server");
-    if (!serverResponse.ok) { message("The server settings could not be loaded.", "danger"); return; }
+    if (!serverResponse.ok) { message("Server settings unavailable.", "danger"); return; }
     const summary = await json(serverResponse);
     generation = summary.generation;
     if (!summary.server) {
@@ -181,14 +176,14 @@
     const container = $("health-summary");
     container.replaceChildren();
     const values = [
-      ["Backend", health.backend?.answered ? "reachable" : "unavailable"],
+      ["Backend", health.backend?.answered ? "up" : "down"],
       ["Endpoint", server.advertised_endpoint],
-      ["Listen port", String(server.listen_port)],
-      ["Generation", String(generation)],
-      ["Network", `${server.name} · ${server.tunnel_prefix}`],
+      ["Port", String(server.listen_port)],
+      ["Gen", String(generation)],
+      ["Net", `${server.name} · ${server.tunnel_prefix}`],
     ];
     if (server.ipv6_tunnel_prefix) {
-      values.push(["IPv6 tunnel", `${server.ipv6_server_address} · ${server.ipv6_tunnel_prefix}`]);
+      values.push(["IPv6", `${server.ipv6_server_address} · ${server.ipv6_tunnel_prefix}`]);
     }
     for (const [label, value] of values) {
       const card = document.createElement("div"); card.className = "card";
@@ -198,8 +193,8 @@
     }
     const healthNote = $("health-note");
     healthNote.textContent = health.health?.convergence && health.health.convergence !== "converged"
-      ? "The saved network settings have not been confirmed on the server yet."
-      : "Server settings are saved. Client connection details are only shown when you request an export.";
+      ? "Settings saved; server apply pending."
+      : "Settings saved. Request an export for client details.";
   }
 
   async function loadClients() {
@@ -215,9 +210,9 @@
     const counts = $("health-summary");
     counts.querySelectorAll("[data-product-count]").forEach((item) => item.remove());
     for (const [label, value] of [
-      ["Enabled clients", clients.filter((row) => row.settings.enabled === "enabled").length],
-      ["Disabled clients", clients.filter((row) => row.settings.enabled !== "enabled").length],
-      ["Observed clients", telemetry.size],
+      ["Enabled", clients.filter((row) => row.settings.enabled === "enabled").length],
+      ["Disabled", clients.filter((row) => row.settings.enabled !== "enabled").length],
+      ["Live", telemetry.size],
     ]) {
       const card = document.createElement("div"); card.className = "card"; card.dataset.productCount = "true";
       const title = document.createElement("span"); title.className = "card-label"; title.textContent = label;
@@ -239,8 +234,7 @@
     const pageStart = (clientPage - 1) * clientPageSize;
     const pageClients = visible.slice(pageStart, pageStart + clientPageSize);
     setVisible("client-pagination", visible.length > clientPageSize);
-    $("client-page-label").textContent =
-      visible.length === 0 ? "" : `Page ${clientPage} of ${totalPages} · ${visible.length} matching`;
+    $("client-page-label").textContent = visible.length === 0 ? "" : `Pg ${clientPage}/${totalPages} · ${visible.length}`;
     $("client-prev").disabled = clientPage <= 1;
     $("client-next").disabled = clientPage >= totalPages;
     for (const client of pageClients) {
@@ -248,7 +242,7 @@
       const live = telemetry.get(client.client_id);
       const expiry = client.expiry_state && client.expiry_state !== "none" ? ` · ${client.expiry_state}` : "";
       const state = (client.settings.enabled === "enabled" ? (live?.observation ?? "unknown") : "disabled") + expiry;
-      const drift = live?.drift ? " · needs attention" : "";
+      const drift = live?.drift ? " · drift" : "";
       const handshake = live?.latest_handshake_age_seconds == null ? "Never" : `${live.latest_handshake_age_seconds}s ago`;
       const traffic = live?.rx_bytes == null ? "—" : `↓ ${bytes(live.rx_bytes)} · ↑ ${bytes(live.tx_bytes)}`;
       const addresses = [client.assigned_address, client.assigned_ipv6_address].filter(Boolean).join(" · ");
@@ -277,11 +271,11 @@
   async function loadTelemetry() {
     if (!csrf || document.hidden) return;
     const response = await api("GET", "/api/v1/clients/telemetry");
-    if (!response.ok) { telemetry = new Map(); renderClients(); $("health-note").textContent = "Live network status is unavailable; saved client settings are unchanged."; return; }
+    if (!response.ok) { telemetry = new Map(); renderClients(); $("health-note").textContent = "Live status unavailable."; return; }
     const snapshot = await json(response); telemetry = new Map(snapshot.clients.map((row) => [row.client_id, row]));
     $("health-note").textContent = snapshot.truncated
-      ? `Live status refreshed. ${snapshot.unassociated_peer_count} unassociated peers; client list is truncated.`
-      : `Live status refreshed · ${snapshot.unassociated_peer_count} unassociated peers.`;
+      ? `Live · ${snapshot.unassociated_peer_count} extra peers; truncated.`
+      : `Live · ${snapshot.unassociated_peer_count} extra peers.`;
     renderClients();
   }
 
@@ -306,12 +300,12 @@
     applyRemoteAccessPreset();
     const data = form("setup-form");
     if (isPlaceholderEndpoint(data.advertised_endpoint)) {
-      message("Set a real public endpoint (not the placeholder) before saving.", "danger");
+      message("Set a real public endpoint before saving.", "danger");
       $("setup-form").elements.advertised_endpoint.focus();
       return;
     }
     if (data.remote_access_goal === "vpn_and_lan" && !data.home_lan_prefix.trim()) {
-      message("Enter a home LAN prefix or change the phone access goal.", "danger");
+      message("Enter a home LAN prefix or change phone access.", "danger");
       return;
     }
     const body = {
@@ -325,9 +319,6 @@
     };
     if (data.ipv6_tunnel_prefix.trim()) body.ipv6_tunnel_prefix = data.ipv6_tunnel_prefix.trim();
     if (data.ipv6_server_address.trim()) body.ipv6_server_address = data.ipv6_server_address.trim();
-    // The routing intent is only stated when it is the one that cannot be
-    // derived: everything else follows from the forwarding and masquerade
-    // settings, exactly as it did before the routed-LAN mode existed.
     if (data.network_mode === "gateway") body.mode = "gateway";
     if (data.network_mode === "routed_lan") {
       body.mode = "routed_lan";
@@ -340,7 +331,7 @@
   async function submitCreate(event) {
     event.preventDefault(); clearBanner(); const data = form("create-form");
     const serverResponse = await api("GET", "/api/v1/server");
-    if (!serverResponse.ok) { message("The configured server could not be loaded; try again.", "danger"); return; }
+    if (!serverResponse.ok) { message("Server config unavailable.", "danger"); return; }
     const server = await json(serverResponse);
     const body = { expected_generation: generation, interface_id: server.server.interface_id, label: data.label };
     if (data.ipv6_address.trim()) body.ipv6_address = data.ipv6_address.trim();
@@ -369,12 +360,10 @@
     edit.elements.client_keepalive_seconds.value = client.settings.client_keepalive_seconds ?? "";
     edit.elements.expires_at.value = deadlineLocal(client.expires_at);
     edit.elements.mtu.value = client.mtu ?? "";
-    const template = client.private_key_held_on_device
-      ? "Device-held key: download is a template. "
-      : "";
-    $("preshared-note").textContent = template + (client.preshared_key_configured
-      ? "A preshared key is configured. Generating or clearing it changes the exported configuration. Devices must re-import it. The key is not shown on this page."
-      : "No preshared key is configured. Generating one changes the exported configuration. Devices must re-import it. The key is not shown on this page.");
+    const psk = client.preshared_key_configured ? "PSK set. " : "No PSK. ";
+    const tail = "PSK changes need re-import; key hidden here.";
+    $("preshared-note").textContent =
+      (client.private_key_held_on_device ? "Device key: template export. " : "") + psk + tail;
     $("artifact").replaceChildren(); setVisible("artifact", false); moveBanner($("client-dialog")); $("client-dialog").showModal();
   }
 
@@ -398,7 +387,7 @@
   async function mutateClient(button) {
     const client = clients.find((item) => item.client_id === button.dataset.id); if (!client) return;
     if (button.dataset.action === "edit") { openClient(client); return; }
-    if (button.dataset.action === "delete" && !window.confirm(`Delete ${client.settings.label}? Network access will be removed when the server applies the change.`)) return;
+    if (button.dataset.action === "delete" && !window.confirm(`Delete ${client.settings.label}? Access drops when enforced.`)) return;
     const deleting = button.dataset.action === "delete";
     const disabling = button.dataset.action === "toggle" && client.settings.enabled === "enabled";
     const path = deleting ? `/api/v1/clients/${client.client_id}` : `/api/v1/clients/${client.client_id}/${disabling ? "disable" : "enable"}`;
@@ -421,11 +410,11 @@
       const response = await api("GET", `/api/v1/clients/${id}/config`);
       if (!response.ok) { message("Configuration export is unavailable.", "danger"); return; }
       artifactUrl = URL.createObjectURL(await response.blob());
-      const link = document.createElement("a"); link.href = artifactUrl; link.download = `wg-client-${id}.conf`; link.textContent = "Download client configuration"; target.append(link);
+      const link = document.createElement("a"); link.href = artifactUrl; link.download = `wg-client-${id}.conf`; link.textContent = "Download config"; target.append(link);
       revealArtifact(target);
     } else if (kind === "qr") {
-      const hint = document.createElement("p"); hint.className = "help"; hint.textContent = "Scan from the WireGuard app. Same-phone setup: use a one-time link or another screen, not this QR.";
-      const image = document.createElement("img"); image.src = `/api/v1/clients/${id}/qr`; image.alt = "WireGuard client configuration QR code"; image.className = "qr-image";
+      const hint = document.createElement("p"); hint.className = "help"; hint.textContent = "Scan in WireGuard. Same phone: use a one-time link or another screen.";
+      const image = document.createElement("img"); image.src = `/api/v1/clients/${id}/qr`; image.alt = "WireGuard QR"; image.className = "qr-image";
       image.addEventListener("load", () => revealArtifact(target), { once: true });
       image.addEventListener("error", () => { image.remove(); message("QR export is unavailable.", "danger"); }, { once: true });
       target.append(hint, image);
@@ -435,7 +424,7 @@
       const link = await json(response);
       if (!response.ok) { message("A one-time link could not be created.", "danger"); return; }
       const heading = document.createElement("p");
-      heading.textContent = `Open on the enrolling phone. Expires ${new Date(link.expires_at * 1000).toLocaleString()}. Off-LAN needs HTTPS and --canonical-origin.`;
+      heading.textContent = `Open on the phone. Expires ${new Date(link.expires_at * 1000).toLocaleString()}. Off-LAN: HTTPS + --canonical-origin.`;
       const value = document.createElement("code"); value.className = "share-link"; value.textContent = link.share_url;
       const copy = document.createElement("button"); copy.type = "button"; copy.textContent = "Copy link"; copy.addEventListener("click", async () => { await navigator.clipboard.writeText(link.share_url); copy.textContent = "Copied"; });
       const revoke = document.createElement("button"); revoke.type = "button"; revoke.className = "secondary"; revoke.textContent = "Revoke link";
@@ -481,7 +470,7 @@
     const mode = $("setup-form").elements.network_mode.value;
     if (mode !== "gateway" && mode !== "routed_lan") return;
     const note = document.createElement("p");
-    note.textContent = "The product will not write these lines. An administrator has to add them.";
+    note.textContent = "Administrator must add these lines; wg-basic does not write them.";
     box.append(note);
     if (mode === "gateway" && prerequisites.attachment) {
       for (const line of [prerequisites.attachment.nat_anchor, prerequisites.attachment.filter_anchor, prerequisites.attachment.load_anchor]) {
@@ -515,7 +504,7 @@
       setup.elements.masquerade.checked = false;
       setup.elements.egress_interface.value = "";
       if (prerequisites.host_platform === "macos") setup.elements.egress_interface.placeholder = "en0";
-      else if (prerequisites.host_platform !== "windows") note.textContent = "This host platform is unknown, so setup starts with no forwarding and no masquerade.";
+      else if (prerequisites.host_platform !== "windows") note.textContent = "Unknown host: forwarding and masquerade start off.";
     }
     applyRemoteAccessPreset();
     refreshEndpointWarning();
@@ -577,7 +566,7 @@
     document.querySelectorAll("[data-artifact]").forEach((button) => button.addEventListener("click", () => artifact(button.dataset.artifact)));
     document.addEventListener("visibilitychange", () => { if (document.hidden) stopPolling(); else if (csrf) { void loadTelemetry(); startPolling(); } });
     window.addEventListener("focus", () => { if (!csrf) void loadConsole(); });
-    void loadConsole().catch(() => message("The management service could not be reached.", "danger"));
+    void loadConsole().catch(() => message("Management service unreachable.", "danger"));
   }
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", main); else main();
