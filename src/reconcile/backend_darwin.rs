@@ -452,6 +452,7 @@ impl DarwinNetworkBackend {
                     .map_err(|_| ReconcileError::BackendFailure)
             }
             Mutation::DeleteLink => self.delete_managed_tunnel(interface),
+            Mutation::SetLinkMtu(_) => Err(ReconcileError::BackendFailure),
         }
     }
 

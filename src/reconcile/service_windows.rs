@@ -26,7 +26,7 @@ impl ReconciliationService {
         desired: &DesiredManagedInterface,
     ) -> Result<ReconcilePlanSummary, ReconcileError> {
         desired.validate()?;
-        plan_with_backend(desired, &self.backend)
+        plan_with_backend(desired, &self.backend, None)
     }
 
     pub fn apply(&self, desired: &DesiredManagedInterface) -> Result<ApplyReceipt, ReconcileError> {
