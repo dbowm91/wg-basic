@@ -34,7 +34,7 @@
           <input type="password" id="password" name="password" autocomplete="current-password" required />
           <button type="submit">Sign in</button>
         </form>
-        <p class="note">Set or reset the administrator password locally with <code>wg-basic admin set-password --password-stdin</code>.</p>
+        <p class="note">Set or reset the administrator password locally with <code>wg-basic admin set-password --password-stdin</code>. Minimum length: 12 UTF-8 bytes.</p>
       </section>
 
       <section id="setup-pane" hidden>
@@ -43,14 +43,34 @@
         <form id="setup-form" class="form-grid">
           <label>Tunnel IPv4 range <input name="tunnel_prefix" value="10.77.0.0/24" required /></label>
           <label>Listen port <input name="listen_port" type="number" value="51820" min="1" max="65535" required /></label>
-          <label>Public endpoint <input name="advertised_endpoint" value="vpn.example.com:51820" required /></label>
+          <label>Public endpoint
+            <input name="advertised_endpoint" value="vpn.example.com:51820" required aria-describedby="endpoint-help endpoint-warning" />
+            <span class="help" id="endpoint-help">Public DNS or IPv4 and port; must match your router UDP forward.</span>
+            <span class="note state-warn" id="endpoint-warning" hidden>Replace the placeholder public endpoint before saving.</span>
+          </label>
+          <fieldset class="access-goal">
+            <legend>Phone routes</legend>
+            <label>Client routes
+              <select name="remote_access_goal">
+                <option value="vpn_only" selected>VPN only (split)</option>
+                <option value="vpn_and_lan">VPN + home LAN</option>
+                <option value="full">Full tunnel</option>
+              </select>
+            </label>
+            <label id="home-lan-prefix-row" hidden>Home LAN IPv4 prefix <input name="home_lan_prefix" placeholder="192.168.1.0/24" /></label>
+            <span class="help" id="remote-access-help">VPN-only split reaches VPN peers, not the Pi LAN IP. Full tunnel sends all phone traffic through the VPN.</span>
+          </fieldset>
           <details class="advanced">
             <summary>Advanced network settings</summary>
             <label>Interface name <input name="interface_name" value="wg0" required maxlength="15" /></label>
             <label>Server VPN address <input name="server_address" value="10.77.0.1" required /></label>
             <label>Optional IPv6 tunnel range <input name="ipv6_tunnel_prefix" placeholder="fd77::/64" /></label>
             <label>Optional server IPv6 address <input name="ipv6_server_address" placeholder="fd77::1" /></label>
-            <label>Internet egress interface <input name="egress_interface" value="eth0" required /></label>
+            <label>Internet egress interface
+              <input name="egress_interface" placeholder="eth0 or wlan0" required aria-describedby="egress-help" />
+              <span class="help" id="egress-help">Outbound interface for masquerade. Pi Wi‑Fi: often wlan0. Check: <code>ip -4 route show default</code>.</span>
+              <span class="note" id="egress-note" role="status" hidden></span>
+            </label>
             <fieldset><legend>Default client IPv4 routes</legend><label>Mode <select name="routes_v4_mode"><option value="none">No IPv4 route</option><option value="full">Full tunnel</option><option value="split" selected>Split routes</option></select></label><label>Split prefixes <input name="routes_v4_prefixes" value="10.77.0.0/24" /></label></fieldset>
             <fieldset><legend>Default client IPv6 routes</legend><label>Mode <select name="routes_v6_mode"><option value="none" selected>No IPv6 route</option><option value="full">Full tunnel</option><option value="split">Split routes</option></select></label><label>Split prefixes <input name="routes_v6_prefixes" placeholder="2001:db8:1234::/48" /></label></fieldset>
             <label class="check"><input name="ipv4_forwarding_required" type="checkbox" checked /> Enable IPv4 forwarding</label>
@@ -87,6 +107,8 @@
             <label>DNS servers <input name="dns_servers" placeholder="1.1.1.1, 1.0.0.1" /></label>
             <label>Expires <input name="expires_at" type="datetime-local" /></label>
             <label>MTU <input name="mtu" type="number" min="1280" max="9000" placeholder="omit" /></label>
+            <label>Keepalive seconds <input name="client_keepalive_seconds" type="number" value="25" min="1" max="65535" />
+              <span class="help">Typical for phones (NAT). Clear to omit.</span></label>
             <label class="check"><input name="preshared_key" type="checkbox" /> Generate a preshared key</label>
             <button type="submit">Create client</button><button type="button" class="secondary" id="cancel-create">Cancel</button>
           </form>
@@ -111,7 +133,7 @@
           <fieldset><legend>Client IPv4 routes</legend><label>Mode <select name="routes_v4_mode"><option value="none">No IPv4 route</option><option value="full">Full tunnel</option><option value="split">Split routes</option></select></label><label>Split prefixes <input name="routes_v4_prefixes" placeholder="10.77.0.0/24" /></label></fieldset>
           <fieldset><legend>Client IPv6 routes</legend><label>Mode <select name="routes_v6_mode"><option value="none">No IPv6 route</option><option value="full">Full tunnel</option><option value="split">Split routes</option></select></label><label>Split prefixes <input name="routes_v6_prefixes" placeholder="2001:db8:1234::/48" /></label><span class="help">IPv6 routes require an IPv6 server tunnel range and an IPv6 address assigned to this client. Routed egress must also be configured.</span></fieldset>
           <label>DNS servers <input name="dns_servers" /></label>
-          <label>Keepalive seconds <input name="client_keepalive_seconds" type="number" min="1" max="65535" /></label>
+          <label>Keepalive seconds <input name="client_keepalive_seconds" type="number" min="1" max="65535" placeholder="25" /></label>
           <label>Expires <input name="expires_at" type="datetime-local" /></label>
           <label>MTU <input name="mtu" type="number" min="1280" max="9000" placeholder="omit" /></label>
           <p class="help" id="preshared-note">Generating or clearing a preshared key changes the exported configuration. Devices must re-import it. The key is not shown on this page.</p>
