@@ -26,9 +26,10 @@ root. Use the [manual upgrade](#manual-upgrade) procedure instead.
 
 ## Install from a release
 
-Releases are **checksums-only** (no Minisign signatures). Verify every byte
-against the published SHA-256 digest before installing. See
-[release signing](release-signing.md) for what checksums do and do not prove.
+Releases are checksums-only (no Minisign signatures). Verify every byte against
+the published SHA-256 digest before installing. A SHA-256 match detects
+corruption, but it does not authenticate a publisher. See
+[release signing](release-signing.md) for the release policy and limits.
 
 1. Download from [GitHub releases](https://github.com/dbowm91/wg-basic/releases):
    - `wg-basic-x86_64-unknown-linux-gnu` or
