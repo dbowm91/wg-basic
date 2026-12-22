@@ -40,6 +40,7 @@ pub const APP_CSS: &str = include_str!("assets/app.css");
 
 /// The script, served at `/assets/app.js`.
 pub const APP_JS: &str = include_str!("assets/app.js");
+pub const THEME_JS: &str = include_str!("assets/theme.js");
 pub const ENROLL_HTML: &str = include_str!("assets/enroll.html");
 pub const ENROLL_JS: &str = include_str!("assets/enroll.js");
 
@@ -98,6 +99,13 @@ pub const INVENTORY: &[Asset] = &[
         content_type: "text/javascript; charset=utf-8",
         name: "app.js",
         body: APP_JS,
+        mutates_the_document: true,
+    },
+    Asset {
+        path: "/assets/theme.js",
+        content_type: "text/javascript; charset=utf-8",
+        name: "theme.js",
+        body: THEME_JS,
         mutates_the_document: true,
     },
     Asset {

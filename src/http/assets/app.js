@@ -110,7 +110,9 @@
     }
     if (!response.ok) { message("Save failed. Check values.", "danger"); return false; }
     if (response.status === 202 || result.enforcement !== "converged") {
-      message(removing ? "Saved; revoke pending." : "Saved; apply pending.", "warning");
+      message(removing
+        ? "Saved, but network access has not been confirmed revoked. The server is still applying this change."
+        : "Saved; network application is pending or degraded. The server is still applying this change.", "warning");
     } else clearBanner();
     generation = result.generation;
     return true;
@@ -229,14 +231,14 @@
       if (filters.expiry !== "all" && client.expiry_state !== filters.expiry) return false;
       return true;
     });
-    const totalPages = Math.max(1, Math.ceil(visible.length / clientPageSize));
-    if (clientPage > totalPages) clientPage = totalPages;
-    const pageStart = (clientPage - 1) * clientPageSize;
-    const pageClients = visible.slice(pageStart, pageStart + clientPageSize);
+    const pages = Math.max(1, Math.ceil(visible.length / clientPageSize));
+    if (clientPage > pages) clientPage = pages;
+    const start = (clientPage - 1) * clientPageSize;
+    const pageClients = visible.slice(start, start + clientPageSize);
     setVisible("client-pagination", visible.length > clientPageSize);
-    $("client-page-label").textContent = visible.length === 0 ? "" : `Pg ${clientPage}/${totalPages} · ${visible.length}`;
+    $("client-page-label").textContent = visible.length ? `${clientPage}/${pages}·${visible.length}` : "";
     $("client-prev").disabled = clientPage <= 1;
-    $("client-next").disabled = clientPage >= totalPages;
+    $("client-next").disabled = clientPage >= pages;
     for (const client of pageClients) {
       const row = document.createElement("tr");
       const live = telemetry.get(client.client_id);
@@ -246,10 +248,11 @@
       const handshake = live?.latest_handshake_age_seconds == null ? "Never" : `${live.latest_handshake_age_seconds}s ago`;
       const traffic = live?.rx_bytes == null ? "—" : `↓ ${bytes(live.rx_bytes)} · ↑ ${bytes(live.tx_bytes)}`;
       const addresses = [client.assigned_address, client.assigned_ipv6_address].filter(Boolean).join(" · ");
-      for (const value of [client.settings.label, addresses, state + drift, handshake, traffic]) {
-        const cell = document.createElement("td"); cell.textContent = value; row.append(cell);
+      const labels = ["Client", "VPN address", "State", "Last handshake", "Traffic"];
+      for (const [index, value] of [client.settings.label, addresses, state + drift, handshake, traffic].entries()) {
+        const cell = document.createElement("td"); cell.textContent = value; cell.dataset.label = labels[index]; row.append(cell);
       }
-      const actions = document.createElement("td"); actions.className = "actions";
+      const actions = document.createElement("td"); actions.className = "actions"; actions.dataset.label = "Actions";
       actions.append(action("Edit", "edit", client.client_id, client.settings.label));
       actions.append(action(client.settings.enabled === "enabled" ? "Disable" : "Enable", "toggle", client.client_id, client.settings.label));
       actions.append(action("Delete", "delete", client.client_id, client.settings.label)); row.append(actions); tbody.append(row);
@@ -343,11 +346,7 @@
       body.client_keepalive_seconds = Number(data.client_keepalive_seconds);
     }
     if ($("create-form").elements.preshared_key.checked) body.preshared_key = "generate";
-    if ($("create-form").elements.device_held_key.checked) {
-      const key = data.public_key.trim();
-      if (!key) { message("Enter the client public key.", "danger"); return; }
-      body.public_key = key;
-    }
+    if ($("create-form").elements.device_held_key.checked) { const key = data.public_key.trim(); if (!key) { message("Enter the client public key.", "danger"); return; } body.public_key = key; }
     const response = await api("POST", "/api/v1/clients", body); const result = await json(response);
     if (await refreshAfterMutation(response, result, false)) { $("create-form").reset(); setVisible("create-form", false); }
   }
@@ -360,10 +359,7 @@
     edit.elements.client_keepalive_seconds.value = client.settings.client_keepalive_seconds ?? "";
     edit.elements.expires_at.value = deadlineLocal(client.expires_at);
     edit.elements.mtu.value = client.mtu ?? "";
-    const psk = client.preshared_key_configured ? "PSK set. " : "No PSK. ";
-    const tail = "PSK changes need re-import; key hidden here.";
-    $("preshared-note").textContent =
-      (client.private_key_held_on_device ? "Device key: template export. " : "") + psk + tail;
+    $("preshared-note").textContent = (client.private_key_held_on_device ? "Device key: template export. " : "") + (client.preshared_key_configured ? "PSK set. " : "No PSK. ") + "PSK changes need re-import; key hidden here.";
     $("artifact").replaceChildren(); setVisible("artifact", false); moveBanner($("client-dialog")); $("client-dialog").showModal();
   }
 
@@ -413,7 +409,7 @@
       const link = document.createElement("a"); link.href = artifactUrl; link.download = `wg-client-${id}.conf`; link.textContent = "Download config"; target.append(link);
       revealArtifact(target);
     } else if (kind === "qr") {
-      const hint = document.createElement("p"); hint.className = "help"; hint.textContent = "Scan in WireGuard. Same phone: use a one-time link or another screen.";
+      const hint = document.createElement("p"); hint.className = "help"; hint.textContent = "Scan in WG. Same phone: one-time link or another screen.";
       const image = document.createElement("img"); image.src = `/api/v1/clients/${id}/qr`; image.alt = "WireGuard QR"; image.className = "qr-image";
       image.addEventListener("load", () => revealArtifact(target), { once: true });
       image.addEventListener("error", () => { image.remove(); message("QR export is unavailable.", "danger"); }, { once: true });
@@ -521,16 +517,8 @@
     await refreshAfterMutation(response, result, false);
   }
 
-  async function loadProductMeta() {
-    const response = await fetch("/api/v1/meta", { credentials: "same-origin" });
-    if (!response.ok) return;
-    const meta = await response.json();
-    $("product-version").textContent = `v${meta.version}`;
-    $("product-version").title = meta.releases_url;
-  }
-
   function main() {
-    void loadProductMeta();
+    void fetch("/api/v1/meta",{credentials:"same-origin"}).then((r)=>r.ok?r.json():0).then((m)=>{if(m){$("product-version").textContent="v"+m.version;$("product-version").title=m.releases_url;}});
     $("login-form").addEventListener("submit", login);
     $("setup-form").addEventListener("submit", submitSetup);
     $("setup-form").addEventListener("input", (event) => {
@@ -543,14 +531,8 @@
     $("client-filters").addEventListener("input", () => { clientPage = 1; renderClients(); });
     $("client-prev").addEventListener("click", () => { clientPage -= 1; renderClients(); });
     $("client-next").addEventListener("click", () => { clientPage += 1; renderClients(); });
-    $("client-page-size").addEventListener("change", (event) => {
-      clientPageSize = Number(event.target.value);
-      clientPage = 1;
-      renderClients();
-    });
-    $("device-held-key").addEventListener("change", (event) => {
-      setVisible("client-public-key-label", event.target.checked);
-    });
+    $("client-page-size").addEventListener("change", (e) => { clientPageSize = Number(e.target.value); clientPage = 1; renderClients(); });
+    $("device-held-key").addEventListener("change", (e) => setVisible("client-public-key-label", e.target.checked));
     $("generate-preshared").addEventListener("click", () => setPreshared("generate"));
     $("clear-preshared").addEventListener("click", () => setPreshared("clear"));
     $("create-form").addEventListener("submit", submitCreate);
