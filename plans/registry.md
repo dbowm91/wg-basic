@@ -30,7 +30,7 @@ Implementation handoffs resolve conflicts in this order: canonical specification
 
 ## 2. Current posture
 
-wg-basic is a Linux-first WireGuard management appliance with a privilege-separated management service and typed network service. Keep operator documentation factual; installation and transactional self-update are not implemented. No macOS release is authorized; the M007 must-not-release decision remains in force.
+wg-basic is a Linux-first WireGuard management appliance with a privilege-separated management service and typed network service. Keep operator documentation factual; native Linux systemd installation is documented for qualified targets while transactional self-update remains disabled. No macOS release is authorized; the M007 must-not-release decision remains in force.
 
 ## 3. Active and recent work
 

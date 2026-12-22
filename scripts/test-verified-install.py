@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Guard deployment-status documentation and installer trust labels.
 
-Releases carry no signatures by maintainer decision (R004b waiver), so the
-documentation must not present a production install path as supported.
+Releases carry no signatures by maintainer decision (R004b waiver). Operator
+docs must document the qualified native install path while still disclosing
+checksums-only delivery, absent publisher authentication, and disabled
+transactional self-update.
 """
 
 import subprocess
@@ -17,11 +19,13 @@ def main() -> None:
     docs = (ROOT / "docs/installation.md").read_text(encoding="utf-8")
     wrapper = (ROOT / "release/eggpack/install.sh").read_text(encoding="utf-8")
     required_status = [
-        "A supported production installer and system-service setup are not implemented.",
-        "Releases are checksums-only.",
-        "A SHA-256 match detects corruption, but it does not\nauthenticate a publisher.",
-        "no\nsupported self-update path is available.",
-        "No macOS release is supported.",
+        "wg-basic system install",
+        "Releases are checksums-only",
+        "does not authenticate a publisher",
+        "transactional self-update",
+        "fail closed",
+        "no release is authorized",
+        "manual upgrade",
     ]
     missing_status = [statement for statement in required_status if statement not in docs]
     if missing_status:

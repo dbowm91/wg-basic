@@ -16,7 +16,8 @@ pub use enrollment::{
     MAX_ENROLLMENT_TTL_SECONDS,
 };
 pub use export::{
-    render_config, render_qr_svg, ArtifactError, ClientConfigMaterial, SecretArtifact,
+    render_client_artifact, render_config, render_qr_svg, ArtifactError, ClientConfigMaterial,
+    SecretArtifact,
 };
 pub use model::{
     AdvertisedEndpoint, AdvertisedEndpointError, AuditAction, AuditCursor, AuditEvent,

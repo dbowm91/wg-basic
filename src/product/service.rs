@@ -178,10 +178,7 @@ pub(crate) fn material_from_snapshots(
         .iter()
         .find(|peer| peer.id == client.peer_id)
         .ok_or(ProductError::UnknownClient(client_id))?;
-    let private_key = peer
-        .private_key
-        .clone()
-        .ok_or(ProductError::ClientPrivateKeyUnavailable)?;
+    let private_key = peer.private_key.clone();
     let settings = product
         .clients
         .get(&client_id)
@@ -544,6 +541,8 @@ pub struct ClientCreateCommand {
     pub preshared_key: Option<PresharedKeyRequest>,
     /// Client-config MTU, or null to omit the line.
     pub mtu: Option<u16>,
+    /// When set, the server stores only this public key and exports a template.
+    pub client_public_key: Option<crate::domain::PublicKey>,
 }
 
 /// What an operator may ask the server to do with a client's preshared key.
@@ -637,9 +636,18 @@ impl<'a> ProductService<'a> {
         };
         let client_id = ClientId::new();
         let peer_id = PeerId::new();
-        let client_keypair = crate::domain::generate_keypair().map_err(ProductError::Key)?;
-        let client_key = client_keypair.private_key;
-        let client_public = client_keypair.public_key;
+        let (client_key, client_public, held_on_device) = match command.client_public_key.clone() {
+            Some(public_key) => (None, public_key, true),
+            None => {
+                let client_keypair =
+                    crate::domain::generate_keypair().map_err(ProductError::Key)?;
+                (
+                    Some(client_keypair.private_key.clone()),
+                    client_keypair.public_key,
+                    false,
+                )
+            }
+        };
         let interface_id = command.interface_id;
 
         let route_policy = command
@@ -703,13 +711,23 @@ impl<'a> ProductService<'a> {
                     if interface.peers.iter().any(|peer| peer.id == peer_id) {
                         return Err(StateError::Corrupt("duplicate peer id"));
                     }
+                    if interface
+                        .peers
+                        .iter()
+                        .any(|peer| peer.public_key == client_public)
+                    {
+                        return Err(ProductError::State(StateError::Validation(
+                            crate::domain::StateValidationError::DuplicatePeerKey,
+                        ))
+                        .into_state());
+                    }
 
                     interface.peers.push(DesiredPeer {
                         id: peer_id,
                         public_key: client_public.clone(),
                         // Retained so the client can export its own configuration.
                         // Never projected, never returned, never logged.
-                        private_key: Some(client_key.clone()),
+                        private_key: client_key.clone(),
                         preshared_key: preshared_key.clone(),
                         allowed_ips: std::iter::once(NetworkPrefix::new(host_v4(address)))
                             .chain(ipv6_address.map(|address| NetworkPrefix::new(host_v6(address))))
@@ -765,6 +783,7 @@ impl<'a> ProductService<'a> {
                 expiry_state: super::model::expiry_state(record.expires_at, now),
                 preshared_key_configured: preshared_key.is_some(),
                 mtu: record.mtu,
+                private_key_held_on_device: held_on_device,
             })
             .ok_or(ProductError::ClientMissingAfterMutation(client_id))?;
 
@@ -1381,6 +1400,7 @@ fn assemble_client(
         expiry_state: super::model::expiry_state(record.expires_at, crate::state::now_seconds()),
         preshared_key_configured: peer.preshared_key.is_some(),
         mtu: record.mtu,
+        private_key_held_on_device: peer.private_key.is_none(),
     })
 }
 

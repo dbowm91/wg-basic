@@ -1,154 +1,150 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="referrer" content="no-referrer" />
-    <title>wg-basic</title>
-    <script src="/assets/theme.js"></script>
-    <link rel="stylesheet" href="/assets/app.css" />
-    <link rel="icon" href="data:," />
-  </head>
-  <body>
-    <main>
-      <header class="topbar">
-        <div><h1>wg-basic</h1><p class="subtitle">Private network management</p></div>
-        <div class="topbar-actions">
-          <div class="theme-control" role="group" aria-label="Color theme">
-            <button type="button" class="secondary small theme-choice" data-theme-choice="auto">Auto</button>
-            <button type="button" class="secondary small theme-choice" data-theme-choice="light">Light</button>
-            <button type="button" class="secondary small theme-choice" data-theme-choice="dark">Dark</button>
-          </div>
-          <button type="button" class="secondary" id="logout" hidden>Sign out</button>
-        </div>
-      </header>
-
-      <div id="banner-slot"><p id="banner" role="status" aria-live="polite" hidden></p></div>
-
-      <section id="login-pane">
-        <h2>Sign in</h2>
-        <form id="login-form" autocomplete="on">
-          <label for="username">Username</label>
-          <input type="text" id="username" name="username" autocomplete="username" autocapitalize="none" required />
-          <label for="password">Password</label>
-          <input type="password" id="password" name="password" autocomplete="current-password" required />
-          <button type="submit">Sign in</button>
-        </form>
-        <p class="note">Set or reset the administrator password locally with <code>wg-basic admin set-password --password-stdin</code>. Minimum length: 12 UTF-8 bytes.</p>
-      </section>
-
-      <section id="setup-pane" hidden>
-        <h2>Set up your server</h2>
-        <p>Create the server that clients will connect to. Administrator access is managed locally from the terminal.</p>
-        <form id="setup-form" class="form-grid">
-          <label>Tunnel IPv4 range <input name="tunnel_prefix" value="10.77.0.0/24" required /></label>
-          <label>Listen port <input name="listen_port" type="number" value="51820" min="1" max="65535" required /></label>
-          <label>Public endpoint
-            <input name="advertised_endpoint" value="vpn.example.com:51820" required aria-describedby="endpoint-help endpoint-warning" />
-            <span class="help" id="endpoint-help">Public DNS or IPv4 and port; must match your router UDP forward.</span>
-            <span class="note state-warn" id="endpoint-warning" hidden>Replace the placeholder public endpoint before saving.</span>
-          </label>
-          <fieldset class="access-goal">
-            <legend>Phone routes</legend>
-            <label>Client routes
-              <select name="remote_access_goal">
-                <option value="vpn_only" selected>VPN only (split)</option>
-                <option value="vpn_and_lan">VPN + home LAN</option>
-                <option value="full">Full tunnel</option>
-              </select>
-            </label>
-            <label id="home-lan-prefix-row" hidden>Home LAN IPv4 prefix <input name="home_lan_prefix" placeholder="192.168.1.0/24" /></label>
-            <span class="help" id="remote-access-help">VPN-only split reaches VPN peers, not the Pi LAN IP. Full tunnel sends all phone traffic through the VPN.</span>
-          </fieldset>
-          <details class="advanced">
-            <summary>Advanced network settings</summary>
-            <label>Interface name <input name="interface_name" value="wg0" required maxlength="15" /></label>
-            <label>Server VPN address <input name="server_address" value="10.77.0.1" required /></label>
-            <label>Optional IPv6 tunnel range <input name="ipv6_tunnel_prefix" placeholder="fd77::/64" /></label>
-            <label>Optional server IPv6 address <input name="ipv6_server_address" placeholder="fd77::1" /></label>
-            <label>Internet egress interface
-              <input name="egress_interface" placeholder="eth0 or wlan0" required aria-describedby="egress-help" />
-              <span class="help" id="egress-help">Outbound interface for masquerade. Pi Wi‑Fi: often wlan0. Check: <code>ip -4 route show default</code>.</span>
-              <span class="note" id="egress-note" role="status" hidden></span>
-            </label>
-            <fieldset><legend>Default client IPv4 routes</legend><label>Mode <select name="routes_v4_mode"><option value="none">No IPv4 route</option><option value="full">Full tunnel</option><option value="split" selected>Split routes</option></select></label><label>Split prefixes <input name="routes_v4_prefixes" value="10.77.0.0/24" /></label></fieldset>
-            <fieldset><legend>Default client IPv6 routes</legend><label>Mode <select name="routes_v6_mode"><option value="none" selected>No IPv6 route</option><option value="full">Full tunnel</option><option value="split">Split routes</option></select></label><label>Split prefixes <input name="routes_v6_prefixes" placeholder="2001:db8:1234::/48" /></label></fieldset>
-            <label class="check"><input name="ipv4_forwarding_required" type="checkbox" checked /> Enable IPv4 forwarding</label>
-            <label class="check"><input name="ipv6_forwarding_required" type="checkbox" /> Enable host-wide IPv6 forwarding</label>
-            <span class="help">IPv6 forwarding is opt-in. IPv6 client routes require an IPv6 tunnel range and client address, plus working routed IPv6 egress. Linux applies forwarding globally; disabling this network leaves it enabled. NAT66 is not used.</span>
-            <label class="check"><input name="masquerade" type="checkbox" checked /> Masquerade IPv4 client internet traffic</label>
-            <label>Network policy mode <select name="network_mode"><option value="auto" selected>Automatic (from the forwarding settings)</option><option value="gateway">Gateway</option><option value="routed_lan">Routed LAN (approved destinations only)</option></select></label>
-            <label>Routed LAN destinations <input name="destination_prefixes" placeholder="192.168.9.0/24, 192.168.10.0/24" /></label>
-            <p id="setup-platform-note" class="note" role="status"></p>
-            <div id="setup-attachment"></div>
-            <span class="help">A routed LAN forwards authorized client traffic to the approved downstream prefixes only, never masquerades, and is implemented on macOS only. The filter that bounds it is operator-managed: the product reports the exact rules it observed and refuses to converge when they are missing or have drifted.</span>
-          </details>
-          <button type="submit">Save server settings</button>
-        </form>
-      </section>
-
-      <div id="app-pane" hidden>
-        <section id="health-pane">
-          <div class="section-heading"><h2>Server</h2><button type="button" class="secondary" id="refresh">Refresh</button></div>
-          <div id="health-summary" class="cards"></div>
-          <p id="health-note" class="note" role="status"></p>
-        </section>
-
-        <section id="clients-pane">
-          <div class="section-heading"><h2>Clients</h2><button type="button" id="new-client">Add client</button></div>
-          <form id="client-filters" class="inline-form">
-            <label>Filter <input name="query" placeholder="name or address" /></label>
-            <label>State <select name="enabled"><option value="all">All</option><option value="enabled">Enabled</option><option value="disabled">Disabled</option></select></label>
-            <label>Expiry <select name="expiry"><option value="all">All</option><option value="none">No deadline</option><option value="scheduled">Scheduled</option><option value="expired">Expired</option></select></label>
-          </form>
-          <form id="create-form" class="inline-form" hidden>
-            <label>Client name <input name="label" maxlength="128" required /></label>
-            <label>Requested IPv6 address <input name="ipv6_address" placeholder="automatic" /></label>
-            <label>DNS servers <input name="dns_servers" placeholder="1.1.1.1, 1.0.0.1" /></label>
-            <label>Expires <input name="expires_at" type="datetime-local" /></label>
-            <label>MTU <input name="mtu" type="number" min="1280" max="9000" placeholder="omit" /></label>
-            <label>Keepalive seconds <input name="client_keepalive_seconds" type="number" value="25" min="1" max="65535" />
-              <span class="help">Typical for phones (NAT). Clear to omit.</span></label>
-            <label class="check"><input name="preshared_key" type="checkbox" /> Generate a preshared key</label>
-            <button type="submit">Create client</button><button type="button" class="secondary" id="cancel-create">Cancel</button>
-          </form>
-          <div class="table-wrap"><table class="clients-table"><thead><tr><th>Client</th><th>VPN address</th><th>State</th><th>Last handshake</th><th>Traffic</th><th>Actions</th></tr></thead><tbody id="client-rows"></tbody></table></div>
-          <p id="empty-clients" class="note" hidden>No clients yet. Add a client to create its first connection.</p>
-        </section>
-
-        <section id="audit-pane">
-          <div class="section-heading"><h2>Recent activity</h2><button type="button" class="secondary" id="more-audit" hidden>Older events</button></div>
-          <ol id="audit-list" class="audit-list"></ol>
-          <p id="empty-audit" class="note" hidden>No activity recorded yet.</p>
-        </section>
-      </div>
-
-      <dialog id="client-dialog" aria-labelledby="dialog-title">
-        <div class="section-heading"><h2 id="dialog-title">Edit client</h2><button type="button" class="secondary close-dialog">Close</button></div>
-        <form id="edit-form" class="form-grid">
-          <input type="hidden" name="client_id" />
-          <label>Client name <input name="label" maxlength="128" required /></label>
-          <label>VPN address <input name="address" required /></label>
-          <label>VPN IPv6 address <input name="ipv6_address" /></label>
-          <fieldset><legend>Client IPv4 routes</legend><label>Mode <select name="routes_v4_mode"><option value="none">No IPv4 route</option><option value="full">Full tunnel</option><option value="split">Split routes</option></select></label><label>Split prefixes <input name="routes_v4_prefixes" placeholder="10.77.0.0/24" /></label></fieldset>
-          <fieldset><legend>Client IPv6 routes</legend><label>Mode <select name="routes_v6_mode"><option value="none">No IPv6 route</option><option value="full">Full tunnel</option><option value="split">Split routes</option></select></label><label>Split prefixes <input name="routes_v6_prefixes" placeholder="2001:db8:1234::/48" /></label><span class="help">IPv6 routes require an IPv6 server tunnel range and an IPv6 address assigned to this client. Routed egress must also be configured.</span></fieldset>
-          <label>DNS servers <input name="dns_servers" /></label>
-          <label>Keepalive seconds <input name="client_keepalive_seconds" type="number" min="1" max="65535" placeholder="25" /></label>
-          <label>Expires <input name="expires_at" type="datetime-local" /></label>
-          <label>MTU <input name="mtu" type="number" min="1280" max="9000" placeholder="omit" /></label>
-          <p class="help" id="preshared-note">Generating or clearing a preshared key changes the exported configuration. Devices must re-import it. The key is not shown on this page.</p>
-          <button type="submit">Save changes</button>
-        </form>
-        <div class="artifact-actions">
-          <button type="button" class="secondary" id="generate-preshared">Generate preshared key</button>
-          <button type="button" class="secondary" id="clear-preshared">Clear preshared key</button>
-          <button type="button" class="secondary" data-artifact="config">Download config</button>
-          <button type="button" class="secondary" data-artifact="qr">Show QR code</button>
-          <button type="button" class="secondary" data-artifact="share">Create one-time link</button>
-        </div>
-        <div id="artifact" hidden></div>
-      </dialog>
-    </main>
-    <script src="/assets/app.js"></script>
-  </body>
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="referrer" content="no-referrer" />
+<title>wg-basic</title>
+<script src="/assets/theme.js"></script>
+<link rel="stylesheet" href="/assets/app.css" />
+<link rel="icon" href="data:," />
+</head>
+<body>
+<main>
+<header class="topbar">
+<div><h1>wg-basic</h1><p class="subtitle">Private network management · <span id="product-version">…</span></p></div>
+<div class="topbar-actions">
+<div class="theme-control" role="group" aria-label="Theme">
+<button type="button" class="secondary small theme-choice" data-theme-choice="auto">Auto</button>
+<button type="button" class="secondary small theme-choice" data-theme-choice="light">Light</button>
+<button type="button" class="secondary small theme-choice" data-theme-choice="dark">Dark</button>
+</div>
+<button type="button" class="secondary" id="logout" hidden>Sign out</button>
+</div>
+</header>
+<div id="banner-slot"><p id="banner" role="status" aria-live="polite" hidden></p></div>
+<section id="login-pane">
+<h2>Sign in</h2>
+<form id="login-form" autocomplete="on">
+<label for="username">Username</label>
+<input type="text" id="username" name="username" autocomplete="username" autocapitalize="none" required />
+<label for="password">Password</label>
+<input type="password" id="password" name="password" autocomplete="current-password" required />
+<button type="submit">Sign in</button>
+</form>
+<p class="note">Admin password: <code>wg-basic admin set-password --password-stdin</code> (min 12 bytes).</p>
+</section>
+<section id="setup-pane" hidden>
+<h2>Set up your server</h2>
+<p>Create the VPN server clients join. Admin access is terminal-only.</p>
+<form id="setup-form" class="form-grid">
+<label>Tunnel IPv4 range <input name="tunnel_prefix" value="10.77.0.0/24" required /></label>
+<label>Listen port <input name="listen_port" type="number" value="51820" min="1" max="65535" required /></label>
+<label>Public endpoint
+<input name="advertised_endpoint" value="vpn.example.com:51820" required aria-describedby="endpoint-help endpoint-warning" />
+<span class="help" id="endpoint-help">Public DNS or IPv4 and port; must match your router UDP forward.</span>
+<span class="note state-warn" id="endpoint-warning" hidden>Replace the placeholder public endpoint before saving.</span>
+</label>
+<fieldset class="access-goal">
+<legend>Phone routes</legend>
+<label>Client routes
+<select name="remote_access_goal">
+<option value="vpn_only" selected>VPN only (split)</option>
+<option value="vpn_and_lan">VPN + home LAN</option>
+<option value="full">Full tunnel</option>
+</select>
+</label>
+<label id="home-lan-prefix-row" hidden>Home LAN IPv4 prefix <input name="home_lan_prefix" placeholder="192.168.1.0/24" /></label>
+<span class="help" id="remote-access-help">Split: VPN peers only, not home LAN. Full tunnel: all phone traffic.</span>
+</fieldset>
+<details class="advanced">
+<summary>Advanced network settings</summary>
+<label>Interface name <input name="interface_name" value="wg0" required maxlength="15" /></label>
+<label>Server VPN address <input name="server_address" value="10.77.0.1" required /></label>
+<label>Optional IPv6 tunnel range <input name="ipv6_tunnel_prefix" placeholder="fd77::/64" /></label>
+<label>Optional server IPv6 address <input name="ipv6_server_address" placeholder="fd77::1" /></label>
+<label>Internet egress interface
+<input name="egress_interface" placeholder="eth0 or wlan0" required aria-describedby="egress-help" />
+<span class="help" id="egress-help">Outbound interface for masquerade. Pi Wi‑Fi: often wlan0. Check: <code>ip -4 route show default</code>.</span>
+<span class="note" id="egress-note" role="status" hidden></span>
+</label>
+<fieldset><legend>Default client IPv4 routes</legend><label>Mode <select name="routes_v4_mode"><option value="none">No IPv4 route</option><option value="full">Full tunnel</option><option value="split" selected>Split routes</option></select></label><label>Split prefixes <input name="routes_v4_prefixes" value="10.77.0.0/24" /></label></fieldset>
+<fieldset><legend>Default client IPv6 routes</legend><label>Mode <select name="routes_v6_mode"><option value="none" selected>No IPv6 route</option><option value="full">Full tunnel</option><option value="split">Split routes</option></select></label><label>Split prefixes <input name="routes_v6_prefixes" placeholder="2001:db8:1234::/48" /></label></fieldset>
+<label class="check"><input name="ipv4_forwarding_required" type="checkbox" checked /> Enable IPv4 forwarding</label>
+<label class="check"><input name="ipv6_forwarding_required" type="checkbox" /> Enable host-wide IPv6 forwarding</label>
+<span class="help">IPv6 routes need tunnel range, client address, and routed egress. Host IPv6 forwarding is global. No NAT66.</span>
+<label class="check"><input name="masquerade" type="checkbox" checked /> Masquerade IPv4 client internet traffic</label>
+<label>Network policy mode <select name="network_mode"><option value="auto" selected>Automatic (from the forwarding settings)</option><option value="gateway">Gateway</option><option value="routed_lan">Routed LAN (approved destinations only)</option></select></label>
+<label>Routed LAN destinations <input name="destination_prefixes" placeholder="192.168.9.0/24, 192.168.10.0/24" /></label>
+<p id="setup-platform-note" class="note" role="status"></p>
+<div id="setup-attachment"></div>
+<span class="help">Routed LAN (macOS): approved prefixes only, no masquerade. Missing or drifted pf rules block convergence.</span>
+</details>
+<button type="submit">Save server settings</button>
+</form>
+</section>
+<div id="app-pane" hidden>
+<section id="health-pane">
+<div class="section-heading"><h2>Server</h2><button type="button" class="secondary" id="refresh">Refresh</button></div>
+<div id="health-summary" class="cards"></div>
+<p id="health-note" class="note" role="status"></p>
+</section>
+<section id="clients-pane">
+<div class="section-heading"><h2>Clients</h2><button type="button" id="new-client">Add client</button></div>
+<form id="client-filters" class="inline-form">
+<label>Filter <input name="query" placeholder="name or address" /></label>
+<label>State <select name="enabled"><option value="all">All</option><option value="enabled">Enabled</option><option value="disabled">Disabled</option></select></label>
+<label>Expiry <select name="expiry"><option value="all">All</option><option value="none">No deadline</option><option value="scheduled">Scheduled</option><option value="expired">Expired</option></select></label>
+</form>
+<form id="create-form" class="inline-form" hidden>
+<label>Client name <input name="label" maxlength="128" required /></label>
+<label>Requested IPv6 address <input name="ipv6_address" placeholder="automatic" /></label>
+<label>DNS servers <input name="dns_servers" placeholder="1.1.1.1, 1.0.0.1" /></label>
+<label>Expires <input name="expires_at" type="datetime-local" /></label>
+<label>MTU <input name="mtu" type="number" min="1280" max="9000" placeholder="omit" /></label>
+<label>Keepalive seconds <input name="client_keepalive_seconds" type="number" value="25" min="1" max="65535" />
+<span class="help">Typical for phones (NAT). Clear to omit.</span></label>
+<label class="check"><input name="preshared_key" type="checkbox" /> Generate a preshared key</label>
+<label class="check"><input name="device_held_key" type="checkbox" id="device-held-key" /> Private key stays on the device</label>
+<label id="client-public-key-label" hidden>Client public key <input name="public_key" placeholder="base64 WireGuard public key" autocapitalize="none" /></label>
+<button type="submit">Create client</button><button type="button" class="secondary" id="cancel-create">Cancel</button>
+</form>
+<div class="pagination" id="client-pagination" hidden><button type="button" class="secondary small" id="client-prev">Prev</button><span id="client-page-label" class="note"></span><button type="button" class="secondary small" id="client-next">Next</button><label><select id="client-page-size"><option value="10">10</option><option value="25" selected>25</option><option value="50">50</option><option value="100">100</option></select></label></div>
+<div class="table-wrap"><table class="clients-table"><thead><tr><th>Client</th><th>VPN address</th><th>State</th><th>Last handshake</th><th>Traffic</th><th>Actions</th></tr></thead><tbody id="client-rows"></tbody></table></div>
+<p id="empty-clients" class="note" hidden>No clients yet. Add a client to create its first connection.</p>
+</section>
+<section id="audit-pane">
+<div class="section-heading"><h2>Recent activity</h2><button type="button" class="secondary" id="more-audit" hidden>Older events</button></div>
+<ol id="audit-list" class="audit-list"></ol>
+<p id="empty-audit" class="note" hidden>No activity recorded yet.</p>
+</section>
+</div>
+<dialog id="client-dialog" aria-labelledby="dialog-title">
+<div class="section-heading"><h2 id="dialog-title">Edit client</h2><button type="button" class="secondary close-dialog">Close</button></div>
+<form id="edit-form" class="form-grid">
+<input type="hidden" name="client_id" />
+<label>Client name <input name="label" maxlength="128" required /></label>
+<label>VPN address <input name="address" required /></label>
+<label>VPN IPv6 address <input name="ipv6_address" /></label>
+<fieldset><legend>Client IPv4 routes</legend><label>Mode <select name="routes_v4_mode"><option value="none">No IPv4 route</option><option value="full">Full tunnel</option><option value="split">Split routes</option></select></label><label>Split prefixes <input name="routes_v4_prefixes" placeholder="10.77.0.0/24" /></label></fieldset>
+<fieldset><legend>Client IPv6 routes</legend><label>Mode <select name="routes_v6_mode"><option value="none">No IPv6 route</option><option value="full">Full tunnel</option><option value="split">Split routes</option></select></label><label>Split prefixes <input name="routes_v6_prefixes" placeholder="2001:db8:1234::/48" /></label><span class="help">IPv6 routes need server tunnel range, client address, and egress.</span></fieldset>
+<label>DNS servers <input name="dns_servers" /></label>
+<label>Keepalive seconds <input name="client_keepalive_seconds" type="number" min="1" max="65535" placeholder="25" /></label>
+<label>Expires <input name="expires_at" type="datetime-local" /></label>
+<label>MTU <input name="mtu" type="number" min="1280" max="9000" placeholder="omit" /></label>
+<p class="help" id="preshared-note">PSK changes update exports; clients re-import. Key not shown here.</p>
+<button type="submit">Save changes</button>
+</form>
+<div class="artifact-actions">
+<button type="button" class="secondary" id="generate-preshared">Generate preshared key</button>
+<button type="button" class="secondary" id="clear-preshared">Clear preshared key</button>
+<button type="button" class="secondary" data-artifact="config">Download config</button>
+<button type="button" class="secondary" data-artifact="qr">Show QR code</button>
+<button type="button" class="secondary" data-artifact="share">Create one-time link</button>
+</div>
+<div id="artifact" hidden></div>
+</dialog>
+</main>
+<script src="/assets/app.js"></script>
+</body>
 </html>

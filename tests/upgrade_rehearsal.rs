@@ -19,7 +19,8 @@ use std::{
 const CANDIDATE_FROM_TEST_BUILD: &str = env!("CARGO_BIN_EXE_wg-basic");
 
 /// A migrated client list keeps every historical field and adds only the
-/// schema 9 and 10 defaults: no deadline, no MTU, and no preshared key.
+/// schema 9 and 10 defaults plus API surface defaults: no deadline, no MTU, no
+/// preshared key, and `private_key_held_on_device: false` for server-held keys.
 fn assert_candidate_clients_match_history(
     migrated: &serde_json::Value,
     historical: &serde_json::Value,
@@ -40,6 +41,10 @@ fn assert_candidate_clients_match_history(
         assert_eq!(object.remove("mtu"), Some(serde_json::Value::Null));
         assert_eq!(
             object.remove("preshared_key_configured"),
+            Some(serde_json::Value::Bool(false))
+        );
+        assert_eq!(
+            object.remove("private_key_held_on_device"),
             Some(serde_json::Value::Bool(false))
         );
         assert_eq!(&comparable, expected);

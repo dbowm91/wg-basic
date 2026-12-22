@@ -384,7 +384,7 @@ impl StateStore {
         let Ok(material) = capability else {
             return Ok(None);
         };
-        let Ok(config) = crate::product::render_config(&material) else {
+        let Ok(config) = crate::product::render_client_artifact(&material) else {
             return Ok(None);
         };
         let changed = transaction.execute(

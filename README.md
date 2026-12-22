@@ -34,16 +34,20 @@ service if you no longer need it.
 ## Current status
 
 Linux network control, durable state, management, client enrollment, and
-operational diagnostics are implemented and qualified. A supported product
-installer and transactional self-update are not implemented. Update commands
-fail closed. Releases are checksums-only, with no production signing key or
-trust root. No macOS release is supported.
+operational diagnostics are implemented and qualified. **Native systemd
+installation** (`wg-basic system install`) is supported on x86_64 and aarch64
+GNU Linux with qualified evidence; see [installation](docs/installation.md).
+Transactional self-update is **not** implemented: `update check` / `update run`
+fail closed. Releases are checksums-only (no production signing key). Upgrade
+by verifying a newer release and re-running `system install`. No macOS server
+release is supported.
 
 ## Documentation
 
 | Document | Purpose |
 |---|---|
-| [Deployment status](docs/installation.md) | What is and is not available for installation |
+| [Linux installation](docs/installation.md) | Release install, quickstart, and manual upgrade |
+| [Production deployment](docs/production-deployment.md) | Ports, reverse proxy, HTTPS origin, metrics |
 | [Operations runbook](docs/operations-runbook.md) | Check state, disable networking, and prepare a purge |
 | [State backup and restore](docs/state-backup-restore.md) | Protect, verify, restore, and purge the database |
 | [Client configuration and enrollment](docs/client-enrollment.md) | Export profiles, configure routes, and share one-time links |
