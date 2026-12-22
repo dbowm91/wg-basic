@@ -21,6 +21,14 @@ and QR return a **template** with an empty `PrivateKey =` line and a comment
 that the device must generate the private key locally. One-time enrollment links
 behave the same way for template clients.
 
+**Same phone as the browser:** you cannot scan a QR code displayed on that
+phone. Use **Create one-time link** and open the URL on the phone, transfer the
+downloaded file from another device, or use a second screen for the QR code.
+
+**After a one-time link download:** in the WireGuard app, choose **Import from
+file** or **Import from archive** (platform varies) and select the downloaded
+`.conf` file.
+
 A client without an allowed route policy cannot be exported because its
 `AllowedIPs` would be unusable. A disabled client can still be exported, but it
 will not pass traffic once the disable has been enforced. Check the client

@@ -48,6 +48,54 @@
     return { prefixes: [...familyRoutes(data, "v4"), ...familyRoutes(data, "v6")] };
   }
 
+  function isPlaceholderEndpoint(value) {
+    const endpoint = value.trim().toLowerCase();
+    return !endpoint || /example\.(com|org|net|test)/.test(endpoint);
+  }
+
+  function refreshEndpointWarning() {
+    const field = $("setup-form").elements.advertised_endpoint;
+    const warning = $("endpoint-warning");
+    if (!field || !warning) return;
+    warning.hidden = !isPlaceholderEndpoint(field.value);
+  }
+
+  function refreshEgressNote() {
+    const note = $("egress-note");
+    const field = $("setup-form").elements.egress_interface;
+    if (!note || !field || !prerequisites || prerequisites.host_platform !== "linux") {
+      if (note) note.hidden = true;
+      return;
+    }
+    const name = field.value.trim().toLowerCase();
+    if (name === "eth0") {
+      note.textContent = "Pi on Wi‑Fi often needs wlan0, not eth0.";
+      note.hidden = false;
+    } else {
+      note.hidden = true;
+    }
+  }
+
+  function applyRemoteAccessPreset() {
+    const setup = $("setup-form");
+    if (!setup.elements.remote_access_goal) return;
+    const goal = setup.elements.remote_access_goal.value;
+    const tunnel = setup.elements.tunnel_prefix.value.trim();
+    const homeRow = $("home-lan-prefix-row");
+    if (homeRow) homeRow.hidden = goal !== "vpn_and_lan";
+    if (goal === "vpn_only") {
+      setup.elements.routes_v4_mode.value = "split";
+      setup.elements.routes_v4_prefixes.value = tunnel;
+    } else if (goal === "vpn_and_lan") {
+      const lan = setup.elements.home_lan_prefix.value.trim();
+      setup.elements.routes_v4_mode.value = "split";
+      setup.elements.routes_v4_prefixes.value = [tunnel, lan].filter(Boolean).join(", ");
+    } else if (goal === "full") {
+      setup.elements.routes_v4_mode.value = "full";
+      setup.elements.routes_v4_prefixes.value = "";
+    }
+  }
+
   function setRouteFields(formElement, policy) {
     for (const family of ["v4", "v6"]) {
       const full = family === "v4" ? "0.0.0.0/0" : "::/0";
@@ -254,7 +302,18 @@
   }
 
   async function submitSetup(event) {
-    event.preventDefault(); clearBanner(); const data = form("setup-form");
+    event.preventDefault(); clearBanner();
+    applyRemoteAccessPreset();
+    const data = form("setup-form");
+    if (isPlaceholderEndpoint(data.advertised_endpoint)) {
+      message("Set a real public endpoint (not the placeholder) before saving.", "danger");
+      $("setup-form").elements.advertised_endpoint.focus();
+      return;
+    }
+    if (data.remote_access_goal === "vpn_and_lan" && !data.home_lan_prefix.trim()) {
+      message("Enter a home LAN prefix or change the phone access goal.", "danger");
+      return;
+    }
     const body = {
       expected_generation: generation, interface_name: data.interface_name,
       tunnel_prefix: data.tunnel_prefix, server_address: data.server_address,
@@ -289,6 +348,9 @@
     const createdDeadline = deadlineSeconds(data.expires_at);
     if (createdDeadline != null) body.expires_at = createdDeadline;
     if (data.mtu.trim()) body.mtu = Number(data.mtu);
+    if (data.client_keepalive_seconds !== "" && data.client_keepalive_seconds != null) {
+      body.client_keepalive_seconds = Number(data.client_keepalive_seconds);
+    }
     if ($("create-form").elements.preshared_key.checked) body.preshared_key = "generate";
     if ($("create-form").elements.device_held_key.checked) {
       const key = data.public_key.trim();
@@ -362,15 +424,18 @@
       const link = document.createElement("a"); link.href = artifactUrl; link.download = `wg-client-${id}.conf`; link.textContent = "Download client configuration"; target.append(link);
       revealArtifact(target);
     } else if (kind === "qr") {
+      const hint = document.createElement("p"); hint.className = "help"; hint.textContent = "Scan from the WireGuard app. Same-phone setup: use a one-time link or another screen, not this QR.";
       const image = document.createElement("img"); image.src = `/api/v1/clients/${id}/qr`; image.alt = "WireGuard client configuration QR code"; image.className = "qr-image";
       image.addEventListener("load", () => revealArtifact(target), { once: true });
-      image.addEventListener("error", () => { image.remove(); message("QR export is unavailable.", "danger"); }, { once: true }); target.append(image);
+      image.addEventListener("error", () => { image.remove(); message("QR export is unavailable.", "danger"); }, { once: true });
+      target.append(hint, image);
       if (image.complete && image.naturalWidth > 0) revealArtifact(target);
     } else {
       const response = await api("POST", `/api/v1/clients/${id}/enrollment-links`, { expires_in_seconds: 600 });
       const link = await json(response);
       if (!response.ok) { message("A one-time link could not be created.", "danger"); return; }
-      const heading = document.createElement("p"); heading.textContent = `Share this link once. It reveals VPN credentials and expires ${new Date(link.expires_at * 1000).toLocaleString()}.`;
+      const heading = document.createElement("p");
+      heading.textContent = `Open on the enrolling phone. Expires ${new Date(link.expires_at * 1000).toLocaleString()}. Off-LAN needs HTTPS and --canonical-origin.`;
       const value = document.createElement("code"); value.className = "share-link"; value.textContent = link.share_url;
       const copy = document.createElement("button"); copy.type = "button"; copy.textContent = "Copy link"; copy.addEventListener("click", async () => { await navigator.clipboard.writeText(link.share_url); copy.textContent = "Copied"; });
       const revoke = document.createElement("button"); revoke.type = "button"; revoke.className = "secondary"; revoke.textContent = "Revoke link";
@@ -445,7 +510,6 @@
     if (prerequisites.host_platform === "linux") {
       setup.elements.ipv4_forwarding_required.checked = true;
       setup.elements.masquerade.checked = true;
-      if (!setup.elements.egress_interface.value) setup.elements.egress_interface.value = "eth0";
     } else {
       setup.elements.ipv4_forwarding_required.checked = false;
       setup.elements.masquerade.checked = false;
@@ -453,6 +517,9 @@
       if (prerequisites.host_platform === "macos") setup.elements.egress_interface.placeholder = "en0";
       else if (prerequisites.host_platform !== "windows") note.textContent = "This host platform is unknown, so setup starts with no forwarding and no masquerade.";
     }
+    applyRemoteAccessPreset();
+    refreshEndpointWarning();
+    refreshEgressNote();
     renderAttachment();
   }
 
@@ -477,7 +544,12 @@
     void loadProductMeta();
     $("login-form").addEventListener("submit", login);
     $("setup-form").addEventListener("submit", submitSetup);
-    $("setup-form").addEventListener("input", () => { setupTouched = true; });
+    $("setup-form").addEventListener("input", (event) => {
+      setupTouched = true;
+      if (event.target.name === "advertised_endpoint") refreshEndpointWarning();
+      if (event.target.name === "egress_interface") refreshEgressNote();
+      if (["remote_access_goal", "home_lan_prefix", "tunnel_prefix"].includes(event.target.name)) applyRemoteAccessPreset();
+    });
     $("setup-form").elements.network_mode.addEventListener("change", renderAttachment);
     $("client-filters").addEventListener("input", () => { clientPage = 1; renderClients(); });
     $("client-prev").addEventListener("click", () => { clientPage -= 1; renderClients(); });
