@@ -1,6 +1,6 @@
 use crate::domain::{InterfaceName, NetworkPrefix, PresharedKey, PrivateKey, PublicKey};
 #[cfg(target_os = "linux")]
-mod backend;
+pub(crate) mod backend;
 #[cfg(target_os = "macos")]
 pub mod darwin;
 #[cfg(target_os = "macos")]
@@ -145,6 +145,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "update", content = "value", rename_all = "snake_case")]
+#[derive(Clone)]
 pub enum FieldUpdate<T> {
     Keep,
     Clear,
@@ -157,7 +158,7 @@ impl<T> Default for FieldUpdate<T> {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireGuardDevicePatch {
     #[serde(default)]
@@ -176,7 +177,7 @@ impl WireGuardDevicePatch {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "action", content = "peer", rename_all = "snake_case")]
 pub enum PeerMutation {
     Add(DesiredWireGuardPeer),
@@ -184,7 +185,7 @@ pub enum PeerMutation {
     Remove { public_key: PublicKey },
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DesiredWireGuardPeer {
     pub public_key: PublicKey,
@@ -194,7 +195,7 @@ pub struct DesiredWireGuardPeer {
     pub endpoint: Option<SocketAddr>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireGuardPeerPatch {
     pub public_key: PublicKey,

@@ -566,6 +566,7 @@ mod tests {
                 ownership: OwnershipDeclaration::Managed,
                 lifecycle: LinkLifecycle::Present,
                 admin_up: Some(true),
+                link_mtu: None,
                 owner_tag: OwnerTag::new(installation, interface_id),
                 wireguard: Some(DesiredWireGuardConfiguration {
                     private_key: PrivateKey::new(KEY.into()).unwrap(),
@@ -609,6 +610,7 @@ mod tests {
                 ownership: OwnershipDeclaration::Managed,
                 lifecycle: LinkLifecycle::Absent,
                 admin_up: None,
+                link_mtu: None,
                 owner_tag: OwnerTag::new(installation, interface_id),
                 wireguard: None,
                 addresses: Vec::new(),

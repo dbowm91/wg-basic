@@ -16,9 +16,12 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::OnceLock,
     thread,
     time::{Duration, Instant},
 };
+
+static NFT_VERSION_ACCEPTED: OnceLock<()> = OnceLock::new();
 
 /// Maximum bytes of internally rendered nft batch input.
 pub(crate) const MAX_NFT_INPUT: usize = 32 * 1024;
@@ -53,33 +56,40 @@ pub(crate) fn observe_firewall(
         Err(error) if observe_ipv6_forwarding => return Err(map_io_error(error)),
         Err(_) => None,
     };
-    let output = run_nft(&["-j", "list", "tables"], None)?;
+    let absent_table = TableObservation {
+        present: false,
+        owned: false,
+        legacy_marker: false,
+        rule_markers: BTreeSet::new(),
+        chain_count: 0,
+        rule_count: 0,
+        chain_names: BTreeSet::new(),
+        chains: BTreeMap::new(),
+        rules: BTreeMap::new(),
+    };
+    let output = match run_nft(&["-j", "list", "table", "inet", TABLE_NAME], None) {
+        Ok(output) => output,
+        Err(FirewallError::BackendFailure) => {
+            return Ok(FirewallObservation {
+                forwarding_enabled,
+                ipv6_forwarding_enabled,
+                table: absent_table,
+            });
+        }
+        Err(error) => return Err(error),
+    };
     let json: serde_json::Value =
         serde_json::from_slice(&output).map_err(|_| FirewallError::BackendFailure)?;
-    let tables = json
+    let objects = json
         .get("nftables")
         .and_then(serde_json::Value::as_array)
         .ok_or(FirewallError::BackendFailure)?;
-    let found = tables.iter().find_map(|object| {
-        let table = object.get("table")?;
-        (table.get("family")?.as_str()? == "inet" && table.get("name")?.as_str()? == TABLE_NAME)
-            .then_some(table)
-    });
-    let Some(table) = found else {
+    let table = objects.iter().find_map(|object| object.get("table"));
+    let Some(table) = table else {
         return Ok(FirewallObservation {
             forwarding_enabled,
             ipv6_forwarding_enabled,
-            table: TableObservation {
-                present: false,
-                owned: false,
-                legacy_marker: false,
-                rule_markers: BTreeSet::new(),
-                chain_count: 0,
-                rule_count: 0,
-                chain_names: BTreeSet::new(),
-                chains: BTreeMap::new(),
-                rules: BTreeMap::new(),
-            },
+            table: absent_table,
         });
     };
     let comment = table.get("comment").and_then(serde_json::Value::as_str);
@@ -103,9 +113,6 @@ pub(crate) fn observe_firewall(
             },
         });
     }
-    let output = run_nft(&["-j", "list", "table", "inet", TABLE_NAME], None)?;
-    let json: serde_json::Value =
-        serde_json::from_slice(&output).map_err(|_| FirewallError::BackendFailure)?;
     let mut markers = BTreeSet::new();
     let mut chain_count = 0;
     let mut rule_count = 0;
@@ -251,9 +258,12 @@ pub(crate) fn remove_table() -> Result<(), FirewallError> {
 }
 
 fn run_nft(args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, FirewallError> {
-    let version = run_nft_unchecked(&["--version"], None)?;
-    if !nft_version_supported(&version) {
-        return Err(FirewallError::Unsupported);
+    if NFT_VERSION_ACCEPTED.get().is_none() {
+        let version = run_nft_unchecked(&["--version"], None)?;
+        if !nft_version_supported(&version) {
+            return Err(FirewallError::Unsupported);
+        }
+        let _ = NFT_VERSION_ACCEPTED.set(());
     }
     run_nft_unchecked(args, input)
 }

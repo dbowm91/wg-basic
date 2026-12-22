@@ -35,37 +35,73 @@ impl WireGuardBackend {
         interface: &InterfaceName,
         patch: WireGuardDevicePatch,
     ) -> Result<WireGuardApplyReceipt, WireGuardValidationError> {
-        validate_device_patch(&patch)?;
         let runtime = backend_runtime()?;
         runtime.block_on(async {
             let (connection, mut handle, _) = new_connection().map_err(classify_io_error)?;
             let _connection = tokio::spawn(connection);
-            let mut observed = get_device(&mut handle, interface).await?;
-            let mut no_change = false;
-            let config = match build_patch(interface, patch, &observed, &mut no_change) {
-                Ok(config) => config,
-                Err(error) => {
-                    zeroize_kernel_secrets(&mut observed);
-                    return Err(error);
-                }
-            };
-            if !no_change {
-                if let Err(error) = handle.set(config).await {
-                    zeroize_kernel_secrets(&mut observed);
-                    return Err(classify_netlink_error(error));
-                }
-            }
-            zeroize_kernel_secrets(&mut observed);
+            let disposition =
+                apply_patches_with_handle(interface, std::slice::from_ref(&patch), &mut handle)
+                    .await?;
             Ok(WireGuardApplyReceipt {
                 interface: interface.clone(),
-                disposition: if no_change {
-                    ApplyDisposition::NoChange
-                } else {
-                    ApplyDisposition::Applied
-                },
+                disposition,
             })
         })
     }
+}
+
+/// Applies one or more device patches in a single kernel `set` when possible.
+///
+/// The caller supplies an already-connected handle. One pre-mutation device dump
+/// is performed for the whole batch.
+pub(crate) async fn apply_patches_with_handle(
+    interface: &InterfaceName,
+    patches: &[WireGuardDevicePatch],
+    handle: &mut WireguardHandle,
+) -> Result<ApplyDisposition, WireGuardValidationError> {
+    if patches.is_empty() {
+        return Ok(ApplyDisposition::NoChange);
+    }
+    for patch in patches {
+        validate_device_patch(patch)?;
+    }
+    let mut observed = get_device(handle, interface).await?;
+    let mut config = WireguardParsed::default();
+    config.iface_name = Some(interface.as_str().to_owned());
+    let mut batch_no_change = true;
+    let mut simulated = observed.clone();
+    for patch in patches {
+        let mut no_change = false;
+        let partial = build_patch(interface, patch, &simulated, &mut no_change)?;
+        if let Some(private_key) = partial.private_key {
+            config.private_key = Some(private_key);
+            batch_no_change = false;
+        }
+        if let Some(listen_port) = partial.listen_port {
+            config.listen_port = Some(listen_port);
+            batch_no_change = false;
+        }
+        if let Some(peers) = partial.peers {
+            for peer in &peers {
+                merge_simulated_peer(&mut simulated, peer);
+                batch_no_change = false;
+            }
+            let entry = config.peers.get_or_insert_with(Vec::new);
+            entry.extend(peers);
+        } else if !no_change {
+            batch_no_change = false;
+        }
+    }
+    if batch_no_change {
+        zeroize_kernel_secrets(&mut observed);
+        return Ok(ApplyDisposition::NoChange);
+    }
+    if let Err(error) = handle.set(config).await {
+        zeroize_kernel_secrets(&mut observed);
+        return Err(classify_netlink_error(error));
+    }
+    zeroize_kernel_secrets(&mut observed);
+    Ok(ApplyDisposition::Applied)
 }
 
 fn backend_runtime() -> Result<tokio::runtime::Runtime, WireGuardValidationError> {
@@ -73,6 +109,16 @@ fn backend_runtime() -> Result<tokio::runtime::Runtime, WireGuardValidationError
         .enable_all()
         .build()
         .map_err(|_| WireGuardValidationError::BackendFailure)
+}
+
+pub(crate) async fn observe_device_with_handle(
+    interface: &InterfaceName,
+    handle: &mut WireguardHandle,
+) -> Result<ObservedWireGuardDevice, WireGuardValidationError> {
+    let mut parsed = get_device(handle, interface).await?;
+    let observed = convert_observed(interface.clone(), &parsed)?;
+    zeroize_kernel_secrets(&mut parsed);
+    Ok(observed)
 }
 
 async fn get_device(
@@ -175,13 +221,13 @@ fn convert_observed(
 
 fn build_patch(
     interface: &InterfaceName,
-    patch: WireGuardDevicePatch,
+    patch: &WireGuardDevicePatch,
     observed: &WireguardParsed,
     no_change: &mut bool,
 ) -> Result<WireguardParsed, WireGuardValidationError> {
     let mut config = WireguardParsed::default();
     config.iface_name = Some(interface.as_str().to_owned());
-    match patch.private_key {
+    match &patch.private_key {
         FieldUpdate::Keep => {}
         FieldUpdate::Clear => config.private_key = Some(STANDARD.encode([0_u8; 32])),
         FieldUpdate::Set(key) => config.private_key = Some(key.expose_secret().to_owned()),
@@ -191,14 +237,14 @@ fn build_patch(
         FieldUpdate::Clear => config.listen_port = Some(0),
         FieldUpdate::Set(port) => config.listen_port = Some(port),
     }
-    if let Some(peer_mutation) = patch.peer {
+    if let Some(peer_mutation) = &patch.peer {
         match peer_mutation {
             PeerMutation::Add(peer) => {
                 if peer_exists(observed, peer.public_key.expose()) {
                     return Err(WireGuardValidationError::PeerAlreadyExists);
                 }
                 validate_new_peer_prefixes(observed, peer.public_key.expose(), &peer.allowed_ips)?;
-                config.peers = Some(vec![make_peer(peer)?]);
+                config.peers = Some(vec![make_peer(peer.clone())?]);
             }
             PeerMutation::Update(peer) => {
                 if !peer_exists(observed, peer.public_key.expose()) {
@@ -207,7 +253,7 @@ fn build_patch(
                 if let FieldUpdate::Set(prefixes) = &peer.allowed_ips {
                     validate_new_peer_prefixes(observed, peer.public_key.expose(), prefixes)?;
                 }
-                config.peers = Some(vec![update_peer(peer)?]);
+                config.peers = Some(vec![update_peer(peer.clone())?]);
             }
             PeerMutation::Remove { public_key } => {
                 if !peer_exists(observed, public_key.expose()) {
@@ -284,6 +330,39 @@ fn to_kernel_allowed_ips(
             })
         })
         .collect()
+}
+
+fn merge_simulated_peer(simulated: &mut WireguardParsed, peer: &WireguardPeerParsed) {
+    let peers = simulated.peers.get_or_insert_with(Vec::new);
+    if let Some(public_key) = peer.public_key.as_deref() {
+        if let Some(existing) = peers
+            .iter_mut()
+            .find(|entry| entry.public_key.as_deref() == Some(public_key))
+        {
+            if peer.flags.as_ref().is_some_and(|flags| {
+                flags
+                    .iter()
+                    .any(|flag| matches!(flag, WireguardParsedPeerFlags::RemoveMe))
+            }) {
+                peers.retain(|entry| entry.public_key.as_deref() != Some(public_key));
+                return;
+            }
+            if let Some(allowed_ips) = &peer.allowed_ips {
+                existing.allowed_ips = Some(allowed_ips.clone());
+            }
+            if peer.preshared_key.is_some() {
+                existing.preshared_key = peer.preshared_key.clone();
+            }
+            if peer.persistent_keepalive.is_some() {
+                existing.persistent_keepalive = peer.persistent_keepalive;
+            }
+            if peer.endpoint.is_some() {
+                existing.endpoint = peer.endpoint;
+            }
+            return;
+        }
+    }
+    peers.push(peer.clone());
 }
 
 fn peer_exists(device: &WireguardParsed, key: &str) -> bool {

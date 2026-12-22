@@ -1778,6 +1778,7 @@ fn live_c001_darwin_backend_converges_a_product_shaped_desired_state() {
         ownership: OwnershipDeclaration::Managed,
         lifecycle: LinkLifecycle::Present,
         admin_up: Some(true),
+        link_mtu: None,
         owner_tag: OwnerTag::new(InstallationId::new(), InterfaceId::new()),
         wireguard: Some(DesiredWireGuardConfiguration {
             private_key: keys.private_key,

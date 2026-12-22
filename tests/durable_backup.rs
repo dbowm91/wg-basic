@@ -404,6 +404,7 @@ impl Topology {
             ownership: OwnershipDeclaration::Managed,
             lifecycle: LinkLifecycle::Present,
             admin_up: Some(true),
+            link_mtu: None,
             owner_tag: wg_basic::domain::OwnerTag::new(InstallationId::new(), InterfaceId::new()),
             wireguard: Some(wg_basic::reconcile::DesiredWireGuardConfiguration {
                 private_key: keys.client_private.clone(),

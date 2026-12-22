@@ -1,20 +1,23 @@
-use super::{
-    Mutation, ObservedLinkKind, ObservedManagedInterface, ObservedRoute, ReconcileBackend,
-    ReconcileError,
-};
+use super::apply::{failure_category, plan_reached, MutationBatchError, ReconcileBackend};
+use super::model::DesiredManagedInterface;
+use super::psk_cache::PresharedKeyApplyCache;
+use super::{Mutation, ObservedLinkKind, ObservedManagedInterface, ObservedRoute, ReconcileError};
+use crate::domain::InterfaceName;
 use crate::domain::OwnerTag;
-use crate::{domain::InterfaceName, wireguard::WireGuardBackend};
+use crate::wireguard::backend::{apply_patches_with_handle, observe_device_with_handle};
+use crate::wireguard::WireGuardDevicePatch;
 use futures_util::TryStreamExt;
 use ipnet::IpNet;
+use nl_wireguard::{new_connection, WireguardHandle};
 use rtnetlink::{
-    new_connection,
+    new_connection as rtnl_new_connection,
     packet_route::{
         address::AddressAttribute,
         link::{InfoKind, LinkAttribute, LinkFlags, LinkInfo},
         route::{RouteAddress, RouteAttribute, RouteMessage, RouteType},
         AddressFamily,
     },
-    AddressMessageBuilder, LinkUnspec, LinkWireguard, RouteMessageBuilder,
+    AddressMessageBuilder, Handle, LinkUnspec, LinkWireguard, RouteMessageBuilder,
 };
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -24,8 +27,22 @@ const MAX_OBSERVED_ROUTES: usize = 65_536;
 const MAX_OBSERVED_LINKS: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct LinuxNetworkBackend {
-    wireguard: WireGuardBackend,
+pub struct LinuxNetworkBackend;
+
+impl LinuxNetworkBackend {
+    pub(crate) fn apply_managed_interface(
+        &self,
+        desired: &DesiredManagedInterface,
+        psk_cache: &PresharedKeyApplyCache,
+    ) -> Result<super::model::ApplyReceipt, ReconcileError> {
+        let runtime = backend_runtime()?;
+        runtime.block_on(async {
+            let mut session = LinuxNetlinkSession::connect().await?;
+            session
+                .run_apply_cycle(self, desired, Some(psk_cache))
+                .await
+        })
+    }
 }
 
 impl ReconcileBackend for LinuxNetworkBackend {
@@ -35,189 +52,394 @@ impl ReconcileBackend for LinuxNetworkBackend {
         owner_tag: &OwnerTag,
     ) -> Result<ObservedManagedInterface, ReconcileError> {
         let runtime = backend_runtime()?;
-        let mut observed = runtime.block_on(async {
+        runtime.block_on(async {
+            let mut session = LinuxNetlinkSession::connect().await?;
+            session.observe_interface(self, interface, owner_tag).await
+        })
+    }
+
+    fn apply(&self, interface: &InterfaceName, mutation: Mutation) -> Result<(), ReconcileError> {
+        let runtime = backend_runtime()?;
+        runtime.block_on(async {
+            let mut session = LinuxNetlinkSession::connect().await?;
+            session.apply_mutation(self, interface, mutation).await
+        })
+    }
+
+    fn apply_mutations(
+        &self,
+        interface: &InterfaceName,
+        mutations: Vec<Mutation>,
+    ) -> Result<(), MutationBatchError> {
+        let runtime = backend_runtime().map_err(|error| MutationBatchError { index: 0, error })?;
+        runtime.block_on(async {
+            let mut session = LinuxNetlinkSession::connect()
+                .await
+                .map_err(|error| MutationBatchError { index: 0, error })?;
+            session
+                .apply_mutations_coalesced(self, interface, mutations)
+                .await
+        })
+    }
+}
+
+struct LinuxNetlinkSession {
+    _rtnl_join: tokio::task::JoinHandle<()>,
+    rtnl: Handle,
+    wg: Option<WireguardNetlink>,
+}
+
+struct WireguardNetlink {
+    _join: tokio::task::JoinHandle<()>,
+    handle: WireguardHandle,
+}
+
+impl LinuxNetlinkSession {
+    async fn connect() -> Result<Self, ReconcileError> {
+        let (connection, rtnl, _) =
+            rtnl_new_connection().map_err(|_| ReconcileError::BackendFailure)?;
+        let rtnl_join = tokio::spawn(connection);
+        Ok(Self {
+            _rtnl_join: rtnl_join,
+            rtnl,
+            wg: None,
+        })
+    }
+
+    fn wireguard(&mut self) -> Result<&mut WireguardHandle, ReconcileError> {
+        if self.wg.is_none() {
             let (connection, handle, _) =
                 new_connection().map_err(|_| ReconcileError::BackendFailure)?;
-            let _connection = tokio::spawn(connection);
-
-            let mut links = handle.link().get().match_name(interface.as_str()).execute();
-            let link = match links.try_next().await {
-                Ok(link) => link,
-                Err(error) if is_no_such_device(&error) => None,
-                Err(_) => return Err(ReconcileError::BackendFailure),
-            };
-            let Some(link) = link else {
-                return Ok(ObservedManagedInterface {
-                    interface: interface.clone(),
-                    ifindex: None,
-                    link_kind: None,
-                    admin_up: None,
-                    addresses: Vec::new(),
-                    routes: Vec::new(),
-                    unsupported_route_count: 0,
-                    interface_alias: None,
-                    duplicate_owner_tag: false,
-                    wireguard: None,
-                });
-            };
-
-            let ifindex = link.header.index;
-            let duplicate_owner_tag =
-                duplicate_owner_tag_elsewhere(&handle, owner_tag, ifindex).await?;
-            let interface_alias = link
-                .attributes
-                .iter()
-                .find_map(|attribute| match attribute {
-                    LinkAttribute::IfAlias(alias) => Some(alias.clone()),
-                    _ => None,
-                });
-            let is_wireguard = link.attributes.iter().any(|attribute| match attribute {
-                LinkAttribute::LinkInfo(infos) => infos
-                    .iter()
-                    .any(|info| matches!(info, LinkInfo::Kind(InfoKind::Wireguard))),
-                _ => false,
+            let join = tokio::spawn(connection);
+            self.wg = Some(WireguardNetlink {
+                _join: join,
+                handle,
             });
-            let mut addresses = Vec::new();
-            let mut address_stream = handle
-                .address()
-                .get()
-                .set_link_index_filter(ifindex)
-                .execute();
-            while let Some(message) = address_stream
-                .try_next()
-                .await
-                .map_err(|_| ReconcileError::BackendFailure)?
-            {
-                if let Some(address) = address_from_message(&message) {
-                    if !addresses.contains(&address) {
-                        addresses.push(address);
-                        if addresses.len() > MAX_OBSERVED_ADDRESSES {
-                            return Err(ReconcileError::ResourceLimitExceeded);
-                        }
-                    }
-                }
-            }
-            addresses.sort_by_key(ToString::to_string);
+        }
+        Ok(&mut self.wg.as_mut().expect("initialized above").handle)
+    }
 
-            let mut routes = Vec::new();
-            let mut unsupported_route_count = 0;
-            let mut route_stream = handle.route().get(RouteMessage::default()).execute();
-            while let Some(message) = route_stream
-                .try_next()
+    async fn run_apply_cycle(
+        &mut self,
+        backend: &LinuxNetworkBackend,
+        desired: &DesiredManagedInterface,
+        psk_cache: Option<&PresharedKeyApplyCache>,
+    ) -> Result<super::model::ApplyReceipt, ReconcileError> {
+        use super::model::{ApplyReceipt, ApplyStatus, SafeFailureCategory};
+        use super::planner::plan_execution;
+
+        let before = self
+            .observe_interface(backend, &desired.interface, &desired.owner_tag)
+            .await?;
+        let plan = plan_execution(desired, &before, psk_cache)?;
+        if plan.mutations.is_empty() {
+            return Ok(ApplyReceipt {
+                interface: desired.interface.clone(),
+                status: ApplyStatus::NoChange,
+                planned_actions: Vec::new(),
+                completed_actions: 0,
+                failed_action: None,
+                failure: None,
+                observed_after: Some(before),
+            });
+        }
+        let planned_actions = plan.summary.actions;
+        let mutation_count = planned_actions.len();
+        if let Err(error) = self
+            .apply_mutations_coalesced(backend, &desired.interface, plan.mutations)
+            .await
+        {
+            let completed_actions = error.index;
+            let observed_after = self
+                .observe_interface(backend, &desired.interface, &desired.owner_tag)
                 .await
-                .map_err(|_| ReconcileError::BackendFailure)?
-            {
-                if route_output_interface(&message) != Some(ifindex) {
-                    continue;
-                }
-                if route_table(&message) != 254 {
-                    // The kernel creates local-table routes for assigned addresses;
-                    // those are address-derived, not independently managed routes.
-                    continue;
-                }
-                if message.header.kind != RouteType::Unicast {
-                    unsupported_route_count += 1;
-                    continue;
-                }
-                if let Some(route) = route_from_message(&message) {
-                    routes.push(route);
-                    if routes.len() > MAX_OBSERVED_ROUTES {
+                .ok();
+            let raced_to_desired = observed_after.as_ref().is_some_and(|observed| {
+                plan_execution(desired, observed, psk_cache)
+                    .is_ok_and(|remaining| plan_reached(&remaining))
+            });
+            return Ok(ApplyReceipt {
+                interface: desired.interface.clone(),
+                status: if raced_to_desired {
+                    ApplyStatus::AlreadyConverged
+                } else if completed_actions == 0 {
+                    ApplyStatus::FailedBeforeMutation
+                } else {
+                    ApplyStatus::PartialFailure
+                },
+                failed_action: Some(planned_actions[error.index].clone()),
+                failure: (!raced_to_desired).then_some(failure_category(&error.error)),
+                planned_actions,
+                completed_actions,
+                observed_after,
+            });
+        }
+        let observed_after = match self
+            .observe_interface(backend, &desired.interface, &desired.owner_tag)
+            .await
+        {
+            Ok(observed) => observed,
+            Err(error) => {
+                return Ok(ApplyReceipt {
+                    interface: desired.interface.clone(),
+                    status: ApplyStatus::VerificationFailed,
+                    planned_actions,
+                    completed_actions: mutation_count,
+                    failed_action: None,
+                    failure: Some(failure_category(&error)),
+                    observed_after: None,
+                })
+            }
+        };
+        let converged = plan_execution(desired, &observed_after, psk_cache)
+            .is_ok_and(|remaining| plan_reached(&remaining));
+        if converged {
+            if let Some(cache) = psk_cache {
+                cache.record_desired_interface(desired);
+            }
+        }
+        Ok(ApplyReceipt {
+            interface: desired.interface.clone(),
+            status: if converged {
+                ApplyStatus::Applied
+            } else {
+                ApplyStatus::VerificationFailed
+            },
+            planned_actions,
+            completed_actions: mutation_count,
+            failed_action: None,
+            failure: (!converged).then_some(SafeFailureCategory::KernelRejected),
+            observed_after: Some(observed_after),
+        })
+    }
+
+    async fn observe_interface(
+        &mut self,
+        _backend: &LinuxNetworkBackend,
+        interface: &InterfaceName,
+        owner_tag: &OwnerTag,
+    ) -> Result<ObservedManagedInterface, ReconcileError> {
+        let handle = &self.rtnl;
+        let mut links = handle.link().get().match_name(interface.as_str()).execute();
+        let link = match links.try_next().await {
+            Ok(link) => link,
+            Err(error) if is_no_such_device(&error) => None,
+            Err(_) => return Err(ReconcileError::BackendFailure),
+        };
+        let Some(link) = link else {
+            return Ok(ObservedManagedInterface {
+                interface: interface.clone(),
+                ifindex: None,
+                link_kind: None,
+                admin_up: None,
+                link_mtu: None,
+                addresses: Vec::new(),
+                routes: Vec::new(),
+                unsupported_route_count: 0,
+                interface_alias: None,
+                duplicate_owner_tag: false,
+                wireguard: None,
+            });
+        };
+
+        let ifindex = link.header.index;
+        let duplicate_owner_tag = duplicate_owner_tag_elsewhere(handle, owner_tag, ifindex).await?;
+        let interface_alias = link
+            .attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                LinkAttribute::IfAlias(alias) => Some(alias.clone()),
+                _ => None,
+            });
+        let link_mtu = link
+            .attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                LinkAttribute::Mtu(mtu) => u16::try_from(*mtu).ok(),
+                _ => None,
+            });
+        let is_wireguard = link.attributes.iter().any(|attribute| match attribute {
+            LinkAttribute::LinkInfo(infos) => infos
+                .iter()
+                .any(|info| matches!(info, LinkInfo::Kind(InfoKind::Wireguard))),
+            _ => false,
+        });
+        let mut addresses = Vec::new();
+        let mut address_stream = handle
+            .address()
+            .get()
+            .set_link_index_filter(ifindex)
+            .execute();
+        while let Some(message) = address_stream
+            .try_next()
+            .await
+            .map_err(|_| ReconcileError::BackendFailure)?
+        {
+            if let Some(address) = address_from_message(&message) {
+                if !addresses.contains(&address) {
+                    addresses.push(address);
+                    if addresses.len() > MAX_OBSERVED_ADDRESSES {
                         return Err(ReconcileError::ResourceLimitExceeded);
                     }
-                } else {
-                    unsupported_route_count += 1;
                 }
             }
-            routes.sort_by_key(|route| {
-                (
-                    route.destination.to_string(),
-                    route.output_interface,
-                    route.gateway,
-                )
-            });
-            routes.retain(|route| {
-                !(route.output_interface == Some(ifindex)
-                    && route.gateway.is_none()
-                    && addresses
-                        .iter()
-                        .any(|address| address.trunc() == route.destination.network()))
-            });
+        }
+        addresses.sort_by_key(ToString::to_string);
 
-            Ok(ObservedManagedInterface {
-                interface: interface.clone(),
-                ifindex: Some(ifindex),
-                link_kind: Some(if is_wireguard {
-                    ObservedLinkKind::WireGuard
-                } else {
-                    ObservedLinkKind::Other
-                }),
-                admin_up: Some(link.header.flags.contains(LinkFlags::Up)),
-                addresses,
-                routes,
-                unsupported_route_count,
-                interface_alias,
-                duplicate_owner_tag,
-                wireguard: None,
-            })
-        })?;
+        let scoped_query = RouteMessageBuilder::<IpAddr>::new()
+            .output_interface(ifindex)
+            .build();
+        let mut collected = collect_routes_for_ifindex(handle, scoped_query, ifindex).await?;
+        // Kernels that ignore RTA_OIF on a dump may still return routes in the
+        // scoped request; userspace always filters by ifindex. An empty result
+        // with no netlink messages at all may mean the filter was dropped, so
+        // fall back to the full main-table walk used before this optimization.
+        if !collected.saw_netlink_message {
+            collected =
+                collect_routes_for_ifindex(handle, RouteMessage::default(), ifindex).await?;
+        }
+        let mut routes = collected.routes;
+        let unsupported_route_count = collected.unsupported_route_count;
+        routes.sort_by_key(|route| {
+            (
+                route.destination.to_string(),
+                route.output_interface,
+                route.gateway,
+            )
+        });
+        routes.retain(|route| {
+            !(route.output_interface == Some(ifindex)
+                && route.gateway.is_none()
+                && addresses
+                    .iter()
+                    .any(|address| address.trunc() == route.destination.network()))
+        });
+
+        let mut observed = ObservedManagedInterface {
+            interface: interface.clone(),
+            ifindex: Some(ifindex),
+            link_kind: Some(if is_wireguard {
+                ObservedLinkKind::WireGuard
+            } else {
+                ObservedLinkKind::Other
+            }),
+            admin_up: Some(link.header.flags.contains(LinkFlags::Up)),
+            link_mtu,
+            addresses,
+            routes,
+            unsupported_route_count,
+            interface_alias,
+            duplicate_owner_tag,
+            wireguard: None,
+        };
         if observed.link_kind == Some(ObservedLinkKind::WireGuard) {
+            let wg_handle = self.wireguard()?;
             observed.wireguard = Some(
-                self.wireguard
-                    .observe_device(interface)
+                observe_device_with_handle(interface, wg_handle)
+                    .await
                     .map_err(ReconcileError::WireGuard)?,
             );
         }
         Ok(observed)
     }
 
-    fn apply(&self, interface: &InterfaceName, mutation: Mutation) -> Result<(), ReconcileError> {
-        match mutation {
-            Mutation::ConfigureWireGuard(patch) => self
-                .wireguard
-                .apply_patch(interface, patch)
-                .map(|_| ())
-                .map_err(ReconcileError::WireGuard),
-            Mutation::CreateWireGuardLink { owner_tag } => {
-                self.with_handle(|handle| async move {
-                    // The kernel accepts IFLA_IFALIAS in RTM_NEWLINK but
-                    // silently discards it, so a created link is tagged with an
-                    // immediate follow-up RTM_SETLINK. Both calls belong to this
-                    // one logical mutation.
-                    //
-                    // A crash between the two leaves an untagged link. That is
-                    // deliberate: the planner treats an untagged same-name
-                    // WireGuard link as a conflict rather than adopting it, so a
-                    // partially created link requires operator cleanup instead
-                    // of silent adoption.
-                    handle
-                        .link()
-                        .add(LinkWireguard::new(interface.as_str()).build())
-                        .execute()
-                        .await
-                        .map_err(|_| ReconcileError::BackendFailure)?;
-
-                    let index = lookup_link_index(&handle, interface).await?;
-                    let message = LinkUnspec::new_with_index(index)
-                        .append_extra_attribute(LinkAttribute::IfAlias(owner_tag.as_str()))
-                        .build();
-                    handle
-                        .link()
-                        .set(message)
-                        .execute()
-                        .await
-                        .map_err(|_| ReconcileError::BackendFailure)
-                })
+    async fn apply_mutations_coalesced(
+        &mut self,
+        backend: &LinuxNetworkBackend,
+        interface: &InterfaceName,
+        mutations: Vec<Mutation>,
+    ) -> Result<(), MutationBatchError> {
+        let mut index = 0usize;
+        while index < mutations.len() {
+            if matches!(mutations[index], Mutation::ConfigureWireGuard(_)) {
+                let start = index;
+                while index < mutations.len()
+                    && matches!(mutations[index], Mutation::ConfigureWireGuard(_))
+                {
+                    index += 1;
+                }
+                let batch = mutations[start..index]
+                    .iter()
+                    .filter_map(|mutation| match mutation {
+                        Mutation::ConfigureWireGuard(patch) => Some(patch.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                if let Err(error) = self.apply_wireguard_batch(backend, interface, &batch).await {
+                    return Err(MutationBatchError {
+                        index: start,
+                        error,
+                    });
+                }
+                continue;
             }
-            Mutation::DeleteLink => self.with_handle(|handle| async move {
-                let index = lookup_link_index(&handle, interface).await?;
+            let mutation = mutations[index].clone();
+            if let Err(error) = self.apply_mutation(backend, interface, mutation).await {
+                return Err(MutationBatchError { index, error });
+            }
+            index += 1;
+        }
+        Ok(())
+    }
+
+    async fn apply_wireguard_batch(
+        &mut self,
+        backend: &LinuxNetworkBackend,
+        interface: &InterfaceName,
+        patches: &[WireGuardDevicePatch],
+    ) -> Result<(), ReconcileError> {
+        let handle = self.wireguard()?;
+        apply_patches_with_handle(interface, patches, handle)
+            .await
+            .map_err(ReconcileError::WireGuard)?;
+        let _ = backend;
+        Ok(())
+    }
+
+    async fn apply_mutation(
+        &mut self,
+        backend: &LinuxNetworkBackend,
+        interface: &InterfaceName,
+        mutation: Mutation,
+    ) -> Result<(), ReconcileError> {
+        let _ = backend;
+        let handle = &self.rtnl;
+        match mutation {
+            Mutation::ConfigureWireGuard(patch) => {
+                let wg = self.wireguard()?;
+                apply_patches_with_handle(interface, std::slice::from_ref(&patch), wg)
+                    .await
+                    .map_err(ReconcileError::WireGuard)?;
+            }
+            Mutation::CreateWireGuardLink { owner_tag } => {
+                handle
+                    .link()
+                    .add(LinkWireguard::new(interface.as_str()).build())
+                    .execute()
+                    .await
+                    .map_err(|_| ReconcileError::BackendFailure)?;
+
+                let index = lookup_link_index(handle, interface).await?;
+                let message = LinkUnspec::new_with_index(index)
+                    .append_extra_attribute(LinkAttribute::IfAlias(owner_tag.as_str()))
+                    .build();
+                handle
+                    .link()
+                    .set(message)
+                    .execute()
+                    .await
+                    .map_err(|_| ReconcileError::BackendFailure)?;
+            }
+            Mutation::DeleteLink => {
+                let index = lookup_link_index(handle, interface).await?;
                 handle
                     .link()
                     .del(index)
                     .execute()
                     .await
-                    .map_err(|_| ReconcileError::BackendFailure)
-            }),
-            Mutation::SetLinkUp(up) => self.with_handle(|handle| async move {
+                    .map_err(|_| ReconcileError::BackendFailure)?;
+            }
+            Mutation::SetLinkUp(up) => {
                 let builder = LinkUnspec::new_with_name(interface.as_str());
                 let message = if up {
                     builder.up().build()
@@ -229,74 +451,112 @@ impl ReconcileBackend for LinuxNetworkBackend {
                     .set(message)
                     .execute()
                     .await
-                    .map_err(|_| ReconcileError::BackendFailure)
-            }),
-            Mutation::AddAddress(address) => self.with_handle(|handle| async move {
-                let index = lookup_link_index(&handle, interface).await?;
+                    .map_err(|_| ReconcileError::BackendFailure)?;
+            }
+            Mutation::SetLinkMtu(mtu) => {
+                let index = lookup_link_index(handle, interface).await?;
+                let message = LinkUnspec::new_with_index(index)
+                    .mtu(u32::from(mtu))
+                    .build();
+                handle
+                    .link()
+                    .set(message)
+                    .execute()
+                    .await
+                    .map_err(|_| ReconcileError::BackendFailure)?;
+            }
+            Mutation::AddAddress(address) => {
+                let index = lookup_link_index(handle, interface).await?;
                 handle
                     .address()
                     .add(index, address.addr(), address.prefix_len())
                     .execute()
                     .await
-                    .map_err(|_| ReconcileError::BackendFailure)
-            }),
-            Mutation::RemoveAddress(address) => self.with_handle(|handle| async move {
-                let index = lookup_link_index(&handle, interface).await?;
+                    .map_err(|_| ReconcileError::BackendFailure)?;
+            }
+            Mutation::RemoveAddress(address) => {
+                let index = lookup_link_index(handle, interface).await?;
                 handle
                     .address()
                     .del(address_message(address, index))
                     .execute()
                     .await
-                    .map_err(|_| ReconcileError::BackendFailure)
-            }),
-            Mutation::AddRoute(route) => self.with_handle(|handle| async move {
-                let index = lookup_link_index(&handle, interface).await?;
+                    .map_err(|_| ReconcileError::BackendFailure)?;
+            }
+            Mutation::AddRoute(route) => {
+                let index = lookup_link_index(handle, interface).await?;
                 handle
                     .route()
                     .add(route_message(&route, index)?)
                     .execute()
                     .await
-                    .map_err(|_| ReconcileError::BackendFailure)
-            }),
-            Mutation::RemoveRoute(route) => self.with_handle(|handle| async move {
-                let index = lookup_link_index(&handle, interface).await?;
+                    .map_err(|_| ReconcileError::BackendFailure)?;
+            }
+            Mutation::RemoveRoute(route) => {
+                let index = lookup_link_index(handle, interface).await?;
                 handle
                     .route()
                     .del(route_message(&route, index)?)
                     .execute()
                     .await
-                    .map_err(|_| ReconcileError::BackendFailure)
-            }),
+                    .map_err(|_| ReconcileError::BackendFailure)?;
+            }
         }
-    }
-}
-
-impl LinuxNetworkBackend {
-    fn with_handle<T, F>(
-        &self,
-        operation: impl FnOnce(rtnetlink::Handle) -> F,
-    ) -> Result<T, ReconcileError>
-    where
-        F: std::future::Future<Output = Result<T, ReconcileError>>,
-    {
-        let runtime = backend_runtime()?;
-        runtime.block_on(async {
-            let (connection, handle, _) =
-                new_connection().map_err(|_| ReconcileError::BackendFailure)?;
-            let _connection = tokio::spawn(connection);
-            operation(handle).await
-        })
+        Ok(())
     }
 }
 
 /// Reports whether another link on this host carries the same owner tag.
-///
-/// Owner-tag uniqueness must be proven, but a duplicate is an operator problem
-/// rather than something to resolve by guessing which interface is canonical.
-/// The enumeration is bounded so a pathological host cannot make one apply
-/// unbounded.
+struct CollectedRoutes {
+    routes: Vec<ObservedRoute>,
+    unsupported_route_count: usize,
+    /// True when the stream delivered at least one route netlink message.
+    saw_netlink_message: bool,
+}
+
+async fn collect_routes_for_ifindex(
+    handle: &Handle,
+    query: RouteMessage,
+    ifindex: u32,
+) -> Result<CollectedRoutes, ReconcileError> {
+    let mut routes = Vec::new();
+    let mut unsupported_route_count = 0;
+    let mut saw_netlink_message = false;
+    let mut route_stream = handle.route().get(query).execute();
+    while let Some(message) = route_stream
+        .try_next()
+        .await
+        .map_err(|_| ReconcileError::BackendFailure)?
+    {
+        saw_netlink_message = true;
+        if route_output_interface(&message) != Some(ifindex) {
+            continue;
+        }
+        if route_table(&message) != 254 {
+            continue;
+        }
+        if message.header.kind != RouteType::Unicast {
+            unsupported_route_count += 1;
+            continue;
+        }
+        if let Some(route) = route_from_message(&message) {
+            routes.push(route);
+            if routes.len() > MAX_OBSERVED_ROUTES {
+                return Err(ReconcileError::ResourceLimitExceeded);
+            }
+        } else {
+            unsupported_route_count += 1;
+        }
+    }
+    Ok(CollectedRoutes {
+        routes,
+        unsupported_route_count,
+        saw_netlink_message,
+    })
+}
+
 async fn duplicate_owner_tag_elsewhere(
-    handle: &rtnetlink::Handle,
+    handle: &Handle,
     owner_tag: &OwnerTag,
     exclude_index: u32,
 ) -> Result<bool, ReconcileError> {
@@ -337,7 +597,7 @@ fn is_no_such_device(error: &rtnetlink::Error) -> bool {
 }
 
 async fn lookup_link_index(
-    handle: &rtnetlink::Handle,
+    handle: &Handle,
     interface: &InterfaceName,
 ) -> Result<u32, ReconcileError> {
     let mut links = handle.link().get().match_name(interface.as_str()).execute();

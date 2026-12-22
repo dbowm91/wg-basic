@@ -248,6 +248,7 @@ fn present_desired(owner_tag: OwnerTag, private_key: PrivateKey) -> DesiredManag
         ownership: OwnershipDeclaration::Managed,
         lifecycle: LinkLifecycle::Present,
         admin_up: Some(true),
+        link_mtu: None,
         owner_tag,
         wireguard: Some(DesiredWireGuardConfiguration {
             private_key,
@@ -274,6 +275,7 @@ fn absent_desired(owner_tag: OwnerTag) -> DesiredManagedInterface {
         ownership: OwnershipDeclaration::Managed,
         lifecycle: LinkLifecycle::Absent,
         admin_up: None,
+        link_mtu: None,
         owner_tag,
         wireguard: None,
         addresses: vec![DesiredAddress {

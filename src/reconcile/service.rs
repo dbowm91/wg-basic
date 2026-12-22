@@ -2,9 +2,10 @@
 //!
 //! One installation-wide lock serializes observe/plan/apply/verify sequences.
 
-use super::apply::{apply_with_backend, plan_with_backend};
+use super::apply::plan_with_backend;
 use super::linux::LinuxNetworkBackend;
 use super::model::{ApplyReceipt, DesiredManagedInterface, ReconcileError, ReconcilePlanSummary};
+use super::psk_cache::PresharedKeyApplyCache;
 use std::sync::Mutex;
 
 /// One installation-wide lock serializes observe/plan/apply/verify sequences.
@@ -13,11 +14,12 @@ use std::sync::Mutex;
 pub struct ReconciliationService {
     backend: LinuxNetworkBackend,
     mutation_lock: Mutex<()>,
+    psk_cache: PresharedKeyApplyCache,
 }
 
 impl Default for ReconciliationService {
     fn default() -> Self {
-        Self::new(LinuxNetworkBackend::default())
+        Self::new(LinuxNetworkBackend)
     }
 }
 
@@ -26,6 +28,7 @@ impl ReconciliationService {
         Self {
             backend,
             mutation_lock: Mutex::new(()),
+            psk_cache: PresharedKeyApplyCache::default(),
         }
     }
 
@@ -34,7 +37,7 @@ impl ReconciliationService {
         desired: &DesiredManagedInterface,
     ) -> Result<ReconcilePlanSummary, ReconcileError> {
         desired.validate()?;
-        plan_with_backend(desired, &self.backend)
+        plan_with_backend(desired, &self.backend, Some(&self.psk_cache))
     }
 
     pub fn apply(&self, desired: &DesiredManagedInterface) -> Result<ApplyReceipt, ReconcileError> {
@@ -43,13 +46,14 @@ impl ReconciliationService {
             .mutation_lock
             .lock()
             .map_err(|_| ReconcileError::BackendFailure)?;
-        apply_with_backend(desired, &self.backend)
+        self.backend
+            .apply_managed_interface(desired, &self.psk_cache)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::apply::ReconcileBackend;
+    use super::super::apply::{apply_with_backend, ReconcileBackend};
     use super::super::model::{
         ApplyStatus, DesiredAddress, DesiredManagedInterface, LinkLifecycle,
         ObservedManagedInterface, OwnershipDeclaration, ResourcePresence,
@@ -84,6 +88,7 @@ mod tests {
             ownership: OwnershipDeclaration::Managed,
             lifecycle: LinkLifecycle::Present,
             admin_up: Some(true),
+            link_mtu: None,
             wireguard: None,
             addresses: vec![DesiredAddress {
                 address: "10.0.0.1/24".parse().unwrap(),
@@ -99,6 +104,7 @@ mod tests {
             ifindex: Some(7),
             link_kind: Some(ObservedLinkKind::WireGuard),
             admin_up: Some(false),
+            link_mtu: None,
             addresses: Vec::new(),
             routes: Vec::new(),
             unsupported_route_count: 0,
