@@ -255,6 +255,7 @@ fn create(service: &ProductService<'_>, label: &str) -> wg_basic::product::Produ
             expires_at: None,
             preshared_key: None,
             mtu: None,
+            client_public_key: None,
         })
         .expect("client create");
     client
@@ -423,6 +424,7 @@ fn a_stale_expected_generation_is_refused_and_commits_nothing() {
         expires_at: None,
         preshared_key: None,
         mtu: None,
+        client_public_key: None,
     });
 
     assert!(matches!(
@@ -470,6 +472,7 @@ fn concurrent_same_generation_creates_have_exactly_one_winner() {
                     expires_at: None,
                     preshared_key: None,
                     mtu: None,
+                    client_public_key: None,
                 })
             }));
         }
@@ -573,6 +576,7 @@ fn a_requested_address_is_honoured_and_a_conflict_is_refused() {
             expires_at: None,
             preshared_key: None,
             mtu: None,
+            client_public_key: None,
         })
         .unwrap();
     assert_eq!(chosen.assigned_address.to_string(), "10.8.0.50/32");
@@ -590,6 +594,7 @@ fn a_requested_address_is_honoured_and_a_conflict_is_refused() {
         expires_at: None,
         preshared_key: None,
         mtu: None,
+        client_public_key: None,
     });
     assert!(
         matches!(
@@ -1235,6 +1240,7 @@ fn a_refused_mutation_appends_no_audit_row_and_does_not_advance_the_generation()
         expires_at: None,
         preshared_key: None,
         mtu: None,
+        client_public_key: None,
     });
 
     assert_eq!(store.current_generation().unwrap(), before_generation);
@@ -1381,6 +1387,7 @@ fn an_exhausted_pool_is_reported_rather_than_wrapping() {
         expires_at: None,
         preshared_key: None,
         mtu: None,
+        client_public_key: None,
     });
     assert!(
         matches!(
@@ -1465,6 +1472,7 @@ fn product_mutation_is_serialised_by_the_store_lock() {
                 expires_at: None,
                 preshared_key: None,
                 mtu: None,
+                client_public_key: None,
             });
             outcomes.lock().unwrap().push(
                 result
@@ -1537,6 +1545,7 @@ fn create_with(
             expires_at,
             preshared_key,
             mtu,
+            client_public_key: None,
         })
         .map(|(client, _)| client)
 }
@@ -1615,7 +1624,12 @@ fn a_past_deadline_is_refused_and_a_due_client_is_disabled_in_id_order() {
     let kept = service
         .client_config_material(first.client_id)
         .expect("a disabled client keeps its config");
-    assert!(!kept.private_key.expose_secret().is_empty());
+    assert!(!kept
+        .private_key
+        .as_ref()
+        .expect("server-held key")
+        .expose_secret()
+        .is_empty());
     let projected = wg_basic::state::project(
         &installed.store.load().unwrap().state,
         installed

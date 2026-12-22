@@ -41,6 +41,8 @@ pages.
 | `GET` | `/api/v1/clients/telemetry` | session | none | — | none |
 | `GET` | `/api/v1/audit` | session | none | — | none |
 | `GET` | `/api/v1/audit/<unix-seconds>/<event-uuid>` | session | none | — | none |
+| `GET` | `/api/v1/meta` | none | none | — | none |
+| `GET` | `/metrics/json` | none | none | — | none |
 | `GET`  | `/healthz`          | none    | none     | —      | none |
 | `GET`  | `/`                 | none    | none     | —      | none |
 | `GET`  | `/assets/app.css`   | none    | none     | —      | none |
@@ -49,7 +51,9 @@ pages.
 | `GET` | `/assets/enroll.js` | none | none | — | none |
 
 Login uses its 4 KiB bound. Product JSON mutations each use an explicit 8 KiB
-bound; read routes accept no body. Static shell/enrollment assets answer only
+bound; read routes accept no body. `GET /api/v1/meta` returns a version hint and
+release URL. `GET /metrics/json` answers only when `serve` was started with
+`--metrics`; otherwise it is `404`. Static shell/enrollment assets answer only
 `GET` and are matched exactly from a closed table — there is no prefix rule, so
 `/assets/` and `/assets/app.css.map` are `404`. Client IDs must be canonical lowercase
 UUIDs, and dynamic routes require an exact segment count.

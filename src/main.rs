@@ -67,6 +67,9 @@ enum Command {
         /// rather than being merely permitted.
         #[arg(long)]
         allow_non_loopback: bool,
+        /// Expose a small JSON metrics snapshot at `/metrics/json`.
+        #[arg(long)]
+        metrics: bool,
     },
     /// Privileged local network service; exposes typed WireGuard, network, and firewall operations.
     Netd {
@@ -337,12 +340,14 @@ fn run_darwin(command: Option<Command>) -> Result<(), String> {
             http_bind,
             canonical_origin,
             allow_non_loopback,
+            metrics,
         }) => serve(
             state,
             socket,
             http_bind,
             canonical_origin,
             allow_non_loopback,
+            metrics,
         ),
         Some(Command::Reconcile { state, socket }) => {
             let runtime = wg_basic::management::ManagementRuntime::open(&state, &socket)
@@ -794,12 +799,14 @@ fn run_linux(command: Option<Command>) -> Result<(), String> {
             http_bind,
             canonical_origin,
             allow_non_loopback,
+            metrics,
         }) => serve(
             state,
             socket,
             http_bind,
             canonical_origin,
             allow_non_loopback,
+            metrics,
         ),
         Some(Command::Reconcile { state, socket }) => {
             let runtime = wg_basic::management::ManagementRuntime::open(&state, &socket)
@@ -1965,12 +1972,14 @@ fn run_windows(command: Option<Command>) -> Result<(), String> {
             http_bind,
             canonical_origin,
             allow_non_loopback,
+            metrics,
         }) => serve(
             state,
             socket,
             http_bind,
             canonical_origin,
             allow_non_loopback,
+            metrics,
         ),
         Some(Command::Reconcile { state, socket }) => {
             let runtime = wg_basic::management::ManagementRuntime::open(&state, &socket)
@@ -2199,6 +2208,7 @@ fn serve(
     http_bind: String,
     canonical_origin: Option<String>,
     allow_non_loopback: bool,
+    metrics: bool,
 ) -> Result<(), String> {
     use wg_basic::http::ServeConfig;
 
@@ -2238,7 +2248,8 @@ fn serve(
         (None, false) => {
             ServeConfig::new(state, socket, &http_bind).map_err(|error| error.to_string())?
         }
-    };
+    }
+    .with_metrics_enabled(metrics);
     let _lease = wg_basic::state::ServiceLease::acquire(&config.state_path)
         .map_err(|error| error.to_string())?;
     let (signal, wait) = tokio::sync::oneshot::channel::<()>();

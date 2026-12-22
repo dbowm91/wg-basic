@@ -34,16 +34,19 @@ service if you no longer need it.
 ## Current status
 
 Linux network control, durable state, management, client enrollment, and
-operational diagnostics are implemented and qualified. Qualified Linux system
-install and checksums-only transactional `wg-basic update` are implemented.
-Releases use HTTPS plus manifest-bound SHA-256 integrity (no Minisign trust
-root). No macOS release is supported.
+operational diagnostics are implemented and qualified. **Native systemd
+installation** (`wg-basic system install`) is supported on x86_64 and aarch64
+GNU Linux with qualified evidence. **Checksums-only transactional**
+`wg-basic update` is implemented (HTTPS plus manifest-bound SHA-256 integrity;
+no Minisign trust root). See [installation](docs/installation.md). Upgrade
+manually when the updater cannot run. No macOS server release is supported.
 
 ## Documentation
 
 | Document | Purpose |
 |---|---|
-| [Installation and update](docs/installation.md) | Install, checksum verify, and `wg-basic update` |
+| [Linux installation and update](docs/installation.md) | Release install, `wg-basic update`, and manual upgrade |
+| [Production deployment](docs/production-deployment.md) | Ports, reverse proxy, HTTPS origin, metrics |
 | [Operations runbook](docs/operations-runbook.md) | Check state, disable networking, and prepare a purge |
 | [State backup and restore](docs/state-backup-restore.md) | Protect, verify, restore, and purge the database |
 | [Client configuration and enrollment](docs/client-enrollment.md) | Export profiles, configure routes, and share one-time links |

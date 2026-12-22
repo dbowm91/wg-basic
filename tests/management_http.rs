@@ -124,7 +124,7 @@ impl Harness {
             .build()
             .expect("valid runtime config");
         let handle = server
-            .start_with_service(ManagementService::new(api_for(client)))
+            .start_with_service(ManagementService::new(api_for(client), false))
             .await
             .expect("loopback bind succeeds");
         let addr = handle.local_addr();
@@ -381,7 +381,7 @@ async fn a_worker_that_is_stopped_becomes_a_bounded_503() {
         .expect("valid defaults");
     let server = Server::builder().runtime(config).build().unwrap();
     let handle = server
-        .start_with_service(ManagementService::new(api_for(client.clone())))
+        .start_with_service(ManagementService::new(api_for(client.clone()), false))
         .await
         .expect("loopback bind succeeds");
     let addr = handle.local_addr();
@@ -677,7 +677,7 @@ async fn logout_without_a_csrf_token_changes_nothing() {
         .build()
         .unwrap();
     let handle = server
-        .start_with_service(ManagementService::new(api_for(client)))
+        .start_with_service(ManagementService::new(api_for(client), false))
         .await
         .expect("loopback bind succeeds");
     let addr = handle.local_addr();
@@ -827,7 +827,7 @@ async fn authenticated_product_crud_uses_generation_cas_and_reports_degraded_com
         .build()
         .unwrap();
     let handle = server
-        .start_with_service(ManagementService::new(api_for(client)))
+        .start_with_service(ManagementService::new(api_for(client), false))
         .await
         .unwrap();
     let addr = handle.local_addr();
@@ -923,7 +923,7 @@ async fn authenticated_product_crud_uses_generation_cas_and_reports_degraded_com
         created.body
     );
     assert!(
-        !created.body.to_lowercase().contains("private_key"),
+        !created.body.to_lowercase().contains("\"private_key\""),
         "{}",
         created.body
     );
@@ -1390,15 +1390,20 @@ async fn the_cookie_profile_follows_the_canonical_origin_not_the_connection() {
         .build()
         .unwrap();
     let handle = server
-        .start_with_service(ManagementService::new(AuthenticatedApi::new(
-            client.clone(),
-            Arc::new(OriginPolicy::behind_https_proxy(bind, "https://vpn.example.com").unwrap()),
-            Arc::new(LoginLimiter::new(
-                Bucket::per_second(1000, 1000),
-                Bucket::per_second(1000, 1000),
-                16,
-            )),
-        )))
+        .start_with_service(ManagementService::new(
+            AuthenticatedApi::new(
+                client.clone(),
+                Arc::new(
+                    OriginPolicy::behind_https_proxy(bind, "https://vpn.example.com").unwrap(),
+                ),
+                Arc::new(LoginLimiter::new(
+                    Bucket::per_second(1000, 1000),
+                    Bucket::per_second(1000, 1000),
+                    16,
+                )),
+            ),
+            false,
+        ))
         .await
         .expect("loopback bind succeeds");
     let addr = handle.local_addr();
@@ -1498,7 +1503,7 @@ async fn an_expired_session_stops_authenticating() {
         .build()
         .unwrap();
     let handle = server
-        .start_with_service(ManagementService::new(api_for(client)))
+        .start_with_service(ManagementService::new(api_for(client), false))
         .await
         .expect("loopback bind succeeds");
     let addr = handle.local_addr();

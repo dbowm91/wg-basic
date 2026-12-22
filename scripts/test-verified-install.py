@@ -2,9 +2,10 @@
 """Guard deployment-status documentation and installer trust labels.
 
 Releases carry no Minisign signatures by maintainer decision (R004b waiver;
-R005 checksum-only production update). Documentation must describe qualified
-Linux install and integrity-bound self-update without claiming publisher
-authentication from checksums alone.
+R005 checksum-only production update). Operator docs must document the
+qualified native install path, integrity-bound transactional self-update, and
+checksums-only limits without claiming publisher authentication from digests
+alone.
 """
 
 import subprocess
@@ -19,16 +20,20 @@ def main() -> None:
     docs = (ROOT / "docs/installation.md").read_text(encoding="utf-8")
     wrapper = (ROOT / "release/eggpack/install.sh").read_text(encoding="utf-8")
     required_status = [
+        "wg-basic system install",
         "checksums-only",
-        "detect corruption; they do not\ncryptographically authenticate a publisher",
-        "No macOS release is supported.",
+        "do not cryptographically\nauthenticate a publisher",
         "wg-basic update check",
         "wg-basic update run",
         "Minisign production signing is not\nused",
+        "no release is authorized",
+        "## Manual upgrade",
     ]
     forbidden_status = [
         "A supported production installer and system-service setup are not implemented.",
         "no\nsupported self-update path is available.",
+        "Transactional self-update is **not** implemented",
+        "update run` fail closed because there is no production signing trust",
     ]
     missing_status = [statement for statement in required_status if statement not in docs]
     if missing_status:

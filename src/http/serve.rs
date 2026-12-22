@@ -73,6 +73,8 @@ pub struct ServeConfig {
     pub http: ManagementHttpConfig,
     /// The canonical external origin and the allowed `Host` set.
     pub origin: OriginPolicy,
+    /// Expose a small JSON metrics snapshot at `/metrics/json`.
+    pub metrics_enabled: bool,
 }
 
 impl ServeConfig {
@@ -100,6 +102,7 @@ impl ServeConfig {
             netd_socket: netd_socket.into(),
             http,
             origin,
+            metrics_enabled: false,
         })
     }
 
@@ -127,6 +130,7 @@ impl ServeConfig {
             netd_socket: netd_socket.into(),
             http,
             origin,
+            metrics_enabled: false,
         })
     }
 
@@ -146,7 +150,14 @@ impl ServeConfig {
             netd_socket: netd_socket.into(),
             http,
             origin,
+            metrics_enabled: false,
         })
+    }
+
+    /// Enables or disables the optional `/metrics/json` route.
+    pub fn with_metrics_enabled(mut self, enabled: bool) -> Self {
+        self.metrics_enabled = enabled;
+        self
     }
 
     /// The limiter this deployment runs with.
@@ -276,6 +287,7 @@ pub async fn run_publishing(
                 Arc::new(config.origin.clone()),
                 config.limiter(),
             ),
+            config.metrics_enabled,
         ))
         .await?;
     let bound = handle.local_addr();

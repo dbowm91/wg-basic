@@ -15,6 +15,12 @@ to display the same configuration as a QR code. The export is generated only
 after you request it. Responses use `Cache-Control: no-store`, and closing the
 client editor clears the displayed artifact.
 
+When you create a client with **Private key stays on the device**, you supply
+the client's WireGuard public key and wg-basic stores only that key. Download
+and QR return a **template** with an empty `PrivateKey =` line and a comment
+that the device must generate the private key locally. One-time enrollment links
+behave the same way for template clients.
+
 **Same phone as the browser:** you cannot scan a QR code displayed on that
 phone. Use **Create one-time link** and open the URL on the phone, transfer the
 downloaded file from another device, or use a second screen for the QR code.

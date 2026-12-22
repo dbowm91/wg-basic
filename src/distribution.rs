@@ -746,11 +746,13 @@ pub fn install_local(candidate: &Path) -> Result<(), String> {
     let _lock = InstallLock::acquire(&lock_path).map_err(|error| error.to_string())?;
 
     let old = read_metadata(system_dir)?;
-    if old
-        .as_ref()
-        .is_some_and(|receipt| receipt.version != version)
-    {
-        return Err("Exact-version repair only; version changes require the updater".into());
+    if let Some(previous) = &old {
+        if previous.version != version {
+            crate::release::require_newer(&previous.version, version).map_err(|_| {
+                "installed version is newer than the candidate; downgrade is not supported"
+                    .to_owned()
+            })?;
+        }
     }
     let binary_sha256 = sha256(&fs::read(&candidate).map_err(|_| "candidate cannot be read")?);
     // An existing destination is replaceable only after the receipt and the
