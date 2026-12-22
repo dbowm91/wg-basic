@@ -47,5 +47,6 @@ root). No macOS release is supported.
 | [Operations runbook](docs/operations-runbook.md) | Check state, disable networking, and prepare a purge |
 | [State backup and restore](docs/state-backup-restore.md) | Protect, verify, restore, and purge the database |
 | [Client configuration and enrollment](docs/client-enrollment.md) | Export profiles, configure routes, and share one-time links |
+| [Raspberry Pi and phone setup](docs/raspberry-pi-phone-setup.md) | Pi install, home router, and remote phone access |
 | [Development](docs/development.md) | Local services, build gates, and test fixtures |
 | [Architecture overview](architecture/overview.md) | System design and component index |
