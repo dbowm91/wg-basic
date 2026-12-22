@@ -2,8 +2,8 @@
 
 This guide covers the currently available state and network commands. Examples
 use the Linux default state and socket paths; replace them with the paths used
-by your processes. A supported product installer and transactional self-update
-are not implemented. No macOS release is supported.
+by your processes. See [installation and update](installation.md) for install
+and `wg-basic update` procedures. No macOS release is supported.
 
 ## Protect the state database
 

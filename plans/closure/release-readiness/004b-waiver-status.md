@@ -15,10 +15,9 @@ are waived as a body, not deferred: there is no pending key operation.
 
 ## What stays true
 
-- `PRODUCTION_PUBLIC_KEY=None`; `update check` and `update run` fail
-  closed before network access. No update path exists or is claimed, so no
-  update path can be subverted. Every future release requires a fresh
-  install until a trust root is ever provisioned.
+- `PRODUCTION_PUBLIC_KEY=None`; Minisign production update was fail-closed at
+  waiver time. R005 (2026-12-22) later authorized checksum-only production
+  update; this waiver still applies to **signed** production only.
 - Release provenance is unchanged: frozen tag → source SHA, CI-built
   artifacts, staging receipt + run-bound provenance receipt, digest-bound
   manifest, byte-verified draft and public assets (see `004a-status.md`).

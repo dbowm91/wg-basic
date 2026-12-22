@@ -72,12 +72,12 @@ Expected direct dependencies after exact publication/version qualification:
 
 The implementation should prefer exact-compatible published versions proven together, not Git/path dependencies in release builds.
 
-At planning time:
+At planning time (historical M001/M004 handoff):
 
-- core/acquisition/eggpack adapter are published at 0.1.3;
-- curl is pinned at 0.1.2 and service at 0.1.3; the latter includes the closed M010 failed-unit quiescence correction and M011 publication evidence.
+- core/acquisition/eggpack adapter were published at 0.1.3;
+- curl was pinned at 0.1.2 and service at 0.1.3.
 
-M001/M004 must resolve and pin a registry-only compatible graph and record it.
+Current repository evidence (R005): Eggup **0.2.1**, `eggpack-manifest` **0.1.2**, `eggup-curl`/`eggup-service` **0.2.0** — see `Cargo.toml`.
 
 ### Eggpack
 

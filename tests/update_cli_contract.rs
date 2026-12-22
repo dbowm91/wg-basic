@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-//! Stable CLI contract for the implemented, fail-closed update commands.
+//! Stable CLI contract for the implemented update commands.
 
 use std::process::Command;
 

@@ -8,9 +8,11 @@ use sha2::{Digest, Sha256};
 
 pub const PRODUCT_ID: &str = "wg-basic";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Production release trust root. Maintainers provision this public key only
-/// after verifying a signed draft; fixture keys must never be substituted.
+/// Optional Minisign production trust root. Remains unset under the checksums-only
+/// waiver; production update uses manifest-bound SHA-256 integrity instead.
 pub const PRODUCTION_PUBLIC_KEY: Option<&str> = None;
+/// Journal provenance label when release metadata is authenticated by integrity only.
+pub const CHECKSUM_ONLY_AUTHENTICITY_ID: &str = "checksums-only-manifest";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinuxTarget {
@@ -81,11 +83,11 @@ pub fn verify_artifact_bytes(
     expected_sha256: &[u8; 32],
 ) -> Result<(), &'static str> {
     if bytes.len() as u64 != expected_size {
-        return Err("release artifact size does not match signed manifest");
+        return Err("release artifact size does not match release manifest");
     }
     let actual: [u8; 32] = Sha256::digest(bytes).into();
     if &actual != expected_sha256 {
-        return Err("release artifact digest does not match signed manifest");
+        return Err("release artifact digest does not match release manifest");
     }
     Ok(())
 }
@@ -104,7 +106,20 @@ pub fn verify_manifest(
         .map_err(|_| "release manifest signature verification failed")
 }
 
-/// Authenticate, parse, and enforce product/release/target policy in that order.
+/// Parse and enforce product/release/target policy on manifest bytes fetched over
+/// HTTPS. SHA-256 bindings detect corruption only; they do not authenticate a publisher.
+pub fn authenticate_release_manifest_integrity(
+    manifest: &[u8],
+    expected_release: &str,
+    current_version: &str,
+    target: LinuxTarget,
+) -> Result<ManifestProjection, &'static str> {
+    let projection = eggup_eggpack::project_json(manifest, target.triple())
+        .map_err(|_| "release manifest has no valid selected target")?;
+    validate_authenticated_projection(projection, expected_release, current_version, target)
+}
+
+/// Minisign-authenticate, parse, and enforce product/release/target policy in that order.
 pub fn authenticate_release_manifest(
     manifest: &[u8],
     signature_text: &str,
@@ -235,6 +250,27 @@ mod tests {
         assert!(verify_manifest(b"changed", FIXTURE_SIGNATURE, FIXTURE_PUBLIC_KEY).is_err());
         let wrong_key = FIXTURE_PUBLIC_KEY.replace("RWQf6LRC", "RWQf6LRA");
         assert!(verify_manifest(b"test", FIXTURE_SIGNATURE, &wrong_key).is_err());
+    }
+
+    #[test]
+    fn integrity_manifest_is_projected_before_policy_without_minisign() {
+        let projection = authenticate_release_manifest_integrity(
+            RELEASE_FIXTURE.as_bytes(),
+            "0.2.0",
+            "0.1.0",
+            LinuxTarget::X86_64,
+        )
+        .expect("fixture manifest is policy-compliant");
+        assert!(
+            matches!(projection, ManifestProjection::Installable { ref artifacts, .. } if artifacts.len() == 1 && artifacts[0].exact_size == 4)
+        );
+        assert!(authenticate_release_manifest_integrity(
+            RELEASE_FIXTURE.as_bytes(),
+            "0.2.0",
+            "0.2.0",
+            LinuxTarget::X86_64,
+        )
+        .is_err());
     }
 
     #[test]

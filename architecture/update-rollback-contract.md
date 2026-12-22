@@ -3,22 +3,25 @@
 This contract is Phase 9 output for Phase 10. It describes the required
 transaction around a candidate binary and the authoritative SQLite database.
 The CLI exposes `update check`, `update run`, and `update recover`. The updater
-contains bounded release discovery, signature-before-projection, candidate
-integrity validation, durable journaling, service lifecycle, state backup and
-restore, health gating, and crash recovery. No production trust root exists
-by maintainer decision (checksums-only releases), so `update check` and
-`update run` fail before network access. M004's C001 retry/recovery invariants and C002 installed-system traffic, target,
-and operator-contract qualification are closed. Production update is
-unavailable without a trust root, and none is planned. M005 lifecycle qualification
+contains bounded release discovery, manifest-bound release authentication,
+candidate integrity validation, durable journaling, service lifecycle, state
+backup and restore, health gating, and crash recovery. Production releases are
+checksums-only: authentication is HTTPS delivery plus `release-manifest.json`
+and artifact SHA-256 evidence. Checksums detect corruption, not publisher
+identity (same assurance model as eggsact). Minisign verification remains for
+fixtures and an optional future trust root; `PRODUCTION_PUBLIC_KEY` is not
+provisioned. M004's C001 retry/recovery invariants and C002 installed-system traffic, target,
+and operator-contract qualification are closed. M005 lifecycle qualification
 is closed; its evidence is recorded in
 `plans/closure/distribution/005-status.md`.
 
 The M001 verify-only release foundation is strictly closed and implemented in
 `src/release.rs`: stable version policy, the two canonical GNU target mappings,
-Minisign verification, and Eggpack ReleaseManifest projection after signature
-verification. M004's updater composes those primitives, but production release
-operations remain fail-closed without a trust root, which by maintainer
-decision will not be provisioned. C001 and C002's
+Minisign verification (fixture and optional future production), and Eggpack
+ReleaseManifest projection after authenticity checks. M004's updater composes
+those primitives; production uses the integrity-only manifest path authorized in
+`plans/closure/release-readiness/005-checksum-only-update-authorization.md`.
+C001 and C002's
 real systemd crash-window, retry, rollback, enabled/disabled traffic, target,
 and operator-document qualifications passed hosted CI. M005 also closed the
 broader install/update/uninstall lifecycle proof.
@@ -136,7 +139,7 @@ a candidate failure.
 If recovery is interrupted while preparing its database staging file, the next
 recovery uses a distinct private name and validates the original transaction
 backup again. A failed, transitioning, or otherwise ambiguous systemd service
-classification is never treated as stopped. The pinned Eggup-service 0.1.3
+classification is never treated as stopped. The pinned Eggup-service adapter
 adapter keeps `ActiveState=failed` classified as `Unknown`, but its typed stop
 operation recognizes that exact owned manager state and reports completion
 only after rechecking ownership, manager state, pending jobs, process IDs, and

@@ -15,4 +15,4 @@
 
 - `README.md` is the operator entry point (summary only, not a second manual).
 - Procedures live in `docs/development.md` (gates, local netd/serve, fixtures), `docs/operations-runbook.md`, `docs/state-backup-restore.md`, and `docs/client-enrollment.md`.
-- Installation and transactional self-update are not implemented (Phase 10 planned, M001 ready); never document them as available.
+- Qualified Linux install and checksums-only transactional self-update are implemented (R005); never document Minisign production signing as available without a trust root.

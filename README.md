@@ -34,16 +34,16 @@ service if you no longer need it.
 ## Current status
 
 Linux network control, durable state, management, client enrollment, and
-operational diagnostics are implemented and qualified. A supported product
-installer and transactional self-update are not implemented. Update commands
-fail closed. Releases are checksums-only, with no production signing key or
-trust root. No macOS release is supported.
+operational diagnostics are implemented and qualified. Qualified Linux system
+install and checksums-only transactional `wg-basic update` are implemented.
+Releases use HTTPS plus manifest-bound SHA-256 integrity (no Minisign trust
+root). No macOS release is supported.
 
 ## Documentation
 
 | Document | Purpose |
 |---|---|
-| [Deployment status](docs/installation.md) | What is and is not available for installation |
+| [Installation and update](docs/installation.md) | Install, checksum verify, and `wg-basic update` |
 | [Operations runbook](docs/operations-runbook.md) | Check state, disable networking, and prepare a purge |
 | [State backup and restore](docs/state-backup-restore.md) | Protect, verify, restore, and purge the database |
 | [Client configuration and enrollment](docs/client-enrollment.md) | Export profiles, configure routes, and share one-time links |
