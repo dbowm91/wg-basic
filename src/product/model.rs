@@ -389,6 +389,8 @@ pub struct ProductClient {
     pub preshared_key_configured: bool,
     /// Client-config MTU, or null when the export omits the line.
     pub mtu: Option<u16>,
+    /// When true, only a configuration template can be exported.
+    pub private_key_held_on_device: bool,
 }
 
 /// Operator-facing summary of the managed server.

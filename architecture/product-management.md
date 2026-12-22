@@ -79,6 +79,7 @@ Ordinary response shapes contain identifiers, public keys, labels, addresses,
 routes, DNS policy, keepalive policy, timestamps, and bounded enforcement
 metadata. A client summary also carries `expires_at`, a derived
 `expiry_state` of `none`, `scheduled`, or `expired`, `preshared_key_configured`,
+`private_key_held_on_device` (template export only; no retained private key),
 and `mtu`. Private keys, preshared key bytes, and enrollment tokens are absent
 from the projection types. Config and QR are explicit secret-bearing exports and
 always use `Cache-Control: no-store`; config is an attachment. A configured

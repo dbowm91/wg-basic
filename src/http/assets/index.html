@@ -11,7 +11,7 @@
   <body>
     <main>
       <header class="topbar">
-        <div><h1>wg-basic</h1><p class="subtitle">Private network management</p></div>
+        <div><h1>wg-basic</h1><p class="subtitle">Private network management · <span id="product-version">…</span></p></div>
         <button type="button" class="secondary" id="logout" hidden>Sign out</button>
       </header>
 
@@ -80,8 +80,16 @@
             <label>Expires <input name="expires_at" type="datetime-local" /></label>
             <label>MTU <input name="mtu" type="number" min="1280" max="9000" placeholder="omit" /></label>
             <label class="check"><input name="preshared_key" type="checkbox" /> Generate a preshared key</label>
+            <label class="check"><input name="device_held_key" type="checkbox" id="device-held-key" /> Private key stays on the device</label>
+            <label id="client-public-key-label" hidden>Client public key <input name="public_key" placeholder="base64 WireGuard public key" autocapitalize="none" /></label>
             <button type="submit">Create client</button><button type="button" class="secondary" id="cancel-create">Cancel</button>
           </form>
+          <div class="pagination" id="client-pagination" hidden>
+            <button type="button" class="secondary small" id="client-prev">Previous</button>
+            <span id="client-page-label" class="note"></span>
+            <button type="button" class="secondary small" id="client-next">Next</button>
+            <label>Per page <select id="client-page-size"><option value="10">10</option><option value="25" selected>25</option><option value="50">50</option><option value="100">100</option></select></label>
+          </div>
           <div class="table-wrap"><table><thead><tr><th>Client</th><th>VPN address</th><th>State</th><th>Last handshake</th><th>Traffic</th><th>Actions</th></tr></thead><tbody id="client-rows"></tbody></table></div>
           <p id="empty-clients" class="note" hidden>No clients yet. Add a client to create its first connection.</p>
         </section>

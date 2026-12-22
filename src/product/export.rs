@@ -16,7 +16,8 @@ const QUIET_ZONE: i32 = 4;
 
 /// Validated material needed for one ordinary client configuration.
 pub struct ClientConfigMaterial {
-    pub private_key: PrivateKey,
+    /// Absent when the private key is held only on the client device.
+    pub private_key: Option<PrivateKey>,
     pub address: IpAddr,
     pub ipv6_address: Option<IpNet>,
     pub dns_servers: Vec<IpAddr>,
@@ -73,8 +74,87 @@ pub enum ArtifactError {
     NoAllowedRoutes,
 }
 
+/// Renders a full client configuration, or a template when the server does not
+/// retain the client's private key.
+pub fn render_client_artifact(
+    material: &ClientConfigMaterial,
+) -> Result<SecretArtifact, ArtifactError> {
+    match &material.private_key {
+        Some(key) => render_full_config(material, key),
+        None => render_config_template(material),
+    }
+}
+
 /// Renders one deterministic, standard WireGuard configuration.
 pub fn render_config(material: &ClientConfigMaterial) -> Result<SecretArtifact, ArtifactError> {
+    let private_key = material
+        .private_key
+        .as_ref()
+        .ok_or(ArtifactError::PrivateKeyUnavailable)?;
+    render_full_config(material, private_key)
+}
+
+fn render_full_config(
+    material: &ClientConfigMaterial,
+    private_key: &PrivateKey,
+) -> Result<SecretArtifact, ArtifactError> {
+    if material.allowed_ips.is_empty() {
+        return Err(ArtifactError::NoAllowedRoutes);
+    }
+    let mut output = String::with_capacity(512);
+    use std::fmt::Write as _;
+    writeln!(&mut output, "[Interface]").unwrap();
+    writeln!(&mut output, "PrivateKey = {}", private_key.expose_secret()).unwrap();
+    if let Some(address) = material.ipv6_address {
+        writeln!(&mut output, "Address = {address}").unwrap();
+    }
+    writeln!(
+        &mut output,
+        "Address = {}/{}",
+        material.address,
+        if material.address.is_ipv4() { 32 } else { 128 }
+    )
+    .unwrap();
+    if let Some(mtu) = material.mtu {
+        writeln!(&mut output, "MTU = {mtu}").unwrap();
+    }
+    if !material.dns_servers.is_empty() {
+        let dns = material
+            .dns_servers
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(&mut output, "DNS = {dns}").unwrap();
+    }
+    output.push('\n');
+    writeln!(&mut output, "[Peer]").unwrap();
+    writeln!(
+        &mut output,
+        "PublicKey = {}",
+        material.server_public_key.expose()
+    )
+    .unwrap();
+    if let Some(key) = &material.preshared_key {
+        writeln!(&mut output, "PresharedKey = {}", key.expose_secret()).unwrap();
+    }
+    writeln!(&mut output, "Endpoint = {}", material.endpoint).unwrap();
+    let mut routes = material
+        .allowed_ips
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    routes.sort();
+    writeln!(&mut output, "AllowedIPs = {}", routes.join(", ")).unwrap();
+    if let Some(keepalive) = material.keepalive_seconds {
+        writeln!(&mut output, "PersistentKeepalive = {keepalive}").unwrap();
+    }
+    SecretArtifact::new(output, MAX_CLIENT_CONFIG_BYTES)
+}
+
+fn render_config_template(
+    material: &ClientConfigMaterial,
+) -> Result<SecretArtifact, ArtifactError> {
     if material.allowed_ips.is_empty() {
         return Err(ArtifactError::NoAllowedRoutes);
     }
@@ -83,10 +163,10 @@ pub fn render_config(material: &ClientConfigMaterial) -> Result<SecretArtifact, 
     writeln!(&mut output, "[Interface]").unwrap();
     writeln!(
         &mut output,
-        "PrivateKey = {}",
-        material.private_key.expose_secret()
+        "# Generate a WireGuard private key on this device and set it below."
     )
     .unwrap();
+    writeln!(&mut output, "PrivateKey = ").unwrap();
     if let Some(address) = material.ipv6_address {
         writeln!(&mut output, "Address = {address}").unwrap();
     }
@@ -167,8 +247,9 @@ mod tests {
 
     fn fixture() -> ClientConfigMaterial {
         ClientConfigMaterial {
-            private_key: PrivateKey::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into())
-                .unwrap(),
+            private_key: Some(
+                PrivateKey::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()).unwrap(),
+            ),
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
             ipv6_address: None,
             dns_servers: vec!["1.1.1.1".parse().unwrap()],
@@ -203,6 +284,16 @@ mod tests {
         assert!(!svg.expose().contains("PrivateKey"));
         assert!(!svg.expose().contains("script"));
         assert!(svg.expose().len() <= MAX_QR_SVG_BYTES);
+    }
+
+    #[test]
+    fn template_export_omits_the_private_key() {
+        let mut material = fixture();
+        material.private_key = None;
+        let config = render_client_artifact(&material).unwrap();
+        let text = config.expose();
+        assert!(text.contains("PrivateKey = \n") || text.contains("PrivateKey = \r\n"));
+        assert!(!text.contains("PrivateKey = A"));
     }
 
     #[test]

@@ -15,6 +15,12 @@ to display the same configuration as a QR code. The export is generated only
 after you request it. Responses use `Cache-Control: no-store`, and closing the
 client editor clears the displayed artifact.
 
+When you create a client with **Private key stays on the device**, you supply
+the client's WireGuard public key and wg-basic stores only that key. Download
+and QR return a **template** with an empty `PrivateKey =` line and a comment
+that the device must generate the private key locally. One-time enrollment links
+behave the same way for template clients.
+
 A client without an allowed route policy cannot be exported because its
 `AllowedIPs` would be unusable. A disabled client can still be exported, but it
 will not pass traffic once the disable has been enforced. Check the client

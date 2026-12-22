@@ -1486,7 +1486,7 @@ fn serve(
                     let result = ProductService::new(runtime.store())
                         .client_config_material(client_id)
                         .and_then(|material| {
-                            crate::product::render_config(&material)
+                            crate::product::render_client_artifact(&material)
                                 .map_err(crate::product::ProductError::Artifact)
                         })
                         .map_err(|error| ProductFailure::classify(&error));
@@ -1578,6 +1578,7 @@ mod tests {
                 expiry_state: crate::product::ExpiryState::None,
                 preshared_key_configured: false,
                 mtu: None,
+                private_key_held_on_device: false,
             })
             .collect();
         let observed = crate::wireguard::ObservedWireGuardDevice {

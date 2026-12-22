@@ -123,6 +123,10 @@ pub enum Route {
     EnrollmentLanding(crate::product::EnrollmentCapabilityId),
     EnrollmentConsume(crate::product::EnrollmentCapabilityId),
     EnrollmentRevoke(crate::product::EnrollmentCapabilityId),
+    /// Public product metadata (version hint).
+    Meta,
+    /// Optional low-cardinality JSON metrics.
+    MetricsJson,
     /// A path this surface does not have.
     Unknown,
 }
@@ -174,6 +178,8 @@ impl Route {
             | Self::ClientTelemetry
             | Self::NetworkPrerequisites
             | Self::Audit(_)
+            | Self::Meta
+            | Self::MetricsJson
             | Self::Shell
             | Self::Asset => method == "GET",
             Self::Login | Self::Logout => method == "POST",
@@ -230,6 +236,8 @@ pub fn route(path: &str) -> Route {
         "/api/v1/server" => Route::Product(ProductRoute::Server, None),
         "/api/v1/setup" => Route::Product(ProductRoute::Setup, None),
         "/api/v1/clients" => Route::Product(ProductRoute::Clients, None),
+        "/api/v1/meta" => Route::Meta,
+        "/metrics/json" => Route::MetricsJson,
         path => product_route(path).unwrap_or(Route::Unknown),
     }
 }
@@ -292,12 +300,16 @@ fn product_route(path: &str) -> Option<Route> {
 #[derive(Clone, Debug)]
 pub struct ManagementService {
     api: AuthenticatedApi,
+    metrics_enabled: bool,
 }
 
 impl ManagementService {
     /// Builds the service over the authenticated API.
-    pub fn new(api: AuthenticatedApi) -> Self {
-        Self { api }
+    pub fn new(api: AuthenticatedApi, metrics_enabled: bool) -> Self {
+        Self {
+            api,
+            metrics_enabled,
+        }
     }
 
     /// The origin policy and limiter in force.
@@ -532,6 +544,45 @@ impl ManagementService {
                     None => response::not_found(),
                 }
             }
+            Route::Meta => json_response(
+                eggserve_primitives::StatusCode::OK,
+                &serde_json::json!({
+                    "product": crate::distribution::PRODUCT_ID,
+                    "version": crate::release::PACKAGE_VERSION,
+                    "releases_url": "https://github.com/dbowm91/wg-basic/releases",
+                }),
+            ),
+            Route::MetricsJson => {
+                if !self.metrics_enabled {
+                    return response::not_found();
+                }
+                let health = self.api.worker_health().await;
+                let snapshot = self.api.worker().product_snapshot().await;
+                let (clients_total, clients_enabled) = match snapshot {
+                    Ok(snapshot) => {
+                        let enabled = snapshot
+                            .clients
+                            .iter()
+                            .filter(|client| client.settings.enabled.is_enabled())
+                            .count();
+                        (snapshot.clients.len(), enabled)
+                    }
+                    Err(_) => (0, 0),
+                };
+                let backend_reachable = health
+                    .as_ref()
+                    .map(|value| value.netd_reachable)
+                    .unwrap_or(false);
+                json_response(
+                    eggserve_primitives::StatusCode::OK,
+                    &serde_json::json!({
+                        "version": crate::release::PACKAGE_VERSION,
+                        "clients_total": clients_total,
+                        "clients_enabled": clients_enabled,
+                        "backend_reachable": backend_reachable,
+                    }),
+                )
+            }
             Route::Unknown => response::not_found(),
         }
     }
@@ -618,6 +669,13 @@ impl ManagementService {
                             },
                         },
                         mtu: input.mtu,
+                        client_public_key: match input.public_key {
+                            None => None,
+                            Some(value) => match crate::domain::PublicKey::new(value) {
+                                Ok(key) => Some(key),
+                                Err(_) => return product_status(422, "invalid request"),
+                            },
+                        },
                     };
                     match self.api.worker().create_client(command).await {
                         Ok(reply) => mutation_response(201, 202, &reply.client, reply.receipt),
@@ -1120,6 +1178,9 @@ struct CreateBody {
     /// Absent means the export omits the MTU line.
     #[serde(default)]
     mtu: Option<u16>,
+    /// Client public key when the private key stays on the device.
+    #[serde(default)]
+    public_key: Option<String>,
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]

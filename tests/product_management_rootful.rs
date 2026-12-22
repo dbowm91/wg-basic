@@ -462,6 +462,7 @@ impl Installation {
                 expires_at: None,
                 preshared_key: None,
                 mtu: None,
+                client_public_key: None,
             })
             .await
             .unwrap_or_else(|error| panic!("client create failed: {error:?}"))
@@ -515,6 +516,7 @@ async fn a_created_client_becomes_a_real_kernel_peer() {
             expires_at: None,
             preshared_key: None,
             mtu: None,
+            client_public_key: None,
         })
         .await
         .unwrap_or_else(|error| panic!("create failed: {error:?}"));
@@ -587,7 +589,7 @@ async fn exported_client_config_establishes_a_real_kernel_handshake() {
         .build()
         .unwrap();
     let handle = http_server
-        .start_with_service(ManagementService::new(api))
+        .start_with_service(ManagementService::new(api, false))
         .await
         .unwrap();
     let addr = handle.local_addr();
@@ -1680,7 +1682,7 @@ async fn authenticated_http_crud_applies_real_peer_lifecycle() {
         .build()
         .unwrap();
     let handle = server
-        .start_with_service(ManagementService::new(api))
+        .start_with_service(ManagementService::new(api, false))
         .await
         .unwrap();
     let addr = handle.local_addr();
@@ -1994,6 +1996,7 @@ async fn a_backend_outage_after_commit_is_committed_but_degraded_and_restart_con
             expires_at: None,
             preshared_key: None,
             mtu: None,
+            client_public_key: None,
         })
         .await
         .expect("the commit must succeed even with the backend down");

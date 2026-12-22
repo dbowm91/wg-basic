@@ -7,6 +7,8 @@
   let auditCursor = null;
   let poll = null;
   let artifactUrl = null;
+  let clientPage = 1;
+  let clientPageSize = 25;
 
   const $ = (id) => document.getElementById(id);
   const form = (id) => Object.fromEntries(new FormData($(id)).entries());
@@ -184,7 +186,16 @@
       if (filters.expiry !== "all" && client.expiry_state !== filters.expiry) return false;
       return true;
     });
-    for (const client of visible) {
+    const totalPages = Math.max(1, Math.ceil(visible.length / clientPageSize));
+    if (clientPage > totalPages) clientPage = totalPages;
+    const pageStart = (clientPage - 1) * clientPageSize;
+    const pageClients = visible.slice(pageStart, pageStart + clientPageSize);
+    setVisible("client-pagination", visible.length > clientPageSize);
+    $("client-page-label").textContent =
+      visible.length === 0 ? "" : `Page ${clientPage} of ${totalPages} · ${visible.length} matching`;
+    $("client-prev").disabled = clientPage <= 1;
+    $("client-next").disabled = clientPage >= totalPages;
+    for (const client of pageClients) {
       const row = document.createElement("tr");
       const live = telemetry.get(client.client_id);
       const expiry = client.expiry_state && client.expiry_state !== "none" ? ` · ${client.expiry_state}` : "";
@@ -279,6 +290,11 @@
     if (createdDeadline != null) body.expires_at = createdDeadline;
     if (data.mtu.trim()) body.mtu = Number(data.mtu);
     if ($("create-form").elements.preshared_key.checked) body.preshared_key = "generate";
+    if ($("create-form").elements.device_held_key.checked) {
+      const key = data.public_key.trim();
+      if (!key) { message("Enter the client public key.", "danger"); return; }
+      body.public_key = key;
+    }
     const response = await api("POST", "/api/v1/clients", body); const result = await json(response);
     if (await refreshAfterMutation(response, result, false)) { $("create-form").reset(); setVisible("create-form", false); }
   }
@@ -291,9 +307,12 @@
     edit.elements.client_keepalive_seconds.value = client.settings.client_keepalive_seconds ?? "";
     edit.elements.expires_at.value = deadlineLocal(client.expires_at);
     edit.elements.mtu.value = client.mtu ?? "";
-    $("preshared-note").textContent = client.preshared_key_configured
+    const template = client.private_key_held_on_device
+      ? "Device-held key: download is a template. "
+      : "";
+    $("preshared-note").textContent = template + (client.preshared_key_configured
       ? "A preshared key is configured. Generating or clearing it changes the exported configuration. Devices must re-import it. The key is not shown on this page."
-      : "No preshared key is configured. Generating one changes the exported configuration. Devices must re-import it. The key is not shown on this page.";
+      : "No preshared key is configured. Generating one changes the exported configuration. Devices must re-import it. The key is not shown on this page.");
     $("artifact").replaceChildren(); setVisible("artifact", false); moveBanner($("client-dialog")); $("client-dialog").showModal();
   }
 
@@ -446,12 +465,31 @@
     await refreshAfterMutation(response, result, false);
   }
 
+  async function loadProductMeta() {
+    const response = await fetch("/api/v1/meta", { credentials: "same-origin" });
+    if (!response.ok) return;
+    const meta = await response.json();
+    $("product-version").textContent = `v${meta.version}`;
+    $("product-version").title = meta.releases_url;
+  }
+
   function main() {
+    void loadProductMeta();
     $("login-form").addEventListener("submit", login);
     $("setup-form").addEventListener("submit", submitSetup);
     $("setup-form").addEventListener("input", () => { setupTouched = true; });
     $("setup-form").elements.network_mode.addEventListener("change", renderAttachment);
-    $("client-filters").addEventListener("input", renderClients);
+    $("client-filters").addEventListener("input", () => { clientPage = 1; renderClients(); });
+    $("client-prev").addEventListener("click", () => { clientPage -= 1; renderClients(); });
+    $("client-next").addEventListener("click", () => { clientPage += 1; renderClients(); });
+    $("client-page-size").addEventListener("change", (event) => {
+      clientPageSize = Number(event.target.value);
+      clientPage = 1;
+      renderClients();
+    });
+    $("device-held-key").addEventListener("change", (event) => {
+      setVisible("client-public-key-label", event.target.checked);
+    });
     $("generate-preshared").addEventListener("click", () => setPreshared("generate"));
     $("clear-preshared").addEventListener("click", () => setPreshared("clear"));
     $("create-form").addEventListener("submit", submitCreate);

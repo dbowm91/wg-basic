@@ -55,7 +55,7 @@ pub const MAX_EMBEDDED_ASSET_BYTES: usize = 48 * 1024;
 ///
 /// The client script crossed 24 KiB when setup, expiry, preshared-key, and
 /// MTU controls landed in the same file.
-pub const MAX_EMBEDDED_ASSET_BYTES_EACH: usize = 28 * 1024;
+pub const MAX_EMBEDDED_ASSET_BYTES_EACH: usize = 30 * 1024;
 
 /// One embedded asset: where it is served, what it is, and what it contains.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

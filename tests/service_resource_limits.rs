@@ -148,11 +148,14 @@ impl Harness {
             .build()
             .expect("valid runtime config");
         let handle = server
-            .start_with_service(ManagementService::new(AuthenticatedApi::new(
-                client,
-                Arc::new(OriginPolicy::loopback_only(bind)),
-                Arc::new(LoginLimiter::new(global, per_peer, 1024)),
-            )))
+            .start_with_service(ManagementService::new(
+                AuthenticatedApi::new(
+                    client,
+                    Arc::new(OriginPolicy::loopback_only(bind)),
+                    Arc::new(LoginLimiter::new(global, per_peer, 1024)),
+                ),
+                false,
+            ))
             .await
             .expect("loopback bind succeeds");
         let addr = handle.local_addr();
