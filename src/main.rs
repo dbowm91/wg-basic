@@ -11,7 +11,7 @@ const DEFAULT_STATE: &str = wg_basic::state::DEFAULT_STATE_PATH;
 #[cfg(windows)]
 const DEFAULT_STATE: &str = wg_basic::platform::windows::DEFAULT_STATE_PATH;
 
-/// The Phase 7 local administrator's login name.
+/// The local administrator's login name.
 const DEFAULT_ADMIN_USERNAME: &str = "admin";
 
 #[derive(Parser)]
@@ -54,14 +54,14 @@ enum Command {
         ///
         /// Required whenever the listener is not loopback, and optional otherwise.
         /// An `https` origin means a TLS-terminating reverse proxy sits in front
-        /// of this listener: Phase 7 terminates no TLS of its own. The value
+        /// of this listener: this service terminates no TLS of its own. The value
         /// decides the allowed `Host` set, the exact `Origin` an unsafe request
         /// must carry, and whether the session cookie is `Secure`.
         #[arg(long)]
         canonical_origin: Option<String>,
         /// Acknowledge that `--http-bind` is a routable address.
         ///
-        /// Binding off-host serves the management surface to the network. Phase 7
+        /// Binding off-host serves the management surface to the network. The service
         /// serves no TLS, so this is only acceptable behind a proxy the operator
         /// has configured — which is why it takes an explicit acknowledgement
         /// rather than being merely permitted.
@@ -307,14 +307,15 @@ fn main() {
     }
 }
 
-/// M001 Darwin entry point: portable roles run against an intentionally
-/// unsupported host backend; privileged/network-mutating roles fail closed.
+/// The Darwin entry point.
 ///
-/// `serve`, `admin`, `state`, `health`, `network status`, `doctor`, and
-/// `reconcile` execute with honest backend-unavailable degradation. `netd`,
-/// `system install/uninstall/status`, `update`, and mutating `network`
-/// paths that require a backend refuse with an actionable unsupported error
-/// rather than pretending convergence. No false-success receipt is possible:
+/// The portable roles dispatch to the same implementation as Linux, against
+/// the Darwin backends; `netd`, `system`, and `doctor` have their own.
+/// `update` is the exception: there is no Darwin release target and no trust
+/// root, so it refuses with an actionable error rather than pretending to
+/// check for an update.
+///
+/// With the privileged daemon absent, no role reports a false success:
 ///
 /// - `serve` starts the loopback HTTP surface and records
 ///   `BackendUnavailable` when netd is absent;
@@ -378,7 +379,7 @@ fn run_darwin(command: Option<Command>) -> Result<(), String> {
         },
         Some(Command::Update { action }) => {
             let _ = action;
-            Err("update check/run/recover is not supported on macOS in M001: no Darwin release target or trust root; see M006".into())
+            Err("update check/run/recover is not supported on macOS: no Darwin release target or trust root".into())
         }
         Some(Command::Health { state, socket }) => {
             let runtime = wg_basic::management::ManagementRuntime::open(&state, &socket)
@@ -449,15 +450,13 @@ fn bind_privileged_socket(
     Ok(Some(server))
 }
 
-/// M002 Darwin privileged network service.
+/// Darwin privileged network service.
 ///
 /// Binds the same narrow, authorized Unix-domain request/response service as
 /// Linux, with the Apple-documented `getpeereid(3)` credential source, the
 /// same bounded framing, and the same socket ownership/stale-inode lifecycle.
 /// Default policy is the current user only with no root bypass; `--allow-uid`
-/// and `--allow-user` add explicit management-service identities. Network
-/// operations beyond `Ping`/`InspectCapabilities` report `UnsupportedBackend`
-/// through the typed errors until M003–M005 land their backends.
+/// and `--allow-user` add explicit management-service identities.
 #[cfg(target_os = "macos")]
 fn run_darwin_netd(
     socket: std::path::PathBuf,
@@ -543,7 +542,7 @@ fn run_darwin_netd(
     result
 }
 
-/// Darwin `system install`: the launchd deployment (C002).
+/// Darwin `system install`: the launchd deployment.
 ///
 /// The installer writes the owned layout, resolves and binds the management
 /// service identity, registers the privileged daemon first and the management
@@ -603,11 +602,11 @@ fn darwin_system_uninstall() -> Result<(), String> {
     Ok(())
 }
 
-/// M002 Darwin doctor: the same read-only state checks as Linux, a real
+/// Darwin doctor: the same read-only state checks as Linux, a real
 /// `getpeereid`-authenticated netd probe, and Darwin forwarding checks that
-/// never read `/proc`. With M002 netd running, `InspectCapabilities` reports
-/// the honest Darwin snapshot (no Linux `CapEff`, `network_namespaces` and
-/// Linux backends unavailable, helper/PF untested until M003/M005).
+/// never read `/proc`. With netd running, `InspectCapabilities` reports the
+/// honest Darwin snapshot (no Linux `CapEff`, `network_namespaces` and the
+/// Linux backends unavailable).
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn run_darwin_doctor(
@@ -657,7 +656,7 @@ fn run_darwin_doctor(
                     snapshot.architecture,
                 ),
                 if ipc_ok {
-                    "none; WireGuard helper (M003), routes (M004), and PF/NAT (M005) remain unqualified"
+                    "none; this check does not exercise the WireGuard helper, route convergence, or PF/NAT"
                 } else {
                     "review netd runtime-directory ownership/mode"
                 },
@@ -1094,7 +1093,7 @@ fn run_linux(command: Option<Command>) -> Result<(), String> {
 /// the two rules that matter -- the password arrives only on stdin, and nothing
 /// here ever prints a verifier or a token.
 ///
-/// Portable (M001): the same credential surface runs on Darwin; it never
+/// Portable: the same credential surface runs on Darwin; it never
 /// touches the kernel.
 fn run_admin_action(action: AdminAction) -> Result<(), String> {
     use wg_basic::management;
@@ -1144,7 +1143,7 @@ fn run_admin_action(action: AdminAction) -> Result<(), String> {
 /// Performs only read-only checks. In particular this deliberately avoids
 /// `StateStore::open`, whose normal contract is to apply pending migrations.
 ///
-/// Portable (M001): immutable SQLite inspection runs on Darwin unchanged.
+/// Portable: immutable SQLite inspection runs on Darwin unchanged.
 fn doctor_state_checks(
     path: &std::path::Path,
 ) -> (
@@ -1290,7 +1289,7 @@ fn doctor_state_checks(
     (checks, inspection.ok())
 }
 
-/// Portable (M001): the same plan-only request runs on Darwin; without netd
+/// Portable: the same plan-only request runs on Darwin; without netd
 /// it reports Unknown rather than converging.
 fn append_network_plan_checks(
     checks: &mut Vec<wg_basic::doctor::DoctorCheck>,
@@ -1449,7 +1448,7 @@ fn append_network_plan_checks(
     }
 }
 
-/// Portable (M001): plan-outcome rendering is backend-agnostic.
+/// Portable: plan-outcome rendering is backend-agnostic.
 fn append_plan_outcome(
     checks: &mut Vec<wg_basic::doctor::DoctorCheck>,
     plan: &wg_basic::protocol::InstallationNetworkPlanBody,
@@ -1655,7 +1654,7 @@ fn append_gateway_check(
     ));
 }
 
-/// Portable (M001): listen-port comparison is backend-agnostic.
+/// Portable: listen-port comparison is backend-agnostic.
 fn append_listen_port_check(
     checks: &mut Vec<wg_basic::doctor::DoctorCheck>,
     intended: Option<u16>,
@@ -1745,9 +1744,9 @@ fn append_forwarding_check(
     ));
 }
 
-/// M001 Darwin IPv4 forwarding check: no `/proc` read, no sysctl mutation.
-/// Reports Unknown when forwarding is required (M005 owns the Darwin
-/// forwarding/PF decision) and Pass only when nothing is required.
+/// Darwin IPv4 forwarding check: no `/proc` read, no sysctl mutation.
+/// Reports Unknown when forwarding is required and Pass only when nothing is
+/// required.
 #[cfg(target_os = "macos")]
 fn append_forwarding_check(
     checks: &mut Vec<wg_basic::doctor::DoctorCheck>,
@@ -1769,9 +1768,9 @@ fn append_forwarding_check(
         ),
         true => (
             D::Unknown,
-            "IPv4 forwarding requirement cannot be verified on Darwin in M001",
-            "darwin forwarding backends are not implemented; see M005".to_owned(),
-            "no Darwin gateway support is claimed in M001; Linux remains canonical",
+            "IPv4 forwarding requirement cannot be verified on Darwin",
+            "this doctor check does not observe Darwin forwarding".to_owned(),
+            "no Darwin gateway support is claimed; Linux remains canonical",
         ),
     };
     checks.push(DoctorCheck::new(
@@ -1831,8 +1830,8 @@ fn append_ipv6_forwarding_check(
     ));
 }
 
-/// M001 Darwin IPv6 forwarding check: same fail-closed posture as IPv4.
-/// No `/proc` read; required forwarding reports Unknown until M005.
+/// Darwin IPv6 forwarding check: same fail-closed posture as IPv4.
+/// No `/proc` read; required forwarding reports Unknown.
 #[cfg(target_os = "macos")]
 fn append_ipv6_forwarding_check(
     checks: &mut Vec<wg_basic::doctor::DoctorCheck>,
@@ -1854,9 +1853,9 @@ fn append_ipv6_forwarding_check(
         ),
         true => (
             D::Unknown,
-            "IPv6 forwarding requirement cannot be verified on Darwin in M001",
-            "darwin forwarding backends are not implemented; see M005".to_owned(),
-            "no Darwin gateway support is claimed in M001; Linux remains canonical",
+            "IPv6 forwarding requirement cannot be verified on Darwin",
+            "this doctor check does not observe Darwin forwarding".to_owned(),
+            "no Darwin gateway support is claimed; Linux remains canonical",
         ),
     };
     checks.push(DoctorCheck::new(
@@ -2167,7 +2166,7 @@ fn run_windows_netd(
 /// genuinely ends in a newline can still be supplied through a pipe that does not
 /// append one.
 ///
-/// Portable (M001): stdin-only secrets hold on every OS; never argv/env.
+/// Portable: stdin-only secrets hold on every OS; never argv/env.
 fn read_password_from_stdin() -> Result<String, String> {
     use std::io::Read as _;
 
@@ -2191,7 +2190,7 @@ fn read_password_from_stdin() -> Result<String, String> {
 /// ordering — stop accepting, drain, stop the worker, release the store — lives
 /// in one place instead of being re-implemented here.
 ///
-/// Portable (M001): the same loopback management surface runs on Darwin;
+/// Portable: the same loopback management surface runs on Darwin;
 /// startup reconciliation reports backend-unavailable degradation instead of
 /// claiming convergence.
 fn serve(
@@ -2499,7 +2498,7 @@ fn run_state_action(action: StateCommand) -> Result<(), String> {
     }
 }
 
-/// Portable (M001): purge preconditions run on Darwin; without netd the
+/// Portable: purge preconditions run on Darwin; without netd the
 /// plan-only probe fails closed and purge is refused rather than converging.
 fn purge_state(
     state: PathBuf,
@@ -2604,7 +2603,7 @@ fn purge_state(
     Ok(())
 }
 
-/// Portable (M001): purge reporting is backend-agnostic.
+/// Portable: purge reporting is backend-agnostic.
 fn print_purge_report(
     state: &std::path::Path,
     installation_id: wg_basic::domain::InstallationId,
@@ -2637,7 +2636,7 @@ fn print_purge_report(
     println!("  other files in the state directory, including operator backups/configuration");
 }
 
-/// Portable (M001): purge path enumeration uses Unix metadata on both OSes.
+/// Portable: purge path enumeration uses Unix metadata on both OSes.
 fn purge_paths(state: &std::path::Path, schema_version: i64) -> Result<Vec<PathBuf>, String> {
     let mut paths = vec![state.to_path_buf()];
     for suffix in ["-wal", "-shm"] {
@@ -2686,7 +2685,7 @@ fn purge_paths(state: &std::path::Path, schema_version: i64) -> Result<Vec<PathB
     Ok(paths)
 }
 
-/// Portable (M001): `network status` is read-only SQLite on both OSes;
+/// Portable: `network status` is read-only SQLite on both OSes;
 /// disable/enable commit product state and report backend-unavailable
 /// degradation on Darwin instead of claiming convergence.
 fn run_network_action(action: NetworkCommand) -> Result<(), String> {
@@ -2733,7 +2732,7 @@ fn run_network_action(action: NetworkCommand) -> Result<(), String> {
     }
 }
 
-/// Portable (M001): product commit runs on Darwin; enforcement degrades
+/// Portable: product commit runs on Darwin; enforcement degrades
 /// honestly without netd.
 fn set_network_enabled(state: PathBuf, socket: PathBuf, enabled: bool) -> Result<(), String> {
     use wg_basic::{

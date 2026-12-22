@@ -106,9 +106,9 @@ pub struct ResolvedNetworkIntent {
 /// Determinism: interface, address, route, and peer order follow the snapshot
 /// order exactly, and no map iteration or clock read affects the result.
 ///
-/// Portable (M001): the same projection runs on Linux and Darwin. Darwin
-/// backends interpret the typed intent with their own address/route/PF
-/// implementations in M004–M005; M001 applies nothing on Darwin.
+/// The same projection runs on Linux and Darwin. The Darwin backends
+/// interpret the typed intent with their own address, route, and PF
+/// implementations.
 pub fn project(
     state: &DesiredState,
     installation_id: crate::domain::InstallationId,

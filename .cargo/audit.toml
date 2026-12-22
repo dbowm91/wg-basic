@@ -5,8 +5,8 @@
 # cannot be fixed here and what would clear it, so that an accepted advisory
 # is a decision with a name on it rather than a silent gap.
 #
-# RUSTSEC-2026-0367, RUSTSEC-2026-0368, RUSTSEC-2026-0369, RUSTSEC-2026-0429
-# — `zip` 6.0.0.
+# RUSTSEC-2026-0367, RUSTSEC-2026-0368, RUSTSEC-2026-0369, RUSTSEC-2026-0429,
+# RUSTSEC-2026-0545, RUSTSEC-2026-0547, RUSTSEC-2026-0548 — `zip` 6.0.0.
 #
 # Why it cannot be bumped here: `zip` reaches this product only through
 # `eggup-eggpack` -> `eggup-archive` -> `zip`. `eggup-archive` requires
@@ -15,15 +15,26 @@
 # lives. `eggup-eggpack` is pinned exactly in `Cargo.toml` because the release
 # pipeline and this product must agree on one manifest projection.
 #
-# Why the exposure is bounded here: all four advisories describe archive
-# *extraction*. RUSTSEC-2026-0429 is the same entry point: `ZipArchive::extract`
-# aborts on a symlink whose declared size is large. This product never extracts
-# an archive. Its update path
-# acquires a signed release binary, verifies its size and SHA-256 digest, and
-# runs it through `eggup_core::run_bounded`; its use of `eggup-eggpack` is
-# limited to projecting and validating release manifests. The vulnerable entry
-# points (`ZipArchive::extract`, `ZipStreamReader::extract`) are unreachable
-# from this product.
+# Why the exposure is bounded here: all seven advisories describe reading or
+# decoding an archive. RUSTSEC-2026-0429 is the same entry point:
+# `ZipArchive::extract` aborts on a symlink whose declared size is large.
+# RUSTSEC-2026-0545 (AES entries returned without an authentication check) and
+# RUSTSEC-2026-0548 (`ZipStreamReader` extracting under local-header names)
+# are reached only while reading entries out of an archive, and
+# RUSTSEC-2026-0547 (the legacy Shrink, Reduce and Implode decoders
+# preallocating the declared uncompressed size) only while decoding one.
+#
+# This product never opens, extracts, decodes or streams an archive. It calls
+# `eggup_eggpack::project_json` and `eggup_eggpack::install_ids` only (see
+# `src/release.rs` and `src/update.rs`), and both parse a signed JSON
+# manifest. `eggup-eggpack`'s archive helpers — `archive_plan_for` and the
+# extraction handoff — are a separate API this product never calls, so
+# `eggup-archive`, and through it `zip`, is linked but never driven. Its
+# update path acquires a signed release binary, verifies its size and SHA-256
+# digest, and runs it through `eggup_core::run_bounded`; its use of
+# `eggup-eggpack` is limited to projecting and validating release manifests.
+# The vulnerable entry points (`ZipArchive::extract`, `ZipStreamReader`,
+# the legacy decoders) are unreachable from this product.
 #
 # What clears this: an `eggup-archive` release that allows `zip` 9, followed by
 # a bump of the `eggup-eggpack` pin in `Cargo.toml`. The upstream port is
@@ -36,4 +47,7 @@ ignore = [
   "RUSTSEC-2026-0368",
   "RUSTSEC-2026-0369",
   "RUSTSEC-2026-0429",
+  "RUSTSEC-2026-0545",
+  "RUSTSEC-2026-0547",
+  "RUSTSEC-2026-0548",
 ]

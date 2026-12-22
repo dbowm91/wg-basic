@@ -2,14 +2,14 @@
 //!
 //! Two contracts live here, and they are deliberately different.
 //!
-//! **Host only (C001).** The managed tunnel carries the host's own traffic
+//! **Host only.** The managed tunnel carries the host's own traffic
 //! and the machine's own services reach the tunnel's peers. There is no
 //! forwarding, no NAT, no routed LAN, and no PF anchor. The service refuses
 //! any policy that needs forwarding or NAT with [`FirewallError::Unsupported`]
 //! instead of silently ignoring the request and reporting a success that did
 //! nothing.
 //!
-//! **Routed LAN (C003).** The managed tunnel forwards authorized client
+//! **Routed LAN.** The managed tunnel forwards authorized client
 //! traffic to an explicit allowlist of downstream LAN prefixes. Nothing here
 //! writes PF state, forwarding sysctls, or host routes. Instead the service
 //! *proves* that a routed LAN is actually available on this host, and refuses
@@ -33,7 +33,7 @@
 //! available here" and "the upstream route back to the pool is missing" call
 //! for different operator actions.
 //!
-//! **Gateway (C004).** The managed tunnel is an IPv4 Internet-egress gateway:
+//! **Gateway.** The managed tunnel is an IPv4 Internet-egress gateway:
 //! the client's traffic leaves with a translated source, and IPv6 is routed and
 //! never NAT66. This is the one mode in which the product **writes** anything,
 //! and what it writes is bounded to the installation's own anchor:

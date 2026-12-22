@@ -1,6 +1,6 @@
 #![cfg(all(target_os = "linux", feature = "linux-integration"))]
 
-//! Rootful Phase 9 upgrade rehearsal with real v4/v5 binaries and WireGuard
+//! Rootful upgrade rehearsal with real v4/v5 binaries and WireGuard
 //! traffic. All network links live in disposable namespaces.
 use std::{
     fs,
@@ -722,7 +722,7 @@ fn v4_product_traffic_rolls_back_and_reupgrades_as_one_transaction() {
         "restored v4 immutable inspection error: {:?}",
         wg_basic::state::inspect_readonly(&state).err()
     );
-    // Phase 8 predates the doctor command, so Phase 9's read-only doctor checks
+    // The immutable baseline predates the doctor command, so the read-only doctor checks
     // the restored v4 state before the old service resumes.
     let restored_doctor = Command::new(candidate)
         .args(["doctor", "--state"])

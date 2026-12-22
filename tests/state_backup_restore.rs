@@ -179,7 +179,7 @@ fn seed_and_backup(temp: &TempDir, generation: u64) -> (StateStore, PathBuf) {
 }
 
 // ---------------------------------------------------------------------------
-// §3 / §5 backup result contract and consistency
+// The backup result contract and consistency
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -190,7 +190,7 @@ fn a_backup_is_a_consistent_snapshot_of_exactly_one_generation() {
     let receipt = store.backup(temp.path().join("second.db")).unwrap();
     assert_eq!(receipt.generation, DesiredGeneration::new(3).unwrap());
     // Read rather than hard-code the head: a backup receipt must report the
-    // schema this binary actually wrote, and Phase 7 M002 moved it from 1 to 2.
+    // schema this binary actually wrote, not a hard-coded version number.
     assert_eq!(receipt.schema_version, store.schema_version().unwrap());
     assert_eq!(receipt.destination, temp.path().join("second.db"));
 
@@ -377,7 +377,7 @@ fn a_failed_backup_removes_only_its_own_temporary_artifact() {
 }
 
 // ---------------------------------------------------------------------------
-// §6 restore boundary
+// The restore boundary
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -532,7 +532,7 @@ fn a_failed_restore_preserves_the_original_database() {
 }
 
 // ---------------------------------------------------------------------------
-// §10 corruption and tamper handling
+// Corruption and tamper handling
 // ---------------------------------------------------------------------------
 
 #[test]

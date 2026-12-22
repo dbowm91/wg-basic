@@ -11,17 +11,16 @@ use sha2::{Digest, Sha256};
 /// Pipe the privileged service listens on.
 ///
 /// Win32 pipe names cannot contain a backslash (`CreateNamedPipe`). The
-/// hierarchical name in the milestone is therefore this single pipe, still
-/// under the `wg-basic` prefix and not WireGuard's own pipe.
+/// hierarchical name is therefore this single pipe, still under the `wg-basic`
+/// prefix and not WireGuard's own pipe.
 pub const DEFAULT_PIPE: &str = r"\\.\pipe\wg-basic-netd";
 
-/// Prefix every accepted `--socket` value must use.
 pub const PIPE_PREFIX: &str = r"\\.\pipe\wg-basic-";
 
 /// State directory created by the installer. Tests pass an explicit path.
 pub const STATE_DIR: &str = r"C:\ProgramData\wg-basic\state";
 
-/// Default state database. Not a schema change; Linux keeps its own constant.
+/// Default state database. Linux keeps its own constant.
 pub const DEFAULT_STATE_PATH: &str = r"C:\ProgramData\wg-basic\state\state.db";
 
 /// Binaries, `wireguard.dll`, and the prebuilt-binary license.
@@ -30,10 +29,8 @@ pub const BIN_DIR: &str = r"C:\ProgramData\wg-basic\bin";
 /// Runtime receipts. Desired state does not live here.
 pub const RUNTIME_DIR: &str = r"C:\ProgramData\wg-basic\netd";
 
-/// Service that runs unprivileged `serve`.
 pub const SERVE_SERVICE: &str = "wg-basic";
 
-/// Service that runs privileged `netd`.
 pub const NETD_SERVICE: &str = "wg-basic-netd";
 
 /// Local account `serve` runs as. It is not a member of Administrators.

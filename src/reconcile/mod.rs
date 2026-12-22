@@ -2,16 +2,15 @@
 //!
 //! Ownership is split into units:
 //!
-//! - [`model`] holds the serialized desired/observed vocabulary (portable;
-//!   M001 separates the Linux-only `ifindex`/`interface_alias` observation
-//!   metadata from the portable [`OwnerTag`] ownership proof);
+//! - [`model`] holds the serialized desired/observed vocabulary (portable; the
+//!   Linux-only `ifindex`/`interface_alias` observation metadata is separate
+//!   from the portable [`OwnerTag`] ownership proof);
 //! - [`planner`] turns desired versus observed into a deterministic mutation plan
 //!   (portable, pure);
 //! - [`apply`] serializes and applies that plan, then re-observes and verifies
 //!   (portable; both platforms execute the same sequence);
 //! - [`service`] owns the Linux backend that observes and mutates the host;
-//! - [`linux`] is the isolated RTNETLINK backend (Linux only; Darwin gains its
-//!   address/route backend in M004).
+//! - [`linux`] is the isolated RTNETLINK backend (Linux only).
 //!
 //! The OS-assigned locator (`ifindex`, kernel device name, and on Darwin the
 //! ephemeral `utunN` name) is observation metadata only. Ownership is proven by
@@ -23,8 +22,7 @@ mod apply;
 mod backend_darwin;
 #[cfg(target_os = "windows")]
 mod backend_windows;
-/// Darwin address/route observation + pure planning (M004 modeling scope;
-/// the privileged route-socket backend lands with the live helper).
+/// Darwin address/route observation and pure planning.
 #[cfg(target_os = "macos")]
 pub mod darwin;
 #[cfg(target_os = "linux")]

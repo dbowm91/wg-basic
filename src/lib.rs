@@ -1,20 +1,20 @@
 #![forbid(unsafe_code)]
-// M001 Darwin notes: portable planning/observation types exist on Darwin but
-// are not yet wired to Darwin backends (M004/M005). Allow dead code on Darwin
-// only so `clippy -D warnings` stays green while Linux keeps strict liveness;
-// M004/M005 remove these allows as Darwin backends consume the planners.
+// The portable planning and observation types compile on every target, but
+// the non-Linux backends do not consume all of them. Dead code and unused
+// imports are allowed on non-Linux targets only, so `clippy -D warnings`
+// stays green while Linux keeps strict liveness.
 #![cfg_attr(
     not(target_os = "linux"),
     allow(dead_code, unused_imports, clippy::default_constructed_unit_structs)
 )]
 
-// M001 (macOS portability foundation): the control-plane, product,
-// authentication, state, release-parsing, and HTTP layers are portable and
-// compile on Darwin. Linux-only kernel backends (netlink, nft process, UDS
-// peer credentials, procfs capability probes) live behind
-// `#[cfg(target_os = "linux")]` inside their owning modules; Darwin builds
-// compile typed stubs that fail closed as unsupported rather than pretending
-// convergence.
+// The control-plane, product, authentication, state, release-parsing, and
+// HTTP layers are portable and compile on every target. Linux-only kernel
+// backends (netlink, nft process, UDS peer credentials, procfs capability
+// probes) live behind `#[cfg(target_os = "linux")]` inside their owning
+// modules; Darwin and Windows have their own backends, and a target with no
+// backend compiles typed stubs that fail closed as unsupported rather than
+// pretending convergence.
 pub mod aggregate;
 #[cfg(unix)]
 pub mod distribution;
@@ -23,11 +23,11 @@ pub mod domain;
 pub mod error;
 pub mod firewall;
 pub mod http;
-/// Darwin launchd installation, artifact provenance, and recovery (M006
-/// installation scope; pure layout/receipt logic, no live system mutation).
+/// Darwin launchd installation, artifact provenance, and recovery (pure
+/// layout/receipt logic, no live system mutation).
 #[cfg(unix)]
 pub mod launchd;
-/// Darwin launchd control and the privileged installer (C002).
+/// Darwin launchd control and the privileged installer.
 ///
 /// This is the only module that executes a process on Darwin, and the only
 /// process it executes is `launchctl` with a closed verb and target set.

@@ -1,15 +1,15 @@
 #![cfg(unix)]
-//! Phase 7 M004 §6: the rootful end-to-end fixture.
+//! The rootful end-to-end fixture.
 //!
 //! # Why this one needs root
 //!
 //! `tests/service_e2e.rs` qualifies the HTTP → worker → state → netd path with a
 //! real `netd` child, but never asks it to touch the kernel. That leaves the most
 //! important claim unproven: that the **HTTP health surface reflects the same
-//! management runtime Phase 6 qualified**. A surface that says `ok` while the
+//! management runtime qualified**. A surface that says `ok` while the
 //! network is actually unconverged would be worse than no surface.
 //!
-//! So this fixture does what Phase 6 does — create a namespace, start a real
+//! So this fixture does what the qualified runtime does — create a namespace, start a real
 //! `netd`, apply a real WireGuard device — and then drives the management HTTP
 //! surface against it:
 //!
@@ -19,7 +19,7 @@
 //! * log in over HTTP and require `/healthz` to say `ok`;
 //! * require the authenticated route to report a **converged** record *and* a
 //!   live backend that answered — the two halves agreeing, which is the whole
-//!   point of §4;
+//!   point of the surface;
 //! * stop `serve`, change the network behind its back, start it again, and
 //!   require the surface to go **degraded** rather than lying.
 //!
@@ -599,7 +599,7 @@ fn await_netd(path: &Path, child: &Managed) {
     }
 }
 
-/// §6: the HTTP surface reflects real network state, in both directions.
+/// The HTTP surface reflects real network state, in both directions.
 ///
 /// Requires root: a namespace, a real `netd`, a real WireGuard device, and a
 /// real firewall apply.
@@ -654,7 +654,7 @@ fn the_management_surface_reflects_real_network_state_in_both_directions() {
     );
 
     // The authenticated route reports a converged record *and* a live backend.
-    // Both, because they answer different questions and M004's whole point is
+    // Both, because they answer different questions and the point of this fixture is
     // that an operator can tell them apart.
     let health = browser.get("/api/v1/health");
     assert_eq!(health.status, 200, "{}", health.body);
@@ -738,9 +738,9 @@ fn the_management_surface_reflects_real_network_state_in_both_directions() {
     assert_eq!(restarted.stop(), 0, "the restarted serve must exit cleanly");
 }
 
-/// §6 and §11.8: the management role does not own the backend's lifetime.
+/// The management role does not own the backend's lifetime.
 ///
-/// The capability check M004 might have wanted to write — "does `serve` hold
+/// The capability check this fixture could have written — "does `serve` hold
 /// `CAP_NET_ADMIN`?" — cannot be answered here, because this fixture runs as
 /// root and a root process starts with that capability whether or not the role
 /// uses it. Asserting on `/proc/<pid>/status` here would measure the test runner,

@@ -2,8 +2,7 @@
 //!
 //! This is the only module that decides what an operator would see. It derives
 //! that view from stored convergence evidence, and it deliberately has no field
-//! for a receipt, an error string, or key material — so a future Phase 7 surface
-//! binds to one subject instead of reconstructing the rule from log lines.
+//! for a receipt, an error string, or key material.
 
 use crate::{
     domain::{DesiredGeneration, InstallationId},
@@ -24,11 +23,9 @@ pub enum ConvergenceState {
     Failed,
 }
 
-/// A safe, non-secret projection of management health for a future Phase 7.
+/// A safe, non-secret projection of management health.
 ///
-/// This is exactly what a future Phase 7 surface may render: identifiers,
-/// generations, and categories. It deliberately has no field for a receipt, an
-/// error string, or key material.
+/// It deliberately has no field for a receipt, an error string, or key material.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct ManagementHealth {
     pub database_healthy: bool,

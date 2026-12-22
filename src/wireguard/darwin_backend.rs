@@ -1,4 +1,4 @@
-//! The production Darwin WireGuard backend (C001).
+//! The production Darwin WireGuard backend.
 //!
 //! Darwin has no kernel WireGuard interface. A managed tunnel is a supervised
 //! `wireguard-go` helper that owns one kernel-assigned `utunN` device and
@@ -1265,8 +1265,10 @@ mod tests {
             })),
         })
         .unwrap();
-        assert!(set.contains("preshared_key="));
-        assert!(!set.contains(&"0".repeat(64)));
+        // The fixture's public key is all zeros, so the clear marker is
+        // matched on its own line instead of across the whole document.
+        assert!(set.contains(&format!("preshared_key={}\n", "01".repeat(32))));
+        assert!(!set.contains(&format!("preshared_key={}\n", "0".repeat(64))));
         let clear = render_uapi_patch(&WireGuardDevicePatch {
             private_key: FieldUpdate::Keep,
             listen_port: FieldUpdate::Keep,
@@ -1289,7 +1291,7 @@ mod tests {
         )
         .unwrap();
         assert!(present.peers[0].preshared_key_configured);
-        assert!(!format!("{present:?}").contains("01".repeat(8)));
+        assert!(!format!("{present:?}").contains(&"01".repeat(8)));
         let absent = parse_uapi_device(
             &interface(),
             &dump(&[

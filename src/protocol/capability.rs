@@ -217,8 +217,7 @@ mod tests {
         ));
         assert_eq!(snapshot.os, std::env::consts::OS);
         assert!(!snapshot.runtime_directory_safe);
-        // No Linux capability, namespace, or backend is ever reported as
-        // available on Darwin in M001.
+        // Darwin reports no Linux capability, network namespaces, or nftables support.
         assert_eq!(snapshot.cap_net_admin, None);
         assert_eq!(snapshot.network_namespaces, CapabilityState::Unavailable);
         // The Darwin WireGuard slot reports the real helper, never a Linux

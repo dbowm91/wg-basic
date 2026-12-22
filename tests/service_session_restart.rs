@@ -1,11 +1,11 @@
 #![cfg(unix)]
-//! Phase 7 M004 §5: session behaviour across a real `serve` restart.
+//! Session behaviour across a real `serve` restart.
 //!
 //! # What this file is for
 //!
-//! M002 proved that sessions are persisted in SQLite and that the state-store
-//! methods revoke and expire them. That is the right unit for M002 and the
-//! wrong one for M004: a session that survives a *store* lookup tells you
+//! Sessions are persisted in SQLite and the state-store methods revoke and
+//! expire them. That is the right unit for the store and the wrong one for
+//! a restart: a session that survives a *store* lookup tells you
 //! nothing about whether it survives a *process* restart, because everything that
 //! could break it — the in-memory cookie profile, the origin policy, the worker,
 //! the listener, the runtime — is rebuilt from scratch.
@@ -22,7 +22,7 @@
 //!
 //! The cookie is never extracted by reading the database. The harness parses the
 //! `Set-Cookie` header the service wrote and replays the `Cookie` header the
-//! way a browser would, because that round trip is the thing M003 designed.
+//! way a browser would, because that round trip is the thing under test.
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -416,7 +416,7 @@ fn the_harness_dials_loopback_only() {
     assert_eq!(addr.ip(), std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
 }
 
-/// §5: a non-expired session survives a restart of the whole service.
+/// A non-expired session survives a restart of the whole service.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_non_expired_session_survives_a_serve_restart() {
     let scratch = Scratch::new();
@@ -474,7 +474,7 @@ async fn a_non_expired_session_survives_a_serve_restart() {
     second.stop().await;
 }
 
-/// §5: logout still invalidates the cookie the browser is holding.
+/// Logout still invalidates the cookie the browser is holding.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn logout_across_a_restart_invalidates_the_old_cookie() {
     let scratch = Scratch::new();
@@ -517,7 +517,7 @@ async fn logout_across_a_restart_invalidates_the_old_cookie() {
     third.stop().await;
 }
 
-/// §5: a password reset invalidates every prior session, including one minted
+/// A password reset invalidates every prior session, including one minted
 /// before the restart.
 ///
 /// This is the case that proves sessions are *not* independent of the
@@ -584,7 +584,7 @@ async fn a_password_reset_invalidates_every_prior_session_across_a_restart() {
     second.stop().await;
 }
 
-/// §5: expiry is honoured across a restart rather than being re-minted.
+/// Expiry is honoured across a restart rather than being re-minted.
 ///
 /// The session row is written directly with an expiry already in the past, which
 /// is the only way to exercise a 12-hour lifetime without sleeping for 12 hours.
@@ -644,7 +644,7 @@ async fn an_expired_session_stays_expired_across_a_restart() {
     second.stop().await;
 }
 
-/// §4 and §5 together: readiness survives a restart and `/healthz` never widens.
+/// Readiness survives a restart and `/healthz` never widens.
 ///
 /// Pins the two classifications against each other on a real socket — the
 /// startup report says what the mandatory reconcile concluded, `/healthz` says

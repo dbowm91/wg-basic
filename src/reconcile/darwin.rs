@@ -1,10 +1,9 @@
-//! Darwin interface/address/route observation and deterministic planning (M004).
+//! Darwin interface/address/route observation and deterministic planning.
 //!
-//! Safe modeling scope only: typed observation shapes, pure plan cases, and
-//! fail-closed conflict rules. The privileged route-socket/`getifaddrs`
-//! backend that fills these observations lands with M003's live helper on a
-//! disposable privileged host; this module performs no I/O, spawns nothing,
-//! and never deletes by prefix+device guess.
+//! Typed observation shapes, pure plan cases, and fail-closed conflict rules.
+//! The privileged route-socket/`getifaddrs` backend that fills these
+//! observations lives in [`super::backend_darwin`]; this module performs no
+//! I/O, spawns nothing, and never deletes by prefix+device guess.
 //!
 //! Researched Darwin surface (primary sources in ADR-008 §7; `route(8)` and
 //! `route` socket `PF_ROUTE` semantics):

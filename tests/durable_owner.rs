@@ -2,7 +2,7 @@
 //! Real-kernel qualification for durable ownership and generation-aware
 //! aggregate reconciliation.
 //!
-//! These cases extend the accepted M004 evidence rather than replacing it. The
+//! These cases extend the accepted evidence rather than replacing it. The
 //! historical reconcile/WireGuard/forwarding suites must stay green alongside
 //! them.
 
@@ -265,7 +265,7 @@ fn present_desired(owner_tag: OwnerTag, private_key: PrivateKey) -> DesiredManag
 
 /// The teardown intent.
 ///
-/// Every managed address must be listed as `Absent`, because M004 refuses to
+/// Every managed address must be listed as `Absent`, because the product refuses to
 /// delete a link that still carries an unlisted address. That preservation rule
 /// is unchanged by durable ownership.
 fn absent_desired(owner_tag: OwnerTag) -> DesiredManagedInterface {

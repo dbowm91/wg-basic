@@ -254,7 +254,7 @@ pub fn acquire_candidate(
 /// Commit one verified candidate through Eggup Core and run wg-basic's
 /// product-health/commit-marker callback while Eggup retains rollback evidence.
 /// Service quiescence and the durable state backup are caller prerequisites.
-#[allow(dead_code)] // Called by the M004 transaction entrypoint after trust-root provisioning.
+#[allow(dead_code)] // Called by the transaction entrypoint after trust-root provisioning.
 pub(crate) fn eggup_commit_binary<F>(
     install_root: &Path,
     destination_name: &str,
@@ -356,7 +356,7 @@ where
     Ok(receipt)
 }
 
-#[allow(dead_code)] // Used by the M004 mutating transaction orchestration.
+#[allow(dead_code)] // Used by the mutating transaction orchestration.
 fn stop_management_service() -> Result<(), String> {
     stop_owned_service(service_endpoint("wg-basic.service", true)?)
 }
@@ -385,7 +385,7 @@ fn stop_owned_services() -> Result<(), String> {
         .map_err(|error| format!("netd service stop failed: {error}"))
 }
 
-#[allow(dead_code)] // Used by M004 preflight before backup or service mutation.
+#[allow(dead_code)] // Used by preflight before backup or service mutation.
 fn require_running_owned_services() -> Result<(), String> {
     use eggup_service::{LifecycleState, Ownership, ServiceManager};
     for endpoint in [
@@ -403,7 +403,7 @@ fn require_running_owned_services() -> Result<(), String> {
     confirm_serve_lease_held()
 }
 
-#[allow(dead_code)] // Used by the M004 mutating transaction orchestration.
+#[allow(dead_code)] // Used by the mutating transaction orchestration.
 fn start_owned_services() -> Result<(), String> {
     start_owned_service(service_endpoint("wg-basic-netd.service", false)?)?;
     start_owned_service(service_endpoint("wg-basic.service", true)?)
@@ -770,7 +770,7 @@ fn start_owned_service(
     Ok(())
 }
 
-#[allow(dead_code)] // Used by the M004 candidate-health callback.
+#[allow(dead_code)] // Used by the candidate-health callback.
 fn validate_candidate_health(expected: &StateIdentity) -> Result<(), String> {
     use eggup_service::{LifecycleState, Ownership, ServiceManager};
     for endpoint in [
@@ -2705,9 +2705,9 @@ mod tests {
             transaction_id: "test-transaction_1".into(),
             version_from: "0.1.0".into(),
             version_to: "0.1.1".into(),
-            // Portable (M001): journal logic is OS-agnostic; use a fixed
-            // Linux target triple rather than the host, so the test runs on
-            // Darwin without claiming Darwin update support.
+            // Journal logic is OS-agnostic: use a fixed Linux target triple
+            // rather than the host, so the test runs on Darwin without
+            // claiming Darwin update support.
             target: "x86_64-unknown-linux-gnu".into(),
             phase: UpdatePhase::Prepared,
             transaction_dir: root.join("test-transaction_1"),
@@ -3144,7 +3144,8 @@ mod tests {
     }
 
     // Linux-only: release discovery selects a Linux target triple.
-    // Darwin targets land in M006; M001 update on Darwin fails closed.
+    // Update on Darwin fails closed: there is no Darwin release target or
+    // trust root.
     #[cfg(target_os = "linux")]
     #[test]
     fn authenticated_check_uses_untrusted_discovery_only_for_exact_signed_urls() {

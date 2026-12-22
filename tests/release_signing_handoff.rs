@@ -1,4 +1,4 @@
-//! Fixture-only signing mechanics for the detached M003 manifest/installer handoff.
+//! Fixture-only signing mechanics for the detached manifest/installer handoff.
 
 use std::io::Cursor;
 

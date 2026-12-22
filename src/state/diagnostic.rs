@@ -57,7 +57,7 @@ fn wal_carries_content(path: &Path) -> bool {
 pub fn inspect_identity_readonly(path: &Path) -> Result<StateIdentity, StateError> {
     use sha2::Digest;
 
-    // Portable (M001): resolve macOS symlink components (`/var`, `/tmp`)
+    // Portable: resolve macOS symlink components (`/var`, `/tmp`)
     // before `NOFOLLOW` opens; the file itself must still not be a symlink.
     let path = fs::canonicalize(path).map_err(|_| StateError::DatabaseOpenFailed)?;
     verify_path_readonly(&path)?;
@@ -126,7 +126,7 @@ pub fn inspect_identity_readonly(path: &Path) -> Result<StateIdentity, StateErro
 /// Loads and validates one immutable SQLite snapshot without migrations,
 /// pragma updates, WAL creation, or any other writes.
 pub fn inspect_readonly(path: &Path) -> Result<StateDiagnostic, StateError> {
-    // Portable (M001): see `inspect_identity_readonly`.
+    // Portable: see `inspect_identity_readonly`.
     let path = fs::canonicalize(path).map_err(|_| StateError::DatabaseOpenFailed)?;
     verify_path_readonly(&path)?;
     // Immutable mode ignores WAL data, so a WAL that still holds committed

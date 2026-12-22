@@ -1,7 +1,7 @@
 #![cfg(unix)]
 //! Bounded process resource and row-growth smoke qualification for the long-lived serve role.
 //!
-//! M001 note: `/proc` sampling is Linux-only; the HTTP/row-growth contract is
+//! `/proc` sampling is Linux-only; the HTTP/row-growth contract is
 //! portable. `ProcSample` is dead code on Darwin by construction.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 use std::{
@@ -66,9 +66,8 @@ fn startup_deadline() -> Duration {
     wg_basic::management::BACKEND_STARTUP_WAIT + Duration::from_secs(5)
 }
 
-/// Linux-only: `/proc/<pid>` sampling; no `/proc` on Darwin. Darwin resource
-/// qualification in M001 is via the manual smoke test (RSS via `ps`); the
-/// HTTP/row-growth contract below is portable and runs on both OSes.
+/// Linux-only: `/proc/<pid>` sampling; no `/proc` on Darwin. The HTTP/row-growth
+/// contract below is portable and runs on both OSes.
 #[cfg(target_os = "linux")]
 fn sample(pid: u32) -> ProcSample {
     let root = format!("/proc/{pid}");

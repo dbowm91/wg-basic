@@ -1,15 +1,14 @@
 #![cfg(unix)]
-//! Phase 7 M002 qualification: real schema v1→v2, credentials, and sessions.
+//! Real schema v1→v2, credentials, and sessions.
 //!
-//! M002's central claim is that a *real* production migration exists and that
+//! The central claim is that a *real* production migration exists and that
 //! authenticating does not disturb desired state. Both are claims about a file
 //! on disk, so the evidence here is built over a genuine version-1 database
 //! produced by the production migration runner — not over a fresh store, and not
 //! over a simulated schema.
 //!
-//! Nothing in this file talks HTTP. M002 adds credential and session primitives
-//! behind the worker and deliberately adds no route; the HTTP surface is
-//! qualified for exactly one route until M003.
+//! Nothing in this file talks HTTP. The credential and session primitives are
+//! exercised here directly, through the worker and the state store.
 
 use std::sync::Arc;
 use std::{

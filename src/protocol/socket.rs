@@ -9,8 +9,7 @@
 //!
 //! Peer identity is kernel-derived on both OSes (`SO_PEERCRED` on Linux,
 //! `getpeereid(3)` on Darwin via `auth::peer_identity`) and is rechecked on
-//! every connection. M002 ports this file unchanged in lifecycle semantics;
-//! only the credential source is platform-selected.
+//! every connection.
 
 use super::auth::{peer_identity, AuthorizationPolicy};
 use super::framing::{read_frame, write_frame};
@@ -165,7 +164,7 @@ impl SocketServer {
     }
 
     fn handle_connection(&self, mut stream: UnixStream) -> io::Result<()> {
-        // Portable (M002): accepted streams inherit the listener's
+        // Accepted streams inherit the listener's
         // nonblocking mode on Darwin, which would make `read_exact` return
         // `WouldBlock` immediately instead of honoring the 2s bound. Force
         // blocking so one slow peer occupies the single server for at most
@@ -331,7 +330,7 @@ mod tests {
         assert_eq!(snapshot.effective_uid, nix::unistd::geteuid().as_raw());
         assert!(snapshot.runtime_directory_safe);
         // Linux defers backend probes as Unknown; Darwin reports Linux
-        // backends as Unavailable (helper/PF qualify in M003/M005).
+        // backends as Unavailable.
         #[cfg(target_os = "linux")]
         {
             assert_eq!(snapshot.wireguard_control, CapabilityState::Unknown);

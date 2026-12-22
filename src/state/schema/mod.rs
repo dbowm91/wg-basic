@@ -58,7 +58,7 @@ pub fn open_connection(
     intent: OpenIntent,
     expected_uid: u32,
 ) -> Result<Connection, StateError> {
-    // Portable (M001): on macOS the system temp and `/var` paths contain
+    // Portable: on macOS the system temp and `/var` paths contain
     // symlink components (`/var` -> `private/var`, `/tmp` -> `private/tmp`).
     // `SQLITE_OPEN_NOFOLLOW` refuses to open through them, so resolve the
     // parent before verifying/opening. The final file itself must still not be
@@ -145,7 +145,7 @@ pub(crate) fn open_connection_without_migrating(
 ) -> Result<Connection, StateError> {
     // Every check `open_connection` performs is still performed here; only the
     // snapshot-and-migrate tail is skipped.
-    // Portable (M001): canonicalize macOS symlink components before NOFOLLOW.
+    // Portable: canonicalize macOS symlink components before NOFOLLOW.
     let canonical = fs_canonicalize_existing(path)?;
     validation::verify_path(&canonical, OpenIntent::Reopen, expected_uid)?;
     let connection = Connection::open_with_flags(
@@ -325,7 +325,7 @@ mod tests {
     }
 
     fn current_test_uid() -> u32 {
-        // Portable (M001): `geteuid` on Linux and Darwin; no `/proc` read.
+        // Portable: `geteuid` on Linux and Darwin; no `/proc` read.
         crate::state::privacy::current_uid()
     }
 
@@ -522,11 +522,6 @@ mod tests {
         drop(store);
         let connection = open_inspection(&temp.db()).unwrap();
 
-        // Phase 7 forbade a DNS *column* anywhere, because at that time nothing
-        // consumed DNS and any column would have had to be smuggled into an
-        // existing route structure. Phase 8 M001 gives DNS a consumer and a
-        // dedicated `client_dns_servers` table instead, which is the resolution
-        // of that concern rather than a retreat from it.
         let dns_table: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name LIKE '%dns%'",
@@ -615,10 +610,8 @@ mod tests {
 
     /// Builds a genuine version-1 database from the production migration list.
     ///
-    /// Since Phase 7 M002 added migration 2 and Phase 8 M001 added migration 3,
-    /// this is a real historical schema: exactly what a user who installed
-    /// wg-basic during Phase 6 would still have on disk. It is no longer a
-    /// simulation.
+    /// This is a real historical schema a user would still have on disk,
+    /// rather than a simulation.
     fn historical_v1(temp: &TempDir) {
         migrations::initialize_at_version(&temp.db(), 1).expect("historical v1 fixture");
     }
@@ -635,7 +628,7 @@ mod tests {
     /// can compare it against the upgrade.
     ///
     /// The rows are seeded with plain SQL rather than through `StateStore::mutate`,
-    /// and that is the point: `mutate` writes the Phase 8 product tables, which do
+    /// and that is the point: `mutate` writes the product tables, which do
     /// not exist in a version-1 file, so it cannot be the tool that fills one. A
     /// genuine historical database was written by a binary that had never heard of
     /// those tables, and seeding it that way is what makes "the upgrade preserved
@@ -1049,7 +1042,7 @@ mod tests {
 
     #[test]
     fn a_version_8_database_is_refused_by_a_version_7_binary() {
-        // C003's old-binary refusal rehearsal. The typed routing mode is a
+        // Old-binary refusal rehearsal. The typed routing mode is a
         // schema change, so a binary that predates it has to refuse a
         // database that carries it rather than read a mode it does not
         // understand and act on the wrong contract.

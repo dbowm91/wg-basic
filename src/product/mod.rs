@@ -1,5 +1,3 @@
-//! Phase 8 product management.
-//!
 //! The application layer that sits between the HTTP surface and durable state.
 //! It exists so that configuration-mutating routes never touch SQLite, never
 //! generate key material, and never decide for themselves what "committed"

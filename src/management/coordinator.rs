@@ -18,7 +18,6 @@ pub struct ReconcileCoordinator {
     applying: bool,
 }
 
-/// What the coordinator decided to do.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CoordinatorAction {
     /// No work: either nothing is pending or an apply is already running.

@@ -19,9 +19,9 @@ pub(crate) const MAX_PREFIXES: usize = 64;
 pub(crate) const MAX_DESTINATION_PREFIXES: usize = 16;
 /// The single nftables table this subsystem is allowed to own.
 pub(crate) const TABLE_NAME: &str = "wg_basic";
-/// The historical pre-Phase-6 product-only marker.
+/// The legacy product-only marker.
 ///
-/// It is deliberately *not* recognized as ownership: an M005-era table must be
+/// It is deliberately *not* recognized as ownership: a legacy table must be
 /// reported as a conflict rather than silently adopted by a durable
 /// installation identity.
 pub(crate) const LEGACY_TABLE_OWNER: &str = "wg-basic:m005:v1";
@@ -336,8 +336,8 @@ pub enum GatewayVerdict {
     /// rule classes.
     ///
     /// The filter class and the NAT class are verified independently, exactly
-    /// as C007's verifier does, and a parent that invokes only one of them
-    /// never satisfies the requirement for both.
+    /// as the attachment verifier does, and a parent that invokes only one of
+    /// them never satisfies the requirement for both.
     AttachmentMissing,
     /// The managed anchor's filter rules are not the rendered policy.
     FilterDrift,
@@ -493,8 +493,8 @@ mod tests {
 
     #[test]
     fn the_historical_product_only_marker_is_never_treated_as_ownership() {
-        // M005 wrote a product-only marker. Phase 6 binds ownership to an
-        // installation identity, and an M005-era table must be reported as a
+        // The legacy marker names no installation. Ownership binds to an
+        // installation identity, and a legacy table must be reported as a
         // conflict for operator cleanup rather than silently adopted.
         let owner = FirewallOwner::new(InstallationId::new());
         assert!(!owner.owns_table(Some(LEGACY_TABLE_OWNER)));

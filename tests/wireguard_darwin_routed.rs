@@ -1,6 +1,6 @@
-//! The C003 controlled-host qualification: a routed LAN on macOS.
+//! The controlled-host qualification: a routed LAN on macOS.
 //!
-//! C003 proves that the managed tunnel can carry authorized client traffic to
+//! It proves that the managed tunnel can carry authorized client traffic to
 //! an approved downstream LAN prefix, and that the product refuses to claim a
 //! routed LAN it cannot prove.
 //!
@@ -1110,7 +1110,7 @@ fn answered(transcript: &str) -> bool {
     transcript.contains("bytes from")
 }
 
-/// The C003 live leg: a routed LAN that forwards to an approved prefix.
+/// The live leg: a routed LAN that forwards to an approved prefix.
 ///
 /// The leg's body is a function of its own, because the host's packet filter
 /// has to be restored whether the leg reached its end or failed part-way
@@ -1157,7 +1157,7 @@ fn live_c003_routed_lan_forwards_to_an_approved_downstream_prefix() {
     }
 }
 
-/// The C003 live leg's body.
+/// The live leg's body.
 ///
 /// The body installs the operator's filter, proves the routed LAN carries
 /// traffic, and takes the peer down again. The host's packet filter is

@@ -70,7 +70,7 @@ Disabling removes the owned firewall policy first and stops if that fails, so a 
 
 ### One outer lock
 
-A single netd aggregate mutation coordinator spans both layer services. Lower-level service locks remain as defence in depth. Lock order is fixed — outer first, then inner — so the ordering is deadlock-free. The lock exists on its own terms rather than relying on the current sequential socket dispatch, because Phase 7 may change caller and concurrency behavior.
+A single netd aggregate mutation coordinator spans both layer services. Lower-level service locks remain as defence in depth. Lock order is fixed — outer first, then inner — so the ordering is deadlock-free. The lock exists on its own terms rather than relying on the current sequential socket dispatch, because a later change may make the dispatch concurrent.
 
 ### Generation monotonicity in one netd lifetime
 

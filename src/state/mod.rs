@@ -73,9 +73,6 @@ pub(crate) fn now_seconds() -> i64 {
 }
 
 /// The default production state database path.
-///
-/// Phase 10 owns installation; this is the documented direction, not a frozen
-/// service layout.
 pub const DEFAULT_STATE_PATH: &str = "/var/lib/wg-basic/state.db";
 
 /// Whether `path` is a regular secret file this process is allowed to remove.

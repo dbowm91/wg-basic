@@ -1,10 +1,9 @@
-//! Darwin PF/NAT anchor model and distribution policy (M005).
+//! Darwin PF/NAT anchor model and distribution policy.
 //!
 //! Policy scope only: typed anchor derivation, pure rule rendering, anchor
-//! attachment verification, and the fail-closed drift contract. No `pfctl`
-//! execution lives here — the bounded invocation lands with live
-//! qualification on a disposable privileged host. This module performs no
-//! I/O, spawns nothing, and mutates no host state.
+//! attachment verification, and the fail-closed drift contract. This module
+//! performs no I/O, spawns nothing, and mutates no host state; the bounded
+//! `pfctl` invocation lives in the `pfctl` module.
 //!
 //! Apple TN3165 decision (recorded in `plans/closure/macos-native-server/`
 //! `005-status.md`): PF is not a general product API. macOS gateway support
@@ -21,7 +20,7 @@
 //! - Teardown removes the owned anchors before helper teardown and never
 //!   touches foreign anchors, global PF state, or forwarding settings.
 //!
-//! Attachment verification (C007) is **per rule class and token-exact**. The
+//! Attachment verification is **per rule class and token-exact**. The
 //! filter table's parent must invoke the managed anchor with an `anchor`
 //! rule, and the NAT table's parent with a `nat-anchor` rule; each names the
 //! managed anchor as a whole token. A name that merely *contains* the managed

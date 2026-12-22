@@ -1,6 +1,6 @@
 //! The product application model.
 //!
-//! These types are the Phase 8 vocabulary. They exist so that no HTTP layer,
+//! These types are the product vocabulary. They exist so that no HTTP layer,
 //! and no privileged worker, ever has to invent a product fact on the fly: a
 //! label, an advertised endpoint, an enable bit, and a mutation receipt each
 //! have exactly one representation, one validation rule, and one rendering.

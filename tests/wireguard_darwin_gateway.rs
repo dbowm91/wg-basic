@@ -1,6 +1,6 @@
-//! The C004 controlled-host qualification: an effective IPv4 egress gateway on macOS.
+//! The controlled-host qualification: an effective IPv4 egress gateway on macOS.
 //!
-//! C004 turns the managed tunnel into an IPv4 Internet-egress gateway. The
+//! It turns the managed tunnel into an IPv4 Internet-egress gateway. The
 //! product owns one installation-scoped anchor, the administrator attaches that
 //! anchor in **both** rule classes, IPv4 traffic leaves the host with the
 //! host's own egress address as its source, and IPv6 traffic leaves with the
@@ -30,7 +30,7 @@
 //! actions are the ones the leg measures around them.
 //!
 //! The peer driver has to be able to report what the far side observed. The
-//! C003 driver cannot, so this leg needs two subcommands it does not have:
+//! routed-LAN driver cannot, so this leg needs two subcommands it does not have:
 //!
 //! ```text
 //! observed-source <addr>    -> the IPv4 source address the downstream LAN
@@ -1325,7 +1325,7 @@ fn expected_rules(egress: &str, device: &str) -> PfRuleSet {
     .expect("token-safe fixture")
 }
 
-/// The C004 live leg: a gateway that translates IPv4 and routes IPv6.
+/// The live leg: a gateway that translates IPv4 and routes IPv6.
 ///
 /// The leg's body is a function of its own, because the host's packet filter
 /// has to be restored whether the leg reached its end or failed part-way
@@ -1373,7 +1373,7 @@ fn live_c004_gateway_translates_the_ipv4_source_and_routes_the_ipv6_source() {
     }
 }
 
-/// The C004 live leg's body.
+/// The live leg's body.
 ///
 /// The body proves the gateway: it attaches the managed anchor as the
 /// administrator, watches the product converge, watches the far side observe
@@ -2041,9 +2041,9 @@ fn run_gateway_leg(evidence: &mut Evidence, context: &mut Option<FilterContext>)
     // The network disable as a whole is not asserted to be enforced. The
     // managed interface's own deletion is refused on macOS, because the
     // observed address forms do not match the desired ones, and that refusal
-    // belongs to a different defect: it is recorded as finding F10 and it is
-    // corrected by plan C015. The leg pins the refusal's shape, so a
-    // degradation with any other cause still fails here.
+    // belongs to a different defect: it is recorded as finding F10, whose
+    // corrective plan is not implemented yet. The leg pins the refusal's
+    // shape, so a degradation with any other cause still fails here.
     if !disable_text.contains(" and enforced") {
         assert!(
             disable_text.contains("not yet enforced"),

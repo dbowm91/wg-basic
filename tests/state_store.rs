@@ -572,8 +572,8 @@ fn the_state_module_does_not_depend_on_the_network_backends() {
     // uses reconcile's typed value types, never its backends.
     //
     // SQLite's online backup API *is* allowed here: it is a local file-to-file
-    // snapshot, not a privileged or network operation. M004 enables it
-    // deliberately, and the guards below pin what still must not appear.
+    // snapshot, not a privileged or network operation. The backup API is
+    // deliberately enabled, and the guards below pin what must not appear.
     let storage_modules = [
         ("schema/mod.rs", include_str!("../src/state/schema/mod.rs")),
         (
@@ -672,7 +672,7 @@ fn backup_and_restore_stay_a_local_file_operation() {
 // ---------------------------------------------------------------------------
 // Projection
 // ---------------------------------------------------------------------------
-// M001: projection is portable and runs on Darwin; it proves the same kernel
+// Projection is portable and runs on Darwin; it proves the same kernel
 // intent types without touching a backend.
 
 #[test]

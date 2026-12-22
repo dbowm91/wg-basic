@@ -12,7 +12,7 @@
 //!
 //! * 64 concurrent connections and 128 in-flight requests.
 //! * 32 request headers totalling 8 KiB, and a 1 KiB request target.
-//! * 16 KiB maximum request body — enough for the M003 credential payloads and
+//! * 16 KiB maximum request body — enough for the credential payloads and
 //!   nothing else.
 //! * No file streaming and no CONNECT tunnelling: those are unbounded by nature
 //!   and have no place on an administration surface.
@@ -312,8 +312,8 @@ mod tests {
         // Not setting a Server header must survive assembly: the product does
         // not hand an attacker its stack for free.
         assert_eq!(runtime.server_header_value(), None);
-        // The transport floor, pinned: nothing may raise it, and no M001 route
-        // can consume either capability.
+        // The transport floor, pinned: nothing may raise it, and no route can
+        // consume either capability.
         assert_eq!(runtime.max_file_streams, MIN_FEATURE_CAPACITY);
         assert_eq!(runtime.max_active_tunnels, MIN_FEATURE_CAPACITY);
     }

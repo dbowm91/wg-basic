@@ -42,14 +42,14 @@ impl LinuxTarget {
     }
 }
 
-/// Parse the restricted Phase 10 stable SemVer subset (exactly X.Y.Z).
+/// Parse the restricted stable SemVer subset (exactly X.Y.Z).
 pub fn parse_stable_version(value: &str) -> Result<(u64, u64, u64), &'static str> {
     let mut components = value.split('.');
     let major = parse_component(components.next().ok_or("invalid stable version")?)?;
     let minor = parse_component(components.next().ok_or("invalid stable version")?)?;
     let patch = parse_component(components.next().ok_or("invalid stable version")?)?;
     if components.next().is_some() {
-        return Err("Phase 10 accepts stable X.Y.Z versions only");
+        return Err("only stable X.Y.Z versions are accepted");
     }
     Ok((major, minor, patch))
 }

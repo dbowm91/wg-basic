@@ -32,9 +32,8 @@
 //! verification. That is the work factor that makes an offline attack on a
 //! stolen verifier expensive, and it is far too expensive to run on a Tokio
 //! worker thread. Worse, unbounded concurrent verification is exactly the CPU
-//! denial of service the management roadmap warns about. Routing authentication
-//! through the same bounded queue as everything else is what makes both
-//! properties true rather than aspirational.
+//! denial of service. Routing authentication through the same bounded queue as
+//! everything else is what makes both properties true rather than aspirational.
 //!
 //! # Closed vocabulary
 //!
@@ -254,7 +253,7 @@ pub const AUDIT_PAGE_LIMIT: usize = 100;
 /// The result of configuring the managed server.
 ///
 /// A safe summary and a receipt. No private key: the server's identity is
-/// generated internally and is reachable only through M003's explicit export.
+/// generated internally and is reachable only through explicit export.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SetupReply {
     pub server: ProductServer,

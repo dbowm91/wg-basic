@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct TableObservation {
     pub(crate) present: bool,
     pub(crate) owned: bool,
-    /// The table carries the pre-Phase-6 product-only marker.
+    /// The table carries the legacy product-only marker.
     pub(crate) legacy_marker: bool,
     pub(crate) rule_markers: BTreeSet<String>,
     pub(crate) chain_count: usize,
@@ -44,8 +44,8 @@ pub(crate) fn plan_firewall(
     observation: &FirewallObservation,
 ) -> Result<FirewallPlan, FirewallError> {
     if observation.table.present && !observation.table.owned {
-        // An M005-era table is a conflict for operator cleanup, never an
-        // automatic adoption: ownership now binds to an installation identity.
+        // A legacy table is a conflict for operator cleanup, never an
+        // automatic adoption: ownership binds to an installation identity.
         return Err(if observation.table.legacy_marker {
             FirewallError::LegacyTableOwnership
         } else {

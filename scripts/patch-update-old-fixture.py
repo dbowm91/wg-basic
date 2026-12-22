@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Add the minimal M002 unit CLI compatibility to the pre-v5 fixture source."""
+"""Add the minimal unit CLI compatibility to the pre-v5 fixture source."""
 
 from pathlib import Path
 import sys

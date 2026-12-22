@@ -262,11 +262,11 @@ fn foreign_key_check(transaction: &rusqlite::Transaction<'_>) -> Result<(), rusq
 ///
 /// The filter runs over the **production** migration list, so the result is a
 /// genuine historical database at that version rather than a simulated one.
-/// Phase 7 M002 added migration 2, so `initialize_at_version(path, 1)` now
-/// builds a real v1 store -- the boundary a real user would be upgrading from.
+/// `initialize_at_version(path, 1)` builds a real v1 store -- the boundary a
+/// real user would be upgrading from.
 #[cfg(test)]
 pub(super) fn initialize_at_version(path: &Path, through_version: i64) -> Result<(), StateError> {
-    // Portable (M001): canonicalize macOS symlink components before NOFOLLOW.
+    // Portable: canonicalize macOS symlink components before NOFOLLOW.
     let canonical = (|| -> Result<std::path::PathBuf, StateError> {
         let parent = path.parent().ok_or(StateError::MissingPath)?;
         let canonical_parent =

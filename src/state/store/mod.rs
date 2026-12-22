@@ -11,7 +11,7 @@
 //!
 //! - [`desired`] owns the desired snapshot — reading it, and committing a new
 //!   one as an atomic generation advance.
-//! - [`product`] owns Phase 8 product metadata and the audit trail, including
+//! - [`product`] owns product metadata and the audit trail, including
 //!   the one path that commits a desired mutation and its audit row together. It
 //!   and [`desired`] hand each other the in-transaction readers and writers,
 //!   because rewriting the desired snapshot cascades the product tables.
@@ -28,7 +28,7 @@
 //! module), so a future change to the stored representation has a single owner
 //! and cannot introduce a cycle.
 //!
-//! Phase 7 must cross into this blocking store through a bounded
+//! This store is synchronous: a caller crosses into it through a bounded
 //! blocking-worker adapter rather than by making this API async.
 //!
 //! [`StateStore`] re-exports the [`auth`] row types so a caller reads them from

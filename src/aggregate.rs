@@ -23,8 +23,8 @@
 //!
 //! One outer mutation lock spans both layer services. Lower-level locks remain
 //! as defence in depth, but lock order is fixed: outer first, then inner, so
-//! the ordering is deadlock-free. The lock is not merely a convenience of the
-//! current sequential socket dispatch, because Phase 7 may change that.
+//! the ordering is deadlock-free. The outer lock also protects that order if
+//! dispatch becomes concurrent.
 
 use crate::{
     domain::{DesiredGeneration, InstallationId, InterfaceId, LinkLifecycle, OwnerTag},
