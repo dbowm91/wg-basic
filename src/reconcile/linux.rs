@@ -286,33 +286,20 @@ impl LinuxNetlinkSession {
         }
         addresses.sort_by_key(ToString::to_string);
 
-        let mut routes = Vec::new();
-        let mut unsupported_route_count = 0;
-        let route_query = RouteMessageBuilder::<IpAddr>::new()
+        let scoped_query = RouteMessageBuilder::<IpAddr>::new()
             .output_interface(ifindex)
             .build();
-        let mut route_stream = handle.route().get(route_query).execute();
-        while let Some(message) = route_stream
-            .try_next()
-            .await
-            .map_err(|_| ReconcileError::BackendFailure)?
-        {
-            if route_table(&message) != 254 {
-                continue;
-            }
-            if message.header.kind != RouteType::Unicast {
-                unsupported_route_count += 1;
-                continue;
-            }
-            if let Some(route) = route_from_message(&message) {
-                routes.push(route);
-                if routes.len() > MAX_OBSERVED_ROUTES {
-                    return Err(ReconcileError::ResourceLimitExceeded);
-                }
-            } else {
-                unsupported_route_count += 1;
-            }
+        let mut collected = collect_routes_for_ifindex(handle, scoped_query, ifindex).await?;
+        // Kernels that ignore RTA_OIF on a dump may still return routes in the
+        // scoped request; userspace always filters by ifindex. An empty result
+        // with no netlink messages at all may mean the filter was dropped, so
+        // fall back to the full main-table walk used before this optimization.
+        if !collected.saw_netlink_message {
+            collected =
+                collect_routes_for_ifindex(handle, RouteMessage::default(), ifindex).await?;
         }
+        let mut routes = collected.routes;
+        let unsupported_route_count = collected.unsupported_route_count;
         routes.sort_by_key(|route| {
             (
                 route.destination.to_string(),
@@ -520,6 +507,54 @@ impl LinuxNetlinkSession {
 }
 
 /// Reports whether another link on this host carries the same owner tag.
+struct CollectedRoutes {
+    routes: Vec<ObservedRoute>,
+    unsupported_route_count: usize,
+    /// True when the stream delivered at least one route netlink message.
+    saw_netlink_message: bool,
+}
+
+async fn collect_routes_for_ifindex(
+    handle: &Handle,
+    query: RouteMessage,
+    ifindex: u32,
+) -> Result<CollectedRoutes, ReconcileError> {
+    let mut routes = Vec::new();
+    let mut unsupported_route_count = 0;
+    let mut saw_netlink_message = false;
+    let mut route_stream = handle.route().get(query).execute();
+    while let Some(message) = route_stream
+        .try_next()
+        .await
+        .map_err(|_| ReconcileError::BackendFailure)?
+    {
+        saw_netlink_message = true;
+        if route_output_interface(&message) != Some(ifindex) {
+            continue;
+        }
+        if route_table(&message) != 254 {
+            continue;
+        }
+        if message.header.kind != RouteType::Unicast {
+            unsupported_route_count += 1;
+            continue;
+        }
+        if let Some(route) = route_from_message(&message) {
+            routes.push(route);
+            if routes.len() > MAX_OBSERVED_ROUTES {
+                return Err(ReconcileError::ResourceLimitExceeded);
+            }
+        } else {
+            unsupported_route_count += 1;
+        }
+    }
+    Ok(CollectedRoutes {
+        routes,
+        unsupported_route_count,
+        saw_netlink_message,
+    })
+}
+
 async fn duplicate_owner_tag_elsewhere(
     handle: &Handle,
     owner_tag: &OwnerTag,
