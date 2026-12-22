@@ -547,7 +547,7 @@ impl ManagementService {
             Route::Meta => json_response(
                 eggserve_primitives::StatusCode::OK,
                 &serde_json::json!({
-                    "product": crate::distribution::PRODUCT_ID,
+                    "product": crate::release::PRODUCT_ID,
                     "version": crate::release::PACKAGE_VERSION,
                     "releases_url": "https://github.com/dbowm91/wg-basic/releases",
                 }),
