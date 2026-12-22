@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="referrer" content="no-referrer" />
     <title>wg-basic</title>
+    <script src="/assets/theme.js"></script>
     <link rel="stylesheet" href="/assets/app.css" />
     <link rel="icon" href="data:," />
   </head>
@@ -12,7 +13,14 @@
     <main>
       <header class="topbar">
         <div><h1>wg-basic</h1><p class="subtitle">Private network management</p></div>
-        <button type="button" class="secondary" id="logout" hidden>Sign out</button>
+        <div class="topbar-actions">
+          <div class="theme-control" role="group" aria-label="Color theme">
+            <button type="button" class="secondary small theme-choice" data-theme-choice="auto">Auto</button>
+            <button type="button" class="secondary small theme-choice" data-theme-choice="light">Light</button>
+            <button type="button" class="secondary small theme-choice" data-theme-choice="dark">Dark</button>
+          </div>
+          <button type="button" class="secondary" id="logout" hidden>Sign out</button>
+        </div>
       </header>
 
       <div id="banner-slot"><p id="banner" role="status" aria-live="polite" hidden></p></div>
@@ -104,7 +112,7 @@
             <label class="check"><input name="preshared_key" type="checkbox" /> Generate a preshared key</label>
             <button type="submit">Create client</button><button type="button" class="secondary" id="cancel-create">Cancel</button>
           </form>
-          <div class="table-wrap"><table><thead><tr><th>Client</th><th>VPN address</th><th>State</th><th>Last handshake</th><th>Traffic</th><th>Actions</th></tr></thead><tbody id="client-rows"></tbody></table></div>
+          <div class="table-wrap"><table class="clients-table"><thead><tr><th>Client</th><th>VPN address</th><th>State</th><th>Last handshake</th><th>Traffic</th><th>Actions</th></tr></thead><tbody id="client-rows"></tbody></table></div>
           <p id="empty-clients" class="note" hidden>No clients yet. Add a client to create its first connection.</p>
         </section>
 
@@ -132,11 +140,11 @@
           <button type="submit">Save changes</button>
         </form>
         <div class="artifact-actions">
-          <button type="button" id="generate-preshared">Generate preshared key</button>
-          <button type="button" id="clear-preshared">Clear preshared key</button>
-          <button type="button" data-artifact="config">Download config</button>
-          <button type="button" data-artifact="qr">Show QR code</button>
-          <button type="button" data-artifact="share">Create one-time link</button>
+          <button type="button" class="secondary" id="generate-preshared">Generate preshared key</button>
+          <button type="button" class="secondary" id="clear-preshared">Clear preshared key</button>
+          <button type="button" class="secondary" data-artifact="config">Download config</button>
+          <button type="button" class="secondary" data-artifact="qr">Show QR code</button>
+          <button type="button" class="secondary" data-artifact="share">Create one-time link</button>
         </div>
         <div id="artifact" hidden></div>
       </dialog>

@@ -241,10 +241,11 @@
       const handshake = live?.latest_handshake_age_seconds == null ? "Never" : `${live.latest_handshake_age_seconds}s ago`;
       const traffic = live?.rx_bytes == null ? "—" : `↓ ${bytes(live.rx_bytes)} · ↑ ${bytes(live.tx_bytes)}`;
       const addresses = [client.assigned_address, client.assigned_ipv6_address].filter(Boolean).join(" · ");
-      for (const value of [client.settings.label, addresses, state + drift, handshake, traffic]) {
-        const cell = document.createElement("td"); cell.textContent = value; row.append(cell);
+      const labels = ["Client", "VPN address", "State", "Last handshake", "Traffic"];
+      for (const [index, value] of [client.settings.label, addresses, state + drift, handshake, traffic].entries()) {
+        const cell = document.createElement("td"); cell.textContent = value; cell.dataset.label = labels[index]; row.append(cell);
       }
-      const actions = document.createElement("td"); actions.className = "actions";
+      const actions = document.createElement("td"); actions.className = "actions"; actions.dataset.label = "Actions";
       actions.append(action("Edit", "edit", client.client_id, client.settings.label));
       actions.append(action(client.settings.enabled === "enabled" ? "Disable" : "Enable", "toggle", client.client_id, client.settings.label));
       actions.append(action("Delete", "delete", client.client_id, client.settings.label)); row.append(actions); tbody.append(row);
