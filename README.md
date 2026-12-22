@@ -36,17 +36,16 @@ service if you no longer need it.
 Linux network control, durable state, management, client enrollment, and
 operational diagnostics are implemented and qualified. **Native systemd
 installation** (`wg-basic system install`) is supported on x86_64 and aarch64
-GNU Linux with qualified evidence; see [installation](docs/installation.md).
-Transactional self-update is **not** implemented: `update check` / `update run`
-fail closed. Releases are checksums-only (no production signing key). Upgrade
-by verifying a newer release and re-running `system install`. No macOS server
-release is supported.
+GNU Linux with qualified evidence. **Checksums-only transactional**
+`wg-basic update` is implemented (HTTPS plus manifest-bound SHA-256 integrity;
+no Minisign trust root). See [installation](docs/installation.md). Upgrade
+manually when the updater cannot run. No macOS server release is supported.
 
 ## Documentation
 
 | Document | Purpose |
 |---|---|
-| [Linux installation](docs/installation.md) | Release install, quickstart, and manual upgrade |
+| [Linux installation and update](docs/installation.md) | Release install, `wg-basic update`, and manual upgrade |
 | [Production deployment](docs/production-deployment.md) | Ports, reverse proxy, HTTPS origin, metrics |
 | [Operations runbook](docs/operations-runbook.md) | Check state, disable networking, and prepare a purge |
 | [State backup and restore](docs/state-backup-restore.md) | Protect, verify, restore, and purge the database |

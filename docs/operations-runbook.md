@@ -2,9 +2,9 @@
 
 This guide covers the currently available state and network commands. Examples
 use the Linux default state and socket paths; replace them with the paths used
-by your processes. Native Linux installation is documented in
-[installation.md](installation.md). Transactional self-update is not
-implemented. No macOS server release is supported.
+by your processes. Native Linux installation and checksums-only
+`wg-basic update` are documented in [installation.md](installation.md).
+No macOS server release is supported.
 
 ## Protect the state database
 

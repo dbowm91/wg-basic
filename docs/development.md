@@ -801,9 +801,9 @@ maintainer decision; there is no production key to custody.
 
 The installed CLI is `wg-basic update check`, `wg-basic update run`, and
 `wg-basic update recover`. `check` is read-only; `run` and `recover` require
-effective root and never invoke sudo. The production check/run paths
-permanently fail closed before network access because no production Minisign
-public key exists by maintainer decision (checksums-only releases). M004 transaction, enabled/disabled traffic, target, and
+effective root and never invoke sudo. Production check/run authenticate
+releases with HTTPS plus manifest-bound SHA-256 integrity (checksums-only;
+`PRODUCTION_PUBLIC_KEY` remains unset). M004 transaction, enabled/disabled traffic, target, and
 operator-contract qualification is closed. Phase 10 lifecycle qualification
 is also closed, including native fresh-install and uninstall/reinstall on both
 supported GNU targets.
@@ -838,8 +838,8 @@ archive. The current test controller and candidate include
 release workflows do not. The fixture signing key and fault markers exist
 only on the disposable host. The
 test confirms an absolute root-owned curl binary is available without making a
-network request. It also proves self-update stays fail-closed without
-a production key, which by maintainer decision will not be provisioned.
+network request. It exercises the Minisign fixture path via
+`update-test-fixtures`; production uses the checksum-only manifest path (R005).
 
 The Phase 10 foundation workflow validates the Eggpack producer inputs and
 builds each Linux GNU candidate with cargo-zigbuild 0.23.3 and Zig 0.14.1 at a

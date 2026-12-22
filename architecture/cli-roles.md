@@ -4,8 +4,9 @@ This document describes **current implemented behavior** for every `wg-basic`
 subcommand in `src/main.rs`. Native system installation and M005 lifecycle
 qualification are closed with native x86_64/aarch64 systemd evidence. M004
 update, rollback, and recovery are closed with rootful systemd evidence.
-Update commands are implemented; production `check` and `run` fail closed
-while the production trust root is unprovisioned.
+Update commands are implemented. Production `check` and `run` authenticate
+releases with HTTPS plus manifest-bound SHA-256 integrity (checksums-only).
+Minisign remains unprovisioned for production.
 See [overview](overview.md) for status.
 
 Part of the [architecture overview](overview.md). Role internals live in

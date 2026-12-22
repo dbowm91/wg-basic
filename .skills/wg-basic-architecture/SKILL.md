@@ -55,10 +55,10 @@ module has its own deep dive in `architecture/`:
 
 - Current behavior docs stay factual; planned behavior belongs in
   `plans/`, never in `architecture/` or `docs/` as if shipped.
-- Installation, transactional self-update, and state-preserving uninstall
-  are implemented and technically qualified under Phase 10. Production
-  release/update authority remains blocked until the maintainer provisions
-  the trust root, signs a draft, and authorizes publication.
+- Installation, checksums-only transactional self-update, and state-preserving
+  uninstall are implemented and technically qualified under Phase 10.
+  Production update authenticates releases with HTTPS plus manifest-bound
+  SHA-256 integrity; Minisign remains optional and unprovisioned.
 - Operator procedures: `docs/development.md` (gates, local
   netd/serve, fixtures), `docs/operations-runbook.md`,
   `docs/state-backup-restore.md`, `docs/client-enrollment.md`.

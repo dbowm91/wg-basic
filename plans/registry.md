@@ -30,7 +30,7 @@ Implementation handoffs resolve conflicts in this order: canonical specification
 
 ## 2. Current posture
 
-wg-basic is a Linux-first WireGuard management appliance with a privilege-separated management service and typed network service. Keep operator documentation factual; native Linux systemd installation is documented for qualified targets while transactional self-update remains disabled. No macOS release is authorized; the M007 must-not-release decision remains in force.
+wg-basic is a Linux-first WireGuard management appliance with a privilege-separated management service and typed network service. Keep operator documentation factual: qualified Linux systemd install and checksums-only transactional self-update are implemented; release authenticity is manifest-bound integrity (HTTPS + SHA-256), not Minisign. No macOS release is authorized; the M007 must-not-release decision remains in force.
 
 ## 3. Active and recent work
 
@@ -38,7 +38,7 @@ wg-basic is a Linux-first WireGuard management appliance with a privilege-separa
 |---|---|---|
 | Headless macOS native server/gateway | Active. C001–C010 and C012–C014 are closed; C011 is conditionally closed; C015 is ready; C005 remains blocked on its release-qualification gates and explicit maintainer authorization. No macOS release. | `plans/subsystems/macos-native-server-roadmap.md`; `plans/subsystems/macos-native-server-corrective-roadmap.md`; §4 below |
 | Operator parity (Linux and Apple silicon) | Closed 2026-11-10; M001–M004 closed. Deferred roadmap items remain deferred; C015 is unchanged. | `plans/subsystems/operator-parity-roadmap.md`; `plans/closure/operator-parity/001-status.md` through `004-status.md` |
-| Release readiness | R001–R003 closed; R004a closed as an unsigned release; R004b waived. Releases remain checksums-only, no trust root is planned, and production self-update stays disabled. | `plans/subsystems/release-readiness-security-roadmap.md`; `plans/closure/release-readiness/004b-waiver-status.md` |
+| Release readiness | R001–R003 closed; R004a unsigned release; R004b signing waived; R005 checksum-only production update authorized. Releases stay checksums-only with no Minisign trust root planned. | `plans/subsystems/release-readiness-security-roadmap.md`; `004a-status.md`; `004b-waiver-status.md`; `005-checksum-only-update-authorization.md` |
 | Headless Windows Server | Implemented 2026-11-10. M001–M007 closure is blocked on `windows-2025` handshake, route, and translated-echo evidence. No support claim. | `plans/subsystems/windows-native-server-roadmap.md`; `plans/adr/011-windows-server-wireguard-nt.md`; `plans/implementation/windows-native-server/` |
 | Security-audit corrective (S001) | Closed 2026-11-16. PF token refusal, absolute `nft` pin, and separate `/healthz` admission landed. | `plans/closure/security-audit/001-status.md` |
 
@@ -57,7 +57,7 @@ Operator-parity closures did not authorize a Darwin release or change C015. Its 
 
 ## 5. Release disposition
 
-The maintainer waived the signed-production gate on 2026-10-11. Releases are checksums-only; no production signing key or trust root is planned, and `update check` / `update run` fail closed. `v0.1.0` is stable and unsigned. See the R004a/R004b closure records and `docs/release-signing.md` for the release evidence and limitations.
+The maintainer waived the signed-production gate on 2026-10-11. Releases are checksums-only; no production signing key or trust root is planned. Production `update check` / `update run` use manifest-bound SHA-256 integrity over HTTPS (R005, eggsact-shaped); Minisign remains fixture-only. `v0.1.0` is stable and unsigned. See R004a/R004b/R005 and `docs/release-signing.md`.
 
 ## 6. Planning hygiene
 

@@ -1,7 +1,9 @@
 //! Fail-closed update policy and crash-durable transaction journal.
 //!
 //! Release authenticity is always verified before manifest projection. The
-//! production trust root is intentionally absent until a maintainer provisions
+//! Production update authenticates releases with HTTPS plus manifest-bound SHA-256
+//! integrity (checksums-only, eggsact-shaped). An optional Minisign trust root
+//! remains unprovisioned; fixture signing exercises the signed path only.
 //! it; update entrypoints therefore refuse to discover or acquire releases.
 
 use eggup_acquisition::{
@@ -45,11 +47,11 @@ pub struct AuthenticatedRelease {
     pub version: String,
     /// Exact manifest bytes, retained for transaction provenance.
     pub manifest: Vec<u8>,
-    /// Exact detached signature bytes.
+    /// Exact detached signature bytes when Minisign authentication was used.
     pub signature: Vec<u8>,
-    /// Projection produced by Eggup only after signature verification.
+    /// Projection produced after release policy checks.
     pub projection: eggup_eggpack::ManifestProjection,
-    /// SHA-256 of exact signed manifest bytes.
+    /// SHA-256 of exact release-manifest.json bytes.
     pub manifest_sha256: String,
 }
 
@@ -111,7 +113,36 @@ pub fn discover_latest(transport: &dyn AcquisitionTransport) -> Result<ReleaseSe
     }
 }
 
-/// Acquire, authenticate, and project the exact selected release manifest.
+/// Acquire and authenticate the selected release using manifest-bound integrity only.
+pub fn acquire_integrity_release(
+    transport: &dyn AcquisitionTransport,
+    selection: &ReleaseSelection,
+    current_version: &str,
+    target: crate::release::LinuxTarget,
+) -> Result<AuthenticatedRelease, String> {
+    validate_selection(selection).map_err(str::to_owned)?;
+    crate::release::require_newer(current_version, &selection.version).map_err(str::to_owned)?;
+    let base = format!("{RELEASE_ORIGIN}/{}", selection.tag_name);
+    let manifest_url = format!("{base}/release-manifest.json");
+    let manifest = fetch_metadata(transport, &manifest_url)?;
+    let projection = crate::release::authenticate_release_manifest_integrity(
+        &manifest,
+        &selection.version,
+        current_version,
+        target,
+    )
+    .map_err(str::to_owned)?;
+    let digest = sha2::Sha256::digest(&manifest);
+    Ok(AuthenticatedRelease {
+        version: selection.version.clone(),
+        manifest,
+        signature: Vec::new(),
+        projection,
+        manifest_sha256: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+    })
+}
+
+/// Acquire, Minisign-authenticate, and project the exact selected release manifest.
 pub fn acquire_authenticated_release(
     transport: &dyn AcquisitionTransport,
     selection: &ReleaseSelection,
@@ -966,6 +997,7 @@ fn durable_copy(source: &Path, destination: &Path, mode: u32) -> Result<(), Stri
     Ok(())
 }
 
+#[cfg(feature = "update-test-fixtures")]
 fn minisign_key_id(public_key: &str) -> Result<String, String> {
     use base64::Engine;
     let encoded = public_key
@@ -1753,29 +1785,61 @@ fn read_journal_owned_by(path: &Path, expected_uid: u32) -> io::Result<UpdateJou
     Ok(journal)
 }
 
-/// Refuse all release operations when production authenticity is unavailable.
+/// Refuse Minisign-backed production release operations when no trust root exists.
 /// The fixture key is never returned from this function.
 pub fn require_production_key() -> Result<&'static str, String> {
-    crate::release::PRODUCTION_PUBLIC_KEY.ok_or_else(|| {
-        "release updates are unavailable: the production Minisign trust root is not provisioned"
-            .into()
-    })
+    crate::release::PRODUCTION_PUBLIC_KEY
+        .ok_or_else(|| "production Minisign trust root is not provisioned".into())
 }
 
-/// `update --check`: read-only and fail-closed until the production trust root
-/// is provisioned. No network request is made in this state.
+/// `update check`: read-only release discovery and manifest-bound integrity check.
 pub fn check() -> Result<(), String> {
     let install = crate::distribution::validate_owned_installation()?;
     if install.version != crate::release::PACKAGE_VERSION {
         return Err("installed version does not match updater binary identity".into());
     }
-    let public_key = require_production_key()?;
     let transport = system_transport()?;
-    let _ = check_with(&transport, public_key)?;
+    let _ = check_with_integrity(&transport)?;
     Ok(())
 }
 
-/// Read-only authenticated check with an explicitly supplied trust root and
+/// Read-only integrity-bound check with an explicitly supplied transport.
+pub fn check_with_integrity(
+    transport: &dyn AcquisitionTransport,
+) -> Result<Option<AuthenticatedRelease>, String> {
+    let target =
+        crate::release::LinuxTarget::from_host(std::env::consts::OS, std::env::consts::ARCH)
+            .map_err(str::to_owned)?;
+    let selection = discover_latest(transport)?;
+    match crate::release::require_newer(crate::release::PACKAGE_VERSION, &selection.version) {
+        Ok(()) => {
+            let release = acquire_integrity_release(
+                transport,
+                &selection,
+                crate::release::PACKAGE_VERSION,
+                target,
+            )?;
+            println!(
+                "installed: {}\ntarget: {}\nlatest: {}\nupdate available: yes\nmanifest: integrity-bound (checksums-only)",
+                crate::release::PACKAGE_VERSION,
+                target.triple(),
+                selection.version
+            );
+            Ok(Some(release))
+        }
+        Err(_) => {
+            println!(
+                "installed: {}\ntarget: {}\nlatest: {}\nupdate available: no",
+                crate::release::PACKAGE_VERSION,
+                target.triple(),
+                selection.version
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Read-only Minisign-authenticated check with an explicitly supplied trust root and
 /// transport. The production CLI does not expose either injection point.
 pub fn check_with(
     transport: &dyn AcquisitionTransport,
@@ -1795,7 +1859,7 @@ pub fn check_with(
                 public_key,
             )?;
             println!(
-                "installed: {}\ntarget: {}\nlatest: {}\nupdate available: yes\nmanifest: authenticated",
+                "installed: {}\ntarget: {}\nlatest: {}\nupdate available: yes\nmanifest: minisign-authenticated",
                 crate::release::PACKAGE_VERSION,
                 target.triple(),
                 selection.version
@@ -1920,18 +1984,6 @@ pub fn apply() -> Result<(), String> {
         };
     #[cfg(not(feature = "update-test-fixtures"))]
     let transport: Box<dyn AcquisitionTransport> = Box::new(system_transport()?);
-    let public_key = {
-        #[cfg(feature = "update-test-fixtures")]
-        if let Some(public_key) = fixture_public_key.as_deref() {
-            public_key
-        } else {
-            require_production_key()?
-        }
-        #[cfg(not(feature = "update-test-fixtures"))]
-        {
-            require_production_key()?
-        }
-    };
     let selection = discover_latest(transport.as_ref())?;
     crate::release::require_newer(&install.version, &selection.version).map_err(str::to_owned)?;
     let target =
@@ -1940,14 +1992,31 @@ pub fn apply() -> Result<(), String> {
     if install.target != target.triple() {
         return Err("installed target does not match this host".into());
     }
-    let release = acquire_authenticated_release(
-        transport.as_ref(),
-        &selection,
-        &install.version,
-        target,
-        public_key,
-    )?;
-    let signing_key_id = minisign_key_id(public_key)?;
+    #[cfg(feature = "update-test-fixtures")]
+    let release = if let Some(public_key) = fixture_public_key.as_deref() {
+        acquire_authenticated_release(
+            transport.as_ref(),
+            &selection,
+            &install.version,
+            target,
+            public_key,
+        )?
+    } else {
+        acquire_integrity_release(transport.as_ref(), &selection, &install.version, target)?
+    };
+    #[cfg(not(feature = "update-test-fixtures"))]
+    let release =
+        acquire_integrity_release(transport.as_ref(), &selection, &install.version, target)?;
+    let signing_key_id = {
+        #[cfg(feature = "update-test-fixtures")]
+        if fixture_public_key.is_some() {
+            Some(minisign_key_id(fixture_public_key.as_deref().unwrap())?)
+        } else {
+            Some(crate::release::CHECKSUM_ONLY_AUTHENTICITY_ID.to_owned())
+        }
+        #[cfg(not(feature = "update-test-fixtures"))]
+        Some(crate::release::CHECKSUM_ONLY_AUTHENTICITY_ID.to_owned())
+    };
 
     let system_dir = Path::new(crate::distribution::SYSTEM_DIR);
     let lock_path = system_dir.join("install.lock");
@@ -1982,7 +2051,7 @@ pub fn apply() -> Result<(), String> {
         candidate_sha256: candidate.sha256.clone(),
         state_backup_sha256: None,
         manifest_sha256: Some(release.manifest_sha256.clone()),
-        signing_key_id: Some(signing_key_id.clone()),
+        signing_key_id: signing_key_id.clone(),
         old_state_identity: Some(old_state_identity.clone()),
     };
     write_journal(Path::new(UPDATE_JOURNAL_PATH), &journal)
@@ -2047,7 +2116,7 @@ pub fn apply() -> Result<(), String> {
     new_install.binary_sha256 = candidate.sha256.clone();
     new_install.source_release = Some(selection.tag_name.clone());
     new_install.release_manifest_sha256 = Some(release.manifest_sha256.clone());
-    new_install.signing_key_id = Some(signing_key_id);
+    new_install.signing_key_id = signing_key_id;
     let journal_path = PathBuf::from(UPDATE_JOURNAL_PATH);
     let old_binary_for_restore = runtime_old_binary_path(&transaction_id);
     let backup_for_restore = backup.clone();
@@ -3079,12 +3148,38 @@ mod tests {
     }
 
     #[test]
-    fn update_operations_refuse_without_a_production_key() {
+    fn minisign_production_key_remains_unprovisioned() {
         assert!(require_production_key()
             .unwrap_err()
             .contains("production Minisign trust root"));
-        assert!(apply().is_err());
-        assert!(check().is_err());
+    }
+
+    #[test]
+    fn integrity_acquisition_projects_before_policy_without_minisign() {
+        let fixture = FixtureTransport::new();
+        let base = format!("{RELEASE_ORIGIN}/v0.2.0");
+        let manifest_url = format!("{base}/release-manifest.json");
+        fixture.route(
+            &manifest_url,
+            FixtureResponse::body(
+                include_bytes!("../tests/fixtures/release-auth/release-manifest.json").to_vec(),
+            ),
+        );
+        let selection = ReleaseSelection {
+            version: "0.2.0".into(),
+            tag_name: "v0.2.0".into(),
+            prerelease: false,
+            draft: false,
+        };
+        let release = acquire_integrity_release(
+            &fixture,
+            &selection,
+            "0.1.0",
+            crate::release::LinuxTarget::X86_64,
+        )
+        .unwrap();
+        assert!(release.signature.is_empty());
+        assert_eq!(release.version, "0.2.0");
     }
 
     #[test]

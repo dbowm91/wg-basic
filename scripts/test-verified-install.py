@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Guard deployment-status documentation and installer trust labels.
 
-Releases carry no signatures by maintainer decision (R004b waiver). Operator
-docs must document the qualified native install path while still disclosing
-checksums-only delivery, absent publisher authentication, and disabled
-transactional self-update.
+Releases carry no Minisign signatures by maintainer decision (R004b waiver;
+R005 checksum-only production update). Operator docs must document the
+qualified native install path, integrity-bound transactional self-update, and
+checksums-only limits without claiming publisher authentication from digests
+alone.
 """
 
 import subprocess
@@ -20,17 +21,30 @@ def main() -> None:
     wrapper = (ROOT / "release/eggpack/install.sh").read_text(encoding="utf-8")
     required_status = [
         "wg-basic system install",
-        "Releases are checksums-only",
-        "does not authenticate a publisher",
-        "transactional self-update",
-        "fail closed",
+        "checksums-only",
+        "do not cryptographically\nauthenticate a publisher",
+        "wg-basic update check",
+        "wg-basic update run",
+        "Minisign production signing is not\nused",
         "no release is authorized",
-        "manual upgrade",
+        "## Manual upgrade",
+    ]
+    forbidden_status = [
+        "A supported production installer and system-service setup are not implemented.",
+        "no\nsupported self-update path is available.",
+        "Transactional self-update is **not** implemented",
+        "update run` fail closed because there is no production signing trust",
     ]
     missing_status = [statement for statement in required_status if statement not in docs]
     if missing_status:
         raise RuntimeError(
             "deployment documentation omits current status: " + "; ".join(missing_status)
+        )
+    stale_status = [statement for statement in forbidden_status if statement in docs]
+    if stale_status:
+        raise RuntimeError(
+            "deployment documentation still claims pre-R005 posture: "
+            + "; ".join(stale_status)
         )
     if "integrity only" not in wrapper:
         raise RuntimeError("candidate mode does not distinguish integrity from authenticity")
