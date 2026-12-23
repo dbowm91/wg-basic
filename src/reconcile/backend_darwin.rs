@@ -801,6 +801,8 @@ mod tests {
             admin_up: Some(true),
             link_mtu: None,
             owner_tag: OwnerTag::new(InstallationId::new(), InterfaceId::new()),
+            dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
+            amnezia_profile: None,
             wireguard: None,
             addresses: Vec::new(),
             routes: Vec::new(),
