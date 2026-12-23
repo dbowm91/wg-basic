@@ -121,7 +121,6 @@ fn purge_requires_confirmed_disabled_noop_network_and_preserves_operator_files()
             mode: None,
             destination_prefixes: Vec::new(),
             default_client_route_policy: ClientRoutePolicy::default(),
-            dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
         })
         .unwrap();
     let identity = store.installation_metadata().unwrap().installation_id;

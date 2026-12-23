@@ -214,7 +214,6 @@ fn doctor_plan_only_diagnoses_managed_drift_without_mutating_the_namespace() {
             mode: None,
             destination_prefixes: Vec::new(),
             default_client_route_policy: ClientRoutePolicy::default(),
-            dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
         })
         .unwrap();
     drop(store);

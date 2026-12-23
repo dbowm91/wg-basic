@@ -413,7 +413,6 @@ impl Installation {
                 mode: None,
                 destination_prefixes: Vec::new(),
                 default_client_route_policy: ClientRoutePolicy::default(),
-                dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
             })
             .await
             .expect("server setup");

@@ -47,6 +47,10 @@ fn assert_candidate_clients_match_history(
             object.remove("private_key_held_on_device"),
             Some(serde_json::Value::Bool(false))
         );
+        assert_eq!(
+            object.remove("dataplane_protocol"),
+            Some(serde_json::Value::String("wireguard".into()))
+        );
         assert_eq!(&comparable, expected);
     }
 }

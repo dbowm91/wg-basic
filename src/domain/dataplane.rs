@@ -4,10 +4,11 @@ use serde::{Deserialize, Serialize};
 
 /// Which kernel/userspace dataplane owns a managed interface and its clients.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum DataplaneProtocol {
     #[default]
+    #[serde(rename = "wireguard")]
     WireGuard,
+    #[serde(rename = "amneziawg")]
     AmneziaWireGuard,
 }
 
