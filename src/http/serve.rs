@@ -73,7 +73,7 @@ pub struct ServeConfig {
     pub http: ManagementHttpConfig,
     /// The canonical external origin and the allowed `Host` set.
     pub origin: OriginPolicy,
-    /// Expose a small JSON metrics snapshot at `/metrics/json`.
+    /// Expose aggregate metrics at `/metrics/json` and `/metrics/prometheus`.
     pub metrics_enabled: bool,
 }
 
@@ -154,7 +154,7 @@ impl ServeConfig {
         })
     }
 
-    /// Enables or disables the optional `/metrics/json` route.
+    /// Enables or disables the optional aggregate metrics routes.
     pub fn with_metrics_enabled(mut self, enabled: bool) -> Self {
         self.metrics_enabled = enabled;
         self

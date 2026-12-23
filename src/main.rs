@@ -67,7 +67,7 @@ enum Command {
         /// rather than being merely permitted.
         #[arg(long)]
         allow_non_loopback: bool,
-        /// Expose a small JSON metrics snapshot at `/metrics/json`.
+        /// Expose aggregate JSON and Prometheus metrics (`/metrics/json`, `/metrics/prometheus`).
         #[arg(long)]
         metrics: bool,
     },

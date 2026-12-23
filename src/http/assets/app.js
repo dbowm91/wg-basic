@@ -4,6 +4,8 @@
   let generation = 0;
   let clients = [];
   let telemetry = new Map();
+  const TRAFFIC_RING = 50;
+  const trafficSeries = new Map();
   let auditCursor = null;
   let poll = null;
   let artifactUrl = null;
@@ -235,6 +237,11 @@
     if (clientPage > pages) clientPage = pages;
     const start = (clientPage - 1) * clientPageSize;
     const pageClients = visible.slice(start, start + clientPageSize);
+    const rootStyle = getComputedStyle(document.documentElement);
+    const chartStrokes = [
+      rootStyle.getPropertyValue("--accent").trim() || "#1f5fa9",
+      rootStyle.getPropertyValue("--ok").trim() || "#1b5e3f",
+    ];
     setVisible("client-pagination", visible.length > clientPageSize);
     $("client-page-label").textContent = visible.length ? `${clientPage}/${pages}·${visible.length}` : "";
     $("client-prev").disabled = clientPage <= 1;
@@ -246,12 +253,23 @@
       const state = (client.settings.enabled === "enabled" ? (live?.observation ?? "unknown") : "disabled") + expiry;
       const drift = live?.drift ? " · drift" : "";
       const handshake = live?.latest_handshake_age_seconds == null ? "Never" : `${live.latest_handshake_age_seconds}s ago`;
-      const traffic = live?.rx_bytes == null ? "—" : `↓ ${bytes(live.rx_bytes)} · ↑ ${bytes(live.tx_bytes)}`;
       const addresses = [client.assigned_address, client.assigned_ipv6_address].filter(Boolean).join(" · ");
-      const labels = ["Client", "VPN address", "State", "Last handshake", "Traffic"];
-      for (const [index, value] of [client.settings.label, addresses, state + drift, handshake, traffic].entries()) {
-        const cell = document.createElement("td"); cell.textContent = value; cell.dataset.label = labels[index]; row.append(cell);
+      const scalar = [
+        ["Client", client.settings.label],
+        ["VPN address", addresses],
+        ["State", state + drift],
+        ["Last handshake", handshake],
+      ];
+      for (const [label, value] of scalar) {
+        const cell = document.createElement("td");
+        cell.textContent = value;
+        cell.dataset.label = label;
+        row.append(cell);
       }
+      const trafficTd = document.createElement("td");
+      trafficTd.dataset.label = "Traffic";
+      trafficTd.append(trafficCell(live, client.client_id, chartStrokes));
+      row.append(trafficTd);
       const actions = document.createElement("td"); actions.className = "actions"; actions.dataset.label = "Actions";
       actions.append(action("Edit", "edit", client.client_id, client.settings.label));
       actions.append(action(client.settings.enabled === "enabled" ? "Disable" : "Enable", "toggle", client.client_id, client.settings.label));
@@ -271,11 +289,62 @@
     return `${size.toFixed(1)} PiB`;
   }
 
+  function noteTraffic(rows) {
+    for (const row of rows) {
+      if (row.rx_bytes == null || row.tx_bytes == null) continue;
+      let s = trafficSeries.get(row.client_id);
+      if (!s) { s = { pRx: null, pTx: null, rx: [], tx: [] }; trafficSeries.set(row.client_id, s); }
+      if (s.pRx != null) {
+        s.rx.push(Math.max(0, row.rx_bytes - s.pRx)); if (s.rx.length > TRAFFIC_RING) s.rx.shift();
+        s.tx.push(Math.max(0, row.tx_bytes - s.pTx)); if (s.tx.length > TRAFFIC_RING) s.tx.shift();
+      }
+      s.pRx = row.rx_bytes; s.pTx = row.tx_bytes;
+    }
+  }
+
+  function spark(values, stroke) {
+    if (!values.length) return null;
+    const el = document.createElement("canvas");
+    el.width = 72; el.height = 18; el.className = "sparkline";
+    const ctx = el.getContext("2d");
+    const top = Math.max(...values, 1);
+    const step = values.length > 1 ? 72 / (values.length - 1) : 0;
+    ctx.strokeStyle = stroke || "#1f5fa9"; ctx.lineWidth = 1.5; ctx.beginPath();
+    values.forEach((v, i) => {
+      const x = i * step;
+      const y = 17 - (v / top) * 15;
+      i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    });
+    ctx.stroke();
+    return el;
+  }
+
+  function trafficCell(live, id, strokes) {
+    const box = document.createElement("div");
+    box.className = "traffic-cell";
+    const line = document.createElement("span");
+    line.className = "traffic-totals";
+    line.textContent = live?.rx_bytes == null ? "—" : `↓ ${bytes(live.rx_bytes)} · ↑ ${bytes(live.tx_bytes)}`;
+    box.append(line);
+    const s = trafficSeries.get(id);
+    if (!s || (!s.rx.length && !s.tx.length)) return box;
+    const charts = document.createElement("div");
+    charts.className = "traffic-sparklines";
+    const rx = spark(s.rx, strokes[0]);
+    const tx = spark(s.tx, strokes[1]);
+    if (rx) charts.append(rx);
+    if (tx) charts.append(tx);
+    if (charts.childElementCount) box.append(charts);
+    return box;
+  }
+
   async function loadTelemetry() {
     if (!csrf || document.hidden) return;
     const response = await api("GET", "/api/v1/clients/telemetry");
     if (!response.ok) { telemetry = new Map(); renderClients(); $("health-note").textContent = "Live status unavailable."; return; }
-    const snapshot = await json(response); telemetry = new Map(snapshot.clients.map((row) => [row.client_id, row]));
+    const snapshot = await json(response);
+    noteTraffic(snapshot.clients);
+    telemetry = new Map(snapshot.clients.map((row) => [row.client_id, row]));
     $("health-note").textContent = snapshot.truncated
       ? `Live · ${snapshot.unassociated_peer_count} extra peers; truncated.`
       : `Live · ${snapshot.unassociated_peer_count} extra peers.`;
