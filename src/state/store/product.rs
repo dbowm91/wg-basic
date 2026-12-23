@@ -368,23 +368,19 @@ impl StateStore {
         }
         let desired = load_desired_for_transaction(&transaction)?;
         let product = read_product(&transaction)?;
-        let capability =
-            crate::product::service::material_from_snapshots(&desired.state, &product, {
-                let client: String = transaction
-                    .query_row(
-                        "SELECT client_id FROM enrollment_capabilities WHERE capability_id = ?1",
-                        [capability_id.to_string()],
-                        |row| row.get(0),
-                    )
-                    .map_err(StateError::database)?;
-                client.parse().map_err(|_| {
-                    StateError::Corrupt("enrollment capability has an invalid client id")
-                })?
-            });
-        let Ok(material) = capability else {
-            return Ok(None);
-        };
-        let Ok(config) = crate::product::render_client_artifact(&material) else {
+        let client: String = transaction
+            .query_row(
+                "SELECT client_id FROM enrollment_capabilities WHERE capability_id = ?1",
+                [capability_id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(StateError::database)?;
+        let client_id: crate::domain::ClientId = client
+            .parse()
+            .map_err(|_| StateError::Corrupt("enrollment capability has an invalid client id"))?;
+        let Ok(config) =
+            crate::product::service::render_client_export(&desired.state, &product, client_id)
+        else {
             return Ok(None);
         };
         let changed = transaction.execute(

@@ -134,20 +134,46 @@ pub(crate) fn load_desired(connection: &Connection) -> Result<PersistedDesiredSt
 }
 
 fn read_desired(connection: &Connection) -> Result<DesiredState, StateError> {
+    let schema_version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(StateError::database)?;
+
     let mut interfaces = Vec::new();
     let interface_rows = {
-        let mut statement = connection
-            .prepare(
-                "SELECT id, name, ownership, lifecycle, admin_up, private_key, listen_port,
-                        manage_all_peers
-                 FROM managed_interfaces ORDER BY position, id",
-            )
-            .map_err(StateError::database)?;
+        let query = if schema_version >= 11 {
+            "SELECT id, name, ownership, lifecycle, admin_up, private_key, listen_port,
+                    manage_all_peers, dataplane_protocol
+             FROM managed_interfaces ORDER BY position, id"
+        } else {
+            "SELECT id, name, ownership, lifecycle, admin_up, private_key, listen_port,
+                    manage_all_peers
+             FROM managed_interfaces ORDER BY position, id"
+        };
+        let mut statement = connection.prepare(query).map_err(StateError::database)?;
+        let mut interface_rows = Vec::new();
         let rows = statement
-            .query_map([], read_interface_row)
+            .query_map([], |row| {
+                if schema_version >= 11 {
+                    read_interface_row(row)
+                } else {
+                    Ok(InterfaceRow {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        ownership: row.get(2)?,
+                        lifecycle: row.get(3)?,
+                        admin_up: row.get(4)?,
+                        private_key: row.get(5)?,
+                        listen_port: row.get(6)?,
+                        manage_all_peers: row.get(7)?,
+                        dataplane_protocol: "wireguard".into(),
+                    })
+                }
+            })
             .map_err(StateError::database)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StateError::database)?
+        for row in rows {
+            interface_rows.push(row.map_err(StateError::database)?);
+        }
+        interface_rows
     };
 
     for row in interface_rows {
@@ -168,6 +194,42 @@ fn read_desired(connection: &Connection) -> Result<DesiredState, StateError> {
         client_routes,
         network_policy,
     })
+}
+
+fn read_amnezia_profile(
+    connection: &Connection,
+    interface_id: &str,
+) -> Result<crate::domain::AmneziaInterfaceProfile, StateError> {
+    connection
+        .query_row(
+            "SELECT junk_packet_count, junk_packet_min_size, junk_packet_max_size,
+                    init_packet_junk_size, response_packet_junk_size, cookie_reply_packet_junk_size,
+                    transport_packet_junk_size, init_header, response_header, cookie_header,
+                    transport_header
+             FROM interface_amnezia_profiles WHERE interface_id = ?1",
+            [interface_id],
+            |r| {
+                Ok(crate::domain::AmneziaInterfaceProfile {
+                    junk_packet_count: r.get::<_, i64>(0)? as u16,
+                    junk_packet_min_size: r.get::<_, i64>(1)? as u16,
+                    junk_packet_max_size: r.get::<_, i64>(2)? as u16,
+                    init_packet_junk_size: r.get::<_, i64>(3)? as u16,
+                    response_packet_junk_size: r.get::<_, i64>(4)? as u16,
+                    cookie_reply_packet_junk_size: r.get::<_, i64>(5)? as u16,
+                    transport_packet_junk_size: r.get::<_, i64>(6)? as u16,
+                    init_header: r.get::<_, i64>(7)? as u32,
+                    response_header: r.get::<_, i64>(8)? as u32,
+                    cookie_header: r.get::<_, i64>(9)? as u32,
+                    transport_header: r.get::<_, i64>(10)? as u32,
+                })
+            },
+        )
+        .map_err(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => {
+                StateError::Corrupt("amnezia interface is missing its profile")
+            }
+            other => StateError::database(other),
+        })
 }
 
 fn assemble_interface(
@@ -263,11 +325,14 @@ fn assemble_interface(
         let schema_version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(StateError::database)?;
-        let query = if schema_version >= 6 {
-            "SELECT id, peer_id, assigned_address, assigned_ipv6_address FROM clients
+        let query = if schema_version >= 11 {
+            "SELECT id, peer_id, assigned_address, assigned_ipv6_address, dataplane_protocol FROM clients
+             WHERE interface_id = ?1 ORDER BY position, id"
+        } else if schema_version >= 6 {
+            "SELECT id, peer_id, assigned_address, assigned_ipv6_address, 'wireguard' FROM clients
              WHERE interface_id = ?1 ORDER BY position, id"
         } else {
-            "SELECT id, peer_id, assigned_address, NULL FROM clients
+            "SELECT id, peer_id, assigned_address, NULL, 'wireguard' FROM clients
              WHERE interface_id = ?1 ORDER BY position, id"
         };
         let mut statement = connection.prepare(query).map_err(StateError::database)?;
@@ -278,13 +343,16 @@ fn assemble_interface(
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
                 ))
             })
             .map_err(StateError::database)?;
-        let collected: Vec<(String, String, String, Option<String>)> = rows
+        let collected: Vec<(String, String, String, Option<String>, String)> = rows
             .collect::<Result<Vec<_>, _>>()
             .map_err(StateError::database)?;
-        for (id, peer_id, assigned, assigned_ipv6) in collected {
+        for (id, peer_id, assigned, assigned_ipv6, dataplane_protocol) in collected {
+            let dataplane_protocol = crate::domain::DataplaneProtocol::parse(&dataplane_protocol)
+                .ok_or(StateError::Corrupt("invalid client dataplane"))?;
             clients.push(DesiredClient {
                 id: id.parse().map_err(|_| StateError::Corrupt("invalid client id"))?,
                 peer_id: peer_id
@@ -302,13 +370,25 @@ fn assemble_interface(
                         &id,
                     )?,
                 },
+                dataplane_protocol,
             });
         }
     }
 
+    let dataplane_protocol = crate::domain::DataplaneProtocol::parse(&row.dataplane_protocol)
+        .ok_or(StateError::Corrupt("invalid interface dataplane"))?;
+    let amnezia_profile =
+        if dataplane_protocol == crate::domain::DataplaneProtocol::AmneziaWireGuard {
+            Some(read_amnezia_profile(connection, &row.id)?)
+        } else {
+            None
+        };
+
     Ok(DesiredInterface {
         id,
         name,
+        dataplane_protocol,
+        amnezia_profile,
         ownership,
         lifecycle,
         admin_up: row.admin_up.map(|value| value == 1),
@@ -448,7 +528,49 @@ fn read_network_policy(
         )?)?,
         destination_prefixes,
         masquerade: masquerade == 1,
+        tunnel_ingress: if schema_version >= 11 {
+            read_tunnel_ingress(connection)?
+        } else {
+            Vec::new()
+        },
     }))
+}
+
+fn read_tunnel_ingress(
+    connection: &Connection,
+) -> Result<Vec<crate::domain::TunnelIngressPolicy>, StateError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT interface_name, prefix FROM network_policy_tunnel_ingress ORDER BY position",
+        )
+        .map_err(StateError::database)?;
+    let rows = statement
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(StateError::database)?;
+    let entries: Vec<(String, String)> = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(StateError::database)?;
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut policies: Vec<crate::domain::TunnelIngressPolicy> = Vec::new();
+    for (interface_name, prefix) in entries {
+        let interface: InterfaceName = interface_name
+            .parse()
+            .map_err(|_| StateError::Corrupt("invalid tunnel ingress interface"))?;
+        let prefix = parse_prefix(&prefix)?;
+        if let Some(last) = policies.last_mut() {
+            if last.interface == interface {
+                last.source_prefixes.push(prefix);
+                continue;
+            }
+        }
+        policies.push(crate::domain::TunnelIngressPolicy {
+            interface,
+            source_prefixes: vec![prefix],
+        });
+    }
+    Ok(policies)
 }
 
 /// Parses a persisted policy mode.
@@ -485,6 +607,12 @@ fn write_desired(transaction: &Transaction<'_>, state: &DesiredState) -> Result<
     transaction
         .execute("DELETE FROM network_policy_source_prefixes", [])
         .map_err(StateError::database)?;
+    transaction
+        .execute("DELETE FROM network_policy_tunnel_ingress", [])
+        .ok();
+    transaction
+        .execute("DELETE FROM interface_amnezia_profiles", [])
+        .ok();
     let schema_version: i64 = transaction
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(StateError::database)?;
@@ -506,8 +634,8 @@ fn write_desired(transaction: &Transaction<'_>, state: &DesiredState) -> Result<
             .execute(
                 "INSERT INTO managed_interfaces
                      (id, name, ownership, lifecycle, admin_up, private_key, listen_port,
-                      manage_all_peers, position)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                      manage_all_peers, position, dataplane_protocol)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 rusqlite::params![
                     interface_id,
                     interface.name.as_str(),
@@ -518,9 +646,37 @@ fn write_desired(transaction: &Transaction<'_>, state: &DesiredState) -> Result<
                     interface.listen_port.map(i64::from),
                     i64::from(interface.manage_all_peers),
                     position as i64,
+                    interface.dataplane_protocol.as_str(),
                 ],
             )
             .map_err(StateError::database)?;
+
+        if let Some(profile) = &interface.amnezia_profile {
+            transaction
+                .execute(
+                    "INSERT INTO interface_amnezia_profiles
+                         (interface_id, junk_packet_count, junk_packet_min_size, junk_packet_max_size,
+                          init_packet_junk_size, response_packet_junk_size, cookie_reply_packet_junk_size,
+                          transport_packet_junk_size, init_header, response_header, cookie_header,
+                          transport_header)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    rusqlite::params![
+                        interface_id,
+                        profile.junk_packet_count,
+                        profile.junk_packet_min_size,
+                        profile.junk_packet_max_size,
+                        profile.init_packet_junk_size,
+                        profile.response_packet_junk_size,
+                        profile.cookie_reply_packet_junk_size,
+                        profile.transport_packet_junk_size,
+                        profile.init_header,
+                        profile.response_header,
+                        profile.cookie_header,
+                        profile.transport_header,
+                    ],
+                )
+                .map_err(StateError::database)?;
+        }
 
         insert_prefixes(
             transaction,
@@ -597,8 +753,8 @@ fn write_desired(transaction: &Transaction<'_>, state: &DesiredState) -> Result<
                 let client_id = client.id.to_string();
                 transaction
                     .execute(
-                        "INSERT INTO clients (id, interface_id, peer_id, assigned_address, position, assigned_ipv6_address)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        "INSERT INTO clients (id, interface_id, peer_id, assigned_address, position, assigned_ipv6_address, dataplane_protocol)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                         rusqlite::params![
                             client_id,
                             interface_id,
@@ -606,6 +762,7 @@ fn write_desired(transaction: &Transaction<'_>, state: &DesiredState) -> Result<
                             client.assigned_address.to_string(),
                             client_index as i64,
                             client.assigned_ipv6_address.map(|address| address.to_string()),
+                            client.dataplane_protocol.as_str(),
                         ],
                     )
                     .map_err(StateError::database)?;
@@ -677,6 +834,25 @@ fn write_desired(transaction: &Transaction<'_>, state: &DesiredState) -> Result<
             "",
             "INSERT INTO network_policy_source_prefixes (position, prefix) VALUES (?1, ?2)",
         )?;
+        if schema_version >= 11 {
+            let mut position = 0i64;
+            for ingress in &policy.tunnel_ingress {
+                for prefix in &ingress.source_prefixes {
+                    transaction
+                        .execute(
+                            "INSERT INTO network_policy_tunnel_ingress (position, interface_name, prefix)
+                             VALUES (?1, ?2, ?3)",
+                            rusqlite::params![
+                                position,
+                                ingress.interface.as_str(),
+                                prefix.to_string(),
+                            ],
+                        )
+                        .map_err(StateError::database)?;
+                    position += 1;
+                }
+            }
+        }
     }
 
     Ok(())

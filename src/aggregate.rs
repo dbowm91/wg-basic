@@ -70,6 +70,13 @@ pub struct InstallationNetworkIntent {
     pub interface_id: InterfaceId,
     pub desired_interface: DesiredManagedInterface,
     pub network_policy: Option<DesiredNetworkPolicy>,
+    /// When false, aggregate apply skips the firewall layer for this interface.
+    #[serde(default = "default_manage_firewall")]
+    pub manage_firewall: bool,
+}
+
+fn default_manage_firewall() -> bool {
+    true
 }
 
 impl InstallationNetworkIntent {
@@ -80,6 +87,7 @@ impl InstallationNetworkIntent {
         interface_id: InterfaceId,
         desired_interface: DesiredManagedInterface,
         network_policy: Option<DesiredNetworkPolicy>,
+        manage_firewall: bool,
     ) -> Self {
         Self {
             installation_id,
@@ -87,6 +95,7 @@ impl InstallationNetworkIntent {
             interface_id,
             desired_interface,
             network_policy,
+            manage_firewall,
         }
     }
 
@@ -262,16 +271,29 @@ impl AggregateCoordinator {
 
         // For a disable, the firewall layer is planned first so the receipt
         // mirrors the order in which the layers would actually be applied.
-        let firewall_plan = match self.firewall.plan(
-            intent.installation_id,
-            &intent.desired_interface.interface,
-            intent
-                .network_policy
-                .as_ref()
-                .filter(|_| intent.is_present()),
-        ) {
-            Ok(plan) => plan,
-            Err(error) => return Err(PlanRejection::Firewall(error)),
+        let firewall_plan = if intent.manage_firewall {
+            match self.firewall.plan(
+                intent.installation_id,
+                &intent.desired_interface.interface,
+                intent
+                    .network_policy
+                    .as_ref()
+                    .filter(|_| intent.is_present()),
+            ) {
+                Ok(plan) => plan,
+                Err(error) => return Err(PlanRejection::Firewall(error)),
+            }
+        } else {
+            crate::firewall::FirewallPlanSummary {
+                wireguard_interface: intent.desired_interface.interface.clone(),
+                actions: Vec::new(),
+                warnings: Vec::new(),
+                required_filter_rules: Vec::new(),
+                routed_lan: None,
+                gateway: None,
+                observed_ipv4_forwarding: None,
+                observed_ipv6_forwarding: None,
+            }
         };
 
         Ok(InstallationNetworkPlan {
@@ -342,18 +364,30 @@ impl AggregateCoordinator {
             });
         }
 
-        let firewall = match self.firewall.apply(
-            intent.installation_id,
-            &intent.desired_interface.interface,
-            intent.network_policy.as_ref(),
-        ) {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                emit_failed_action(&interface);
-                return Err(ApplyRejection::FirewallDuringApply {
-                    interface: Box::new(interface),
-                    error,
-                });
+        let firewall = if !intent.manage_firewall {
+            crate::firewall::FirewallApplyReceipt {
+                wireguard_interface: intent.desired_interface.interface.clone(),
+                status: ApplyStatus::NoChange,
+                actions: Vec::new(),
+                forwarding_changed: false,
+                table_changed: false,
+                failure: None,
+                warnings: Vec::new(),
+            }
+        } else {
+            match self.firewall.apply(
+                intent.installation_id,
+                &intent.desired_interface.interface,
+                intent.network_policy.as_ref(),
+            ) {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    emit_failed_action(&interface);
+                    return Err(ApplyRejection::FirewallDuringApply {
+                        interface: Box::new(interface),
+                        error,
+                    });
+                }
             }
         };
 
@@ -376,14 +410,25 @@ impl AggregateCoordinator {
         // Removing the owned policy first is what prevents a partial disable
         // from deleting the interface while leaving a wg-basic firewall table
         // whose semantic target no longer exists.
-        let firewall = self
-            .firewall
-            .apply(
-                intent.installation_id,
-                &intent.desired_interface.interface,
-                None,
-            )
-            .map_err(ApplyRejection::Firewall)?;
+        let firewall = if intent.manage_firewall {
+            self.firewall
+                .apply(
+                    intent.installation_id,
+                    &intent.desired_interface.interface,
+                    None,
+                )
+                .map_err(ApplyRejection::Firewall)?
+        } else {
+            crate::firewall::FirewallApplyReceipt {
+                wireguard_interface: intent.desired_interface.interface.clone(),
+                status: ApplyStatus::NoChange,
+                actions: Vec::new(),
+                forwarding_changed: false,
+                table_changed: false,
+                failure: None,
+                warnings: Vec::new(),
+            }
+        };
 
         if firewall.status != crate::reconcile::ApplyStatus::Applied
             && firewall.status != crate::reconcile::ApplyStatus::NoChange
@@ -568,6 +613,8 @@ mod tests {
                 admin_up: Some(true),
                 link_mtu: None,
                 owner_tag: OwnerTag::new(installation, interface_id),
+                dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
+                amnezia_profile: None,
                 wireguard: Some(DesiredWireGuardConfiguration {
                     private_key: PrivateKey::new(KEY.into()).unwrap(),
                     listen_port: 51820,
@@ -594,7 +641,9 @@ mod tests {
                 source_prefixes: vec![NetworkPrefix::new("10.8.0.0/24".parse().unwrap())],
                 destination_prefixes: Vec::new(),
                 nat: NatMode::Masquerade,
+                tunnel_ingress: Vec::new(),
             }),
+            true,
         )
     }
 
@@ -612,11 +661,14 @@ mod tests {
                 admin_up: None,
                 link_mtu: None,
                 owner_tag: OwnerTag::new(installation, interface_id),
+                dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
+                amnezia_profile: None,
                 wireguard: None,
                 addresses: Vec::new(),
                 routes: Vec::new(),
             },
             None,
+            true,
         )
     }
 

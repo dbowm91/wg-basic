@@ -24,6 +24,13 @@ pub struct NetworkCapabilitySnapshot {
     pub network_namespaces: CapabilityState,
     pub wireguard_control: CapabilityState,
     pub nftables: CapabilityState,
+    /// Linux `amneziawg` kernel module (optional second dataplane).
+    #[serde(default = "default_amneziawg_kernel")]
+    pub amneziawg_kernel: CapabilityState,
+}
+
+fn default_amneziawg_kernel() -> CapabilityState {
+    CapabilityState::Unknown
 }
 
 impl NetworkCapabilitySnapshot {
@@ -43,6 +50,7 @@ impl NetworkCapabilitySnapshot {
             network_namespaces: CapabilityState::Unknown,
             wireguard_control: CapabilityState::Unknown,
             nftables: CapabilityState::Unknown,
+            amneziawg_kernel: linux_amneziawg_kernel_state(),
         }
     }
 
@@ -60,6 +68,7 @@ impl NetworkCapabilitySnapshot {
             network_namespaces: CapabilityState::Unavailable,
             wireguard_control: darwin_wireguard_control_state(),
             nftables: CapabilityState::Unavailable,
+            amneziawg_kernel: CapabilityState::Unavailable,
         }
     }
 
@@ -82,6 +91,7 @@ impl NetworkCapabilitySnapshot {
             network_namespaces: CapabilityState::Unavailable,
             wireguard_control: windows_wireguard_state(),
             nftables: CapabilityState::Unavailable,
+            amneziawg_kernel: CapabilityState::Unavailable,
         }
     }
 
@@ -100,8 +110,23 @@ impl NetworkCapabilitySnapshot {
             network_namespaces: CapabilityState::Unavailable,
             wireguard_control: CapabilityState::Unavailable,
             nftables: CapabilityState::Unavailable,
+            amneziawg_kernel: CapabilityState::Unavailable,
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_amneziawg_kernel_state() -> CapabilityState {
+    if fs::metadata("/sys/module/amneziawg").is_ok() {
+        CapabilityState::Available
+    } else {
+        CapabilityState::Unavailable
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_amneziawg_kernel_state() -> CapabilityState {
+    CapabilityState::Unavailable
 }
 
 #[cfg(target_os = "linux")]

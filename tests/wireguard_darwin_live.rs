@@ -1780,6 +1780,8 @@ fn live_c001_darwin_backend_converges_a_product_shaped_desired_state() {
         admin_up: Some(true),
         link_mtu: None,
         owner_tag: OwnerTag::new(InstallationId::new(), InterfaceId::new()),
+        dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
+        amnezia_profile: None,
         wireguard: Some(DesiredWireGuardConfiguration {
             private_key: keys.private_key,
             listen_port: LISTEN_PORT,

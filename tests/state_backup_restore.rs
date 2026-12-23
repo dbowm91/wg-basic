@@ -70,6 +70,8 @@ fn desired_state(interface_id: InterfaceId) -> DesiredState {
         interfaces: vec![DesiredInterface {
             id: interface_id,
             name: "wg-backup".parse().unwrap(),
+            dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
+            amnezia_profile: None,
             ownership: OwnershipDeclaration::Managed,
             lifecycle: LinkLifecycle::Present,
             admin_up: Some(true),
@@ -114,6 +116,7 @@ fn desired_state(interface_id: InterfaceId) -> DesiredState {
                         NetworkPrefix::new("2001:db8:abcd::/48".parse().unwrap()),
                     ],
                 },
+                dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
             }],
         }],
         client_routes: Default::default(),
@@ -129,6 +132,7 @@ fn desired_state(interface_id: InterfaceId) -> DesiredState {
             ],
             destination_prefixes: Vec::new(),
             masquerade: false,
+            tunnel_ingress: Vec::new(),
         }),
     }
 }

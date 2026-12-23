@@ -1,5 +1,7 @@
 use crate::domain::{InterfaceName, NetworkPrefix, PresharedKey, PrivateKey, PublicKey};
 #[cfg(target_os = "linux")]
+pub(crate) mod amnezia_uapi;
+#[cfg(target_os = "linux")]
 pub(crate) mod backend;
 #[cfg(target_os = "macos")]
 pub mod darwin;

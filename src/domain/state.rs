@@ -1,6 +1,7 @@
 use super::{
-    ClientRoutePolicy, DesiredAddress, InterfaceId, InterfaceName, LinkLifecycle, ManagedRoute,
-    NetworkPrefix, OwnershipDeclaration, PeerId, PresharedKey, PrivateKey, PublicKey,
+    AmneziaInterfaceProfile, ClientRoutePolicy, DataplaneProtocol, DesiredAddress, InterfaceId,
+    InterfaceName, LinkLifecycle, ManagedRoute, NetworkPrefix, OwnershipDeclaration, PeerId,
+    PresharedKey, PrivateKey, PublicKey,
 };
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -32,12 +33,19 @@ pub struct DesiredClient {
     pub assigned_ipv6_address: Option<IpNet>,
     /// Client-side routes; these are not server-side peer AllowedIPs.
     pub route_policy: ClientRoutePolicy,
+    /// Dataplane assignment; must match the parent interface protocol.
+    #[serde(default)]
+    pub dataplane_protocol: DataplaneProtocol,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DesiredInterface {
     pub id: InterfaceId,
     pub name: InterfaceName,
+    #[serde(default)]
+    pub dataplane_protocol: DataplaneProtocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amnezia_profile: Option<AmneziaInterfaceProfile>,
     /// Whether wg-basic claims this link. Destructive reconciliation requires
     /// `Managed` plus a durable owner tag.
     pub ownership: OwnershipDeclaration,
@@ -68,6 +76,22 @@ impl DesiredInterface {
         }
         if self.lifecycle == LinkLifecycle::Absent && self.admin_up.is_some() {
             return Err(StateValidationError::AdminUpNotAllowedForAbsentLink);
+        }
+        match self.dataplane_protocol {
+            DataplaneProtocol::WireGuard => {
+                if self.amnezia_profile.is_some() {
+                    return Err(StateValidationError::AmneziaProfileOnWireGuardInterface);
+                }
+            }
+            DataplaneProtocol::AmneziaWireGuard => {
+                let profile = self
+                    .amnezia_profile
+                    .as_ref()
+                    .ok_or(StateValidationError::AmneziaProfileRequired)?;
+                profile
+                    .validate()
+                    .map_err(|_| StateValidationError::AmneziaProfileInvalid)?;
+            }
         }
         let mut keys = std::collections::HashSet::new();
         for peer in &self.peers {
@@ -100,6 +124,9 @@ impl DesiredInterface {
             }
             if !peer_ids.contains(&client.peer_id) {
                 return Err(StateValidationError::ClientPeerMissing);
+            }
+            if client.dataplane_protocol != self.dataplane_protocol {
+                return Err(StateValidationError::ClientDataplaneMismatch);
             }
             let peer = self
                 .peers
@@ -176,6 +203,14 @@ pub enum NetworkPolicyMode {
 /// pair, so it is bounded rather than open-ended.
 pub const MAX_ROUTED_LAN_DESTINATIONS: usize = 16;
 
+/// One tunnel interface that contributes client source prefixes to gateway forward rules.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TunnelIngressPolicy {
+    pub interface: InterfaceName,
+    pub source_prefixes: Vec<NetworkPrefix>,
+}
+
 /// Desired IPv4/IPv6 forwarding and IPv4 NAT policy for one managed interface.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -202,6 +237,10 @@ pub struct DesiredNetworkPolicy {
     #[serde(default)]
     pub destination_prefixes: Vec<NetworkPrefix>,
     pub masquerade: bool,
+    /// When non-empty, forward filter rules are generated per interface listed here.
+    /// When empty, only `wireguard_interface` and `source_prefixes` are used (legacy shape).
+    #[serde(default)]
+    pub tunnel_ingress: Vec<TunnelIngressPolicy>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -249,6 +288,14 @@ pub enum StateValidationError {
     ClientIpv6RouteRequiresServerIpv6Pool,
     #[error("IPv6 client routes require an IPv6 address assigned to that client")]
     ClientIpv6RouteRequiresIpv6Assignment,
+    #[error("client dataplane protocol does not match its interface")]
+    ClientDataplaneMismatch,
+    #[error("amnezia profile is required for an amneziawg interface")]
+    AmneziaProfileRequired,
+    #[error("amnezia profile values are invalid")]
+    AmneziaProfileInvalid,
+    #[error("wireguard interfaces must not carry an amnezia profile")]
+    AmneziaProfileOnWireGuardInterface,
     #[error("two managed interfaces share the name {0}")]
     DuplicateInterfaceName(InterfaceName),
     #[error("network policy references {0}, which is not a managed interface")]
@@ -526,6 +573,8 @@ mod tests {
         DesiredInterface {
             id: InterfaceId::new(),
             name: "wg0".parse().unwrap(),
+            dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
+            amnezia_profile: None,
             ownership: OwnershipDeclaration::Managed,
             lifecycle: LinkLifecycle::Present,
             admin_up: Some(true),
@@ -551,6 +600,7 @@ mod tests {
                 assigned_address: address,
                 assigned_ipv6_address: None,
                 route_policy: ClientRoutePolicy::default(),
+                dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
             }],
         }
     }
@@ -611,6 +661,7 @@ mod tests {
                 source_prefixes: vec![NetworkPrefix::new("10.8.0.0/24".parse().unwrap())],
                 destination_prefixes: Vec::new(),
                 masquerade: false,
+                tunnel_ingress: Vec::new(),
             }),
         }
     }

@@ -51,10 +51,11 @@ use super::{
 use crate::{
     domain::{DesiredGeneration, PrincipalId},
     product::{
-        AuditCursor, AuditPage, ClientCreateCommand, ClientDeleteCommand, ClientObservationStatus,
-        ClientTelemetry, ClientTelemetrySnapshot, ClientUpdateCommand, CreatedEnrollmentLink,
-        EnrollmentCapabilityId, EnrollmentToken, ProductClient, ProductMutationReceipt,
-        ProductServer, ProductService, SecretArtifact, ServerSetupCommand, SetClientEnabledCommand,
+        AmneziaServerSetupCommand, AuditCursor, AuditPage, ClientCreateCommand,
+        ClientDeleteCommand, ClientObservationStatus, ClientTelemetry, ClientTelemetrySnapshot,
+        ClientUpdateCommand, CreatedEnrollmentLink, EnrollmentCapabilityId, EnrollmentToken,
+        ProductClient, ProductMutationReceipt, ProductServer, ProductService, SecretArtifact,
+        ServerSetupCommand, SetClientEnabledCommand,
     },
     state::{AttemptDisposition, StoredSession},
 };
@@ -191,6 +192,11 @@ pub enum WorkerCommand {
         command: ServerSetupCommand,
         reply: oneshot::Sender<Result<SetupReply, ProductFailure>>,
     },
+    /// Add the optional AmneziaWG managed tunnel.
+    SetupAmneziaServer {
+        command: AmneziaServerSetupCommand,
+        reply: oneshot::Sender<Result<SetupReply, ProductFailure>>,
+    },
     /// Create one managed client.
     CreateClient {
         command: ClientCreateCommand,
@@ -242,6 +248,7 @@ pub enum WorkerCommand {
 pub struct ProductSnapshotReply {
     pub generation: DesiredGeneration,
     pub server: Option<ProductServer>,
+    pub interfaces: Vec<ProductServer>,
     pub clients: Vec<ProductClient>,
 }
 
@@ -325,7 +332,11 @@ impl ProductFailure {
             ProductError::InvalidNetworkPolicyMode(_)
             | ProductError::InvalidClientExpiry
             | ProductError::InvalidClientMtu
-            | ProductError::InvalidPresharedKey => Self::Invalid,
+            | ProductError::InvalidPresharedKey
+            | ProductError::AmneziaAlreadyConfigured
+            | ProductError::InvalidAmneziaProfile
+            | ProductError::InvalidAmneziaSetup(_)
+            | ProductError::AmneziaProfileMissing => Self::Invalid,
             ProductError::State(crate::state::StateError::StaleGeneration { .. }) => {
                 Self::StaleGeneration
             }
@@ -745,6 +756,16 @@ impl WorkerClient {
         self.product_reply(answer).await
     }
 
+    pub async fn setup_amnezia_server(
+        &self,
+        command: AmneziaServerSetupCommand,
+    ) -> Result<SetupReply, WorkerError> {
+        let (reply, answer) = oneshot::channel();
+        self.admit(WorkerCommand::SetupAmneziaServer { command, reply })
+            .await?;
+        self.product_reply(answer).await
+    }
+
     /// Creates one managed client.
     pub async fn create_client(
         &self,
@@ -1115,12 +1136,16 @@ fn product_snapshot(runtime: &ManagementRuntime) -> Result<ProductSnapshotReply,
     let server = service
         .server()
         .map_err(|_| ProductFailure::StateUnavailable)?;
+    let interfaces = service
+        .managed_interfaces()
+        .map_err(|_| ProductFailure::StateUnavailable)?;
     let clients = service
         .list_clients()
         .map_err(|_| ProductFailure::StateUnavailable)?;
     Ok(ProductSnapshotReply {
         generation,
         server,
+        interfaces,
         clients,
     })
 }
@@ -1446,6 +1471,14 @@ fn serve(
                             .map_err(product_failure),
                     );
                 }
+                WorkerCommand::SetupAmneziaServer { command, reply } => {
+                    let service = ProductService::new(runtime.store());
+                    let _ = reply.send(
+                        run_product_mutation(&runtime, || service.setup_amnezia_server(command))
+                            .map(|(server, receipt)| SetupReply { server, receipt })
+                            .map_err(product_failure),
+                    );
+                }
                 WorkerCommand::CreateClient { command, reply } => {
                     let service = ProductService::new(runtime.store());
                     let _ = reply.send(
@@ -1483,13 +1516,19 @@ fn serve(
                     );
                 }
                 WorkerCommand::ClientConfig { client_id, reply } => {
-                    let result = ProductService::new(runtime.store())
-                        .client_config_material(client_id)
-                        .and_then(|material| {
-                            crate::product::render_client_artifact(&material)
-                                .map_err(crate::product::ProductError::Artifact)
-                        })
-                        .map_err(|error| ProductFailure::classify(&error));
+                    let store = runtime.store();
+                    let result = (|| -> Result<SecretArtifact, ProductFailure> {
+                        let loaded = store.load().map_err(|_| ProductFailure::StateUnavailable)?;
+                        let product = store
+                            .load_product()
+                            .map_err(|_| ProductFailure::StateUnavailable)?;
+                        crate::product::service::render_client_export(
+                            &loaded.state,
+                            &product.state,
+                            client_id,
+                        )
+                        .map_err(|error| ProductFailure::classify(&error))
+                    })();
                     let _ = reply.send(result);
                 }
                 WorkerCommand::CreateEnrollmentLink {
@@ -1579,6 +1618,7 @@ mod tests {
                 preshared_key_configured: false,
                 mtu: None,
                 private_key_held_on_device: false,
+                dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
             })
             .collect();
         let observed = crate::wireguard::ObservedWireGuardDevice {
@@ -1917,6 +1957,8 @@ mod tests {
             interfaces: vec![DesiredInterface {
                 id: InterfaceId::new(),
                 name: "wg0".parse().unwrap(),
+                dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
+                amnezia_profile: None,
                 ownership: OwnershipDeclaration::Managed,
                 lifecycle: LinkLifecycle::Present,
                 admin_up: Some(true),

@@ -79,6 +79,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         name: "client_mtu",
         sql: include_str!("../migrations/010_client_mtu.sql"),
     },
+    Migration {
+        version: 11,
+        name: "dual_dataplane",
+        sql: include_str!("../migrations/011_dual_dataplane.sql"),
+    },
 ];
 
 /// The schema version a current binary writes.

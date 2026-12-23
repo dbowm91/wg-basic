@@ -37,6 +37,22 @@ pub(crate) struct FirewallPlan {
     pub(crate) desired_hash: Option<String>,
 }
 
+fn expected_rule_count(
+    policy: &DesiredNetworkPolicy,
+    wireguard_interface: &InterfaceName,
+) -> usize {
+    let tunnel_interfaces = policy.tunnel_interface_names(wireguard_interface);
+    let forward_ingress = policy.sorted_forward_ingress(wireguard_interface);
+    tunnel_interfaces.len()
+        + forward_ingress.len()
+        + tunnel_interfaces.len()
+        + if policy.nat == NatMode::Masquerade {
+            policy.sorted_ipv4_prefixes().len()
+        } else {
+            0
+        }
+}
+
 pub(crate) fn plan_firewall(
     owner: &FirewallOwner,
     wireguard_interface: &InterfaceName,
@@ -76,13 +92,7 @@ pub(crate) fn plan_firewall(
             }
         }
         let expected_chains = 1 + usize::from(policy.nat == NatMode::Masquerade);
-        let expected_rules = 2
-            + policy.sorted_allowed_prefixes().len()
-            + if policy.nat == NatMode::Masquerade {
-                policy.sorted_ipv4_prefixes().len()
-            } else {
-                0
-            };
+        let expected_rules = expected_rule_count(policy, wireguard_interface);
         let (expected_chain_objects, expected_rule_objects) =
             expected_objects(owner, policy, wireguard_interface, &hash);
         if !observation.table.present
@@ -142,13 +152,7 @@ pub(crate) fn matches_policy(
         }
         let hash = policy_hash(policy, interface);
         let expected_chains = 1 + usize::from(policy.nat == NatMode::Masquerade);
-        let expected_rules = 2
-            + policy.sorted_allowed_prefixes().len()
-            + if policy.nat == NatMode::Masquerade {
-                policy.sorted_ipv4_prefixes().len()
-            } else {
-                0
-            };
+        let expected_rules = expected_rule_count(policy, interface);
         let (expected_chain_objects, expected_rule_objects) =
             expected_objects(owner, policy, interface, &hash);
         Ok(
@@ -176,6 +180,14 @@ pub(crate) fn policy_hash(policy: &DesiredNetworkPolicy, interface: &InterfaceNa
     for prefix in policy.sorted_prefixes() {
         bytes.push(b'|');
         bytes.extend_from_slice(prefix.to_string().as_bytes());
+    }
+    for entry in &policy.tunnel_ingress {
+        bytes.push(b'|');
+        bytes.extend_from_slice(entry.interface.as_str().as_bytes());
+        for prefix in &entry.source_prefixes {
+            bytes.push(b':');
+            bytes.extend_from_slice(prefix.to_string().as_bytes());
+        }
     }
     let mut hash = 0xcbf29ce484222325u64;
     for byte in bytes {
@@ -225,22 +237,32 @@ pub(crate) fn expected_objects(
         );
     }
 
-    let return_comment = format!("{owner}:rule:return:{hash}");
-    rules.insert(
-        return_comment.clone(),
-        serde_json::json!({
-            "family": "inet",
-            "table": TABLE_NAME,
-            "chain": "forward",
-            "comment": return_comment,
-            "expr": [
-                {"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": interface.as_str()}},
-                {"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": ["established", "related"]}},
-                {"accept": null}
-            ]
-        }),
-    );
-    for (index, prefix) in policy.sorted_allowed_prefixes().iter().enumerate() {
+    for (index, tunnel) in policy
+        .tunnel_interface_names(interface)
+        .into_iter()
+        .enumerate()
+    {
+        let return_comment = format!("{owner}:rule:return:{index}:{hash}");
+        rules.insert(
+            return_comment.clone(),
+            serde_json::json!({
+                "family": "inet",
+                "table": TABLE_NAME,
+                "chain": "forward",
+                "comment": return_comment,
+                "expr": [
+                    {"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": tunnel.as_str()}},
+                    {"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": ["established", "related"]}},
+                    {"accept": null}
+                ]
+            }),
+        );
+    }
+    for (index, (ingress, prefix)) in policy
+        .sorted_forward_ingress(interface)
+        .into_iter()
+        .enumerate()
+    {
         let network = prefix.network();
         let family = if network.addr().is_ipv4() {
             "ip"
@@ -263,7 +285,7 @@ pub(crate) fn expected_objects(
                 "chain": "forward",
                 "comment": allow_comment,
                 "expr": [
-                    {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": interface.as_str()}},
+                    {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": ingress.as_str()}},
                     {"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": policy.egress_interface.as_str()}},
                     prefix_expr.clone(),
                     {"accept": null}
@@ -291,20 +313,26 @@ pub(crate) fn expected_objects(
             );
         }
     }
-    let drop_comment = format!("{owner}:rule:drop:{hash}");
-    rules.insert(
-        drop_comment.clone(),
-        serde_json::json!({
-            "family": "inet",
-            "table": TABLE_NAME,
-            "chain": "forward",
-            "comment": drop_comment,
-            "expr": [
-                {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": interface.as_str()}},
-                {"drop": null}
-            ]
-        }),
-    );
+    for (index, tunnel) in policy
+        .tunnel_interface_names(interface)
+        .into_iter()
+        .enumerate()
+    {
+        let drop_comment = format!("{owner}:rule:drop:{index}:{hash}");
+        rules.insert(
+            drop_comment.clone(),
+            serde_json::json!({
+                "family": "inet",
+                "table": TABLE_NAME,
+                "chain": "forward",
+                "comment": drop_comment,
+                "expr": [
+                    {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": tunnel.as_str()}},
+                    {"drop": null}
+                ]
+            }),
+        );
+    }
     (chains, rules)
 }
 
@@ -334,6 +362,7 @@ mod tests {
                 source_prefixes: vec!["10.8.0.0/24".parse().unwrap()],
                 destination_prefixes: Vec::new(),
                 nat: NatMode::Masquerade,
+                tunnel_ingress: Vec::new(),
             },
         )
     }

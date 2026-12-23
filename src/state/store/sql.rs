@@ -32,6 +32,7 @@ pub(super) struct InterfaceRow {
     pub(super) private_key: String,
     pub(super) listen_port: Option<i64>,
     pub(super) manage_all_peers: i64,
+    pub(super) dataplane_protocol: String,
 }
 
 pub(super) fn read_interface_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InterfaceRow> {
@@ -44,6 +45,7 @@ pub(super) fn read_interface_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<In
         private_key: row.get(5)?,
         listen_port: row.get(6)?,
         manage_all_peers: row.get(7)?,
+        dataplane_protocol: row.get(8)?,
     })
 }
 

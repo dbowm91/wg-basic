@@ -52,8 +52,9 @@ use crate::{
     },
     management::{ProductFailure, WorkerError},
     product::{
-        AdvertisedEndpoint, ClientCreateCommand, ClientDeleteCommand, ClientEnabled, ClientLabel,
-        ClientUpdateCommand, PresharedKeyRequest, ServerSetupCommand, SetClientEnabledCommand,
+        AdvertisedEndpoint, AmneziaServerSetupCommand, ClientCreateCommand, ClientDeleteCommand,
+        ClientEnabled, ClientLabel, ClientUpdateCommand, PresharedKeyRequest, ServerSetupCommand,
+        SetClientEnabledCommand,
     },
 };
 use eggserve_primitives::{
@@ -137,6 +138,7 @@ pub enum Route {
 pub enum ProductRoute {
     Server,
     Setup,
+    SetupAmnezia,
     Clients,
     Client,
     Config,
@@ -156,6 +158,7 @@ impl Route {
             Self::Login
                 | Self::Product(
                     ProductRoute::Setup
+                        | ProductRoute::SetupAmnezia
                         | ProductRoute::Clients
                         | ProductRoute::Client
                         | ProductRoute::Enable
@@ -188,9 +191,10 @@ impl Route {
             Self::Login | Self::Logout => method == "POST",
             Self::Product(route, _) => match route {
                 ProductRoute::Server => method == "GET",
-                ProductRoute::Setup | ProductRoute::Enable | ProductRoute::Disable => {
-                    method == "POST"
-                }
+                ProductRoute::Setup
+                | ProductRoute::SetupAmnezia
+                | ProductRoute::Enable
+                | ProductRoute::Disable => method == "POST",
                 ProductRoute::Clients => method == "GET" || method == "POST",
                 ProductRoute::Client => method == "GET" || method == "PATCH" || method == "DELETE",
                 ProductRoute::Config | ProductRoute::Qr => method == "GET",
@@ -238,6 +242,7 @@ pub fn route(path: &str) -> Route {
         path if super::assets::asset(path).is_some() => Route::Asset,
         "/api/v1/server" => Route::Product(ProductRoute::Server, None),
         "/api/v1/setup" => Route::Product(ProductRoute::Setup, None),
+        "/api/v1/setup/amnezia" => Route::Product(ProductRoute::SetupAmnezia, None),
         "/api/v1/clients" => Route::Product(ProductRoute::Clients, None),
         "/api/v1/meta" => Route::Meta,
         "/metrics/json" => Route::MetricsJson,
@@ -647,7 +652,11 @@ impl ManagementService {
             Server => match self.api.worker().product_snapshot().await {
                 Ok(snapshot) => json_response(
                     eggserve_primitives::StatusCode::OK,
-                    &serde_json::json!({"generation": snapshot.generation, "server": snapshot.server}),
+                    &serde_json::json!({
+                        "generation": snapshot.generation,
+                        "server": snapshot.server,
+                        "interfaces": snapshot.interfaces,
+                    }),
                 ),
                 Err(error) => response_for_worker_error(error),
             },
@@ -794,6 +803,41 @@ impl ManagementService {
                     default_client_route_policy: input.default_client_route_policy,
                 };
                 match self.api.worker().setup_server(command).await {
+                    Ok(reply) => mutation_response(200, 202, &reply.server, reply.receipt),
+                    Err(error) => product_error(error),
+                }
+            }
+            SetupAmnezia => {
+                let input: AmneziaSetupBody = match parse_json(body) {
+                    Some(v) => v,
+                    None => return product_status(422, "invalid request"),
+                };
+                let Some(generation) = DesiredGeneration::new(input.expected_generation) else {
+                    return product_status(422, "invalid request");
+                };
+                let Some(tunnel_prefix) = input.tunnel_prefix.parse::<NetworkPrefix>().ok() else {
+                    return product_status(422, "invalid request");
+                };
+                let amnezia_profile = input
+                    .amnezia_profile
+                    .unwrap_or_else(crate::domain::AmneziaInterfaceProfile::recommended);
+                let command = AmneziaServerSetupCommand {
+                    principal_id,
+                    expected_generation: generation,
+                    interface_name: match InterfaceName::new(input.interface_name) {
+                        Ok(v) => v,
+                        Err(_) => return product_status(422, "invalid request"),
+                    },
+                    tunnel_prefix,
+                    listen_port: input.listen_port,
+                    advertised_endpoint: match AdvertisedEndpoint::parse(&input.advertised_endpoint)
+                    {
+                        Ok(v) => v,
+                        Err(_) => return product_status(422, "invalid request"),
+                    },
+                    amnezia_profile,
+                };
+                match self.api.worker().setup_amnezia_server(command).await {
                     Ok(reply) => mutation_response(200, 202, &reply.server, reply.receipt),
                     Err(error) => product_error(error),
                 }
@@ -1155,6 +1199,17 @@ async fn collect_bounded_body(mut body: eggserve_primitives::RequestBody, limit:
 #[serde(deny_unknown_fields)]
 struct GenerationBody {
     expected_generation: u64,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AmneziaSetupBody {
+    expected_generation: u64,
+    interface_name: String,
+    tunnel_prefix: String,
+    listen_port: u16,
+    advertised_endpoint: String,
+    #[serde(default)]
+    amnezia_profile: Option<crate::domain::AmneziaInterfaceProfile>,
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]

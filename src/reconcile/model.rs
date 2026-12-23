@@ -8,7 +8,10 @@ pub use crate::domain::{
 };
 
 use crate::{
-    domain::{InterfaceName, NetworkPrefix, OwnerTag, PrivateKey, PublicKey},
+    domain::{
+        AmneziaInterfaceProfile, DataplaneProtocol, InterfaceName, NetworkPrefix, OwnerTag,
+        PrivateKey, PublicKey,
+    },
     wireguard::{
         prefixes_overlap, validate_allowed_ips, ObservedWireGuardDevice, WireGuardValidationError,
     },
@@ -62,6 +65,10 @@ pub struct DesiredManagedInterface {
     /// This is derived by the management side from the installation and
     /// interface identity; callers must not construct it from a user label.
     pub owner_tag: OwnerTag,
+    #[serde(default)]
+    pub dataplane_protocol: DataplaneProtocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amnezia_profile: Option<AmneziaInterfaceProfile>,
     pub wireguard: Option<DesiredWireGuardConfiguration>,
     /// Only these exact addresses/routes are managed. Unlisted resources survive.
     pub addresses: Vec<DesiredAddress>,
@@ -168,6 +175,7 @@ impl DesiredManagedInterface {
 #[serde(rename_all = "snake_case")]
 pub enum ObservedLinkKind {
     WireGuard,
+    AmneziaWireGuard,
     Other,
 }
 
@@ -205,7 +213,9 @@ pub struct ObservedManagedInterface {
 #[serde(rename_all = "snake_case")]
 pub enum MutationKind {
     CreateWireGuardLink,
+    CreateAmneziaWireGuardLink,
     ConfigureWireGuard,
+    ConfigureAmneziaProfile,
     AddAddress,
     RemoveAddress,
     AddRoute,
@@ -224,7 +234,9 @@ impl MutationKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             MutationKind::CreateWireGuardLink => "create_wireguard_link",
+            MutationKind::CreateAmneziaWireGuardLink => "create_amnezia_wireguard_link",
             MutationKind::ConfigureWireGuard => "configure_wireguard",
+            MutationKind::ConfigureAmneziaProfile => "configure_amnezia_profile",
             MutationKind::AddAddress => "add_address",
             MutationKind::RemoveAddress => "remove_address",
             MutationKind::AddRoute => "add_route",

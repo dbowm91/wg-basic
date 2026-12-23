@@ -391,6 +391,7 @@ pub struct ProductClient {
     pub mtu: Option<u16>,
     /// When true, only a configuration template can be exported.
     pub private_key_held_on_device: bool,
+    pub dataplane_protocol: crate::domain::DataplaneProtocol,
 }
 
 /// Operator-facing summary of the managed server.
@@ -398,6 +399,7 @@ pub struct ProductClient {
 pub struct ProductServer {
     pub interface_id: InterfaceId,
     pub name: crate::domain::InterfaceName,
+    pub dataplane_protocol: crate::domain::DataplaneProtocol,
     pub tunnel_prefix: NetworkPrefix,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ipv6_tunnel_prefix: Option<NetworkPrefix>,

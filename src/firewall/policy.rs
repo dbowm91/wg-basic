@@ -97,6 +97,9 @@ pub struct DesiredNetworkPolicy {
     #[serde(default)]
     pub destination_prefixes: Vec<NetworkPrefix>,
     pub nat: NatMode,
+    /// Per-tunnel forward allow rules when multiple managed interfaces share one gateway policy.
+    #[serde(default)]
+    pub tunnel_ingress: Vec<crate::domain::TunnelIngressPolicy>,
 }
 
 impl DesiredNetworkPolicy {
@@ -228,6 +231,53 @@ impl DesiredNetworkPolicy {
             .collect()
     }
 
+    /// Ordered `(ingress interface, client source prefix)` pairs for forward filter rules.
+    pub(crate) fn sorted_forward_ingress(
+        &self,
+        anchor_interface: &InterfaceName,
+    ) -> Vec<(InterfaceName, NetworkPrefix)> {
+        let mut pairs = Vec::new();
+        if self.tunnel_ingress.is_empty() {
+            for prefix in self.sorted_allowed_prefixes() {
+                pairs.push((anchor_interface.clone(), (*prefix).clone()));
+            }
+        } else {
+            for entry in &self.tunnel_ingress {
+                let mut prefixes = entry.source_prefixes.clone();
+                prefixes.sort_by_key(|prefix| prefix.to_string());
+                for prefix in prefixes {
+                    if prefix.network().addr().is_ipv4()
+                        || self.ipv6_forwarding == Ipv6Forwarding::Required
+                    {
+                        pairs.push((entry.interface.clone(), prefix));
+                    }
+                }
+            }
+            pairs.sort_by(|left, right| {
+                (left.0.as_str(), left.1.to_string()).cmp(&(right.0.as_str(), right.1.to_string()))
+            });
+        }
+        pairs
+    }
+
+    pub(crate) fn tunnel_interface_names(
+        &self,
+        anchor_interface: &InterfaceName,
+    ) -> Vec<InterfaceName> {
+        if self.tunnel_ingress.is_empty() {
+            vec![anchor_interface.clone()]
+        } else {
+            let mut names: Vec<_> = self
+                .tunnel_ingress
+                .iter()
+                .map(|entry| entry.interface.clone())
+                .collect();
+            names.sort_by_key(|name| name.as_str().to_owned());
+            names.dedup();
+            names
+        }
+    }
+
     pub(crate) fn rule_markers(
         &self,
         owner: &FirewallOwner,
@@ -236,11 +286,27 @@ impl DesiredNetworkPolicy {
     ) -> BTreeSet<String> {
         let mut markers = BTreeSet::new();
         markers.insert(format!("{owner}:chain:forward:{hash}"));
-        markers.insert(format!("{owner}:rule:return:{hash}"));
-        for (index, _) in self.sorted_allowed_prefixes().iter().enumerate() {
+        for (index, _) in self
+            .tunnel_interface_names(wireguard_interface)
+            .iter()
+            .enumerate()
+        {
+            markers.insert(format!("{owner}:rule:return:{index}:{hash}"));
+        }
+        for (index, _) in self
+            .sorted_forward_ingress(wireguard_interface)
+            .iter()
+            .enumerate()
+        {
             markers.insert(format!("{owner}:rule:allow:{index}:{hash}"));
         }
-        markers.insert(format!("{owner}:rule:drop:{hash}"));
+        for (index, _) in self
+            .tunnel_interface_names(wireguard_interface)
+            .iter()
+            .enumerate()
+        {
+            markers.insert(format!("{owner}:rule:drop:{index}:{hash}"));
+        }
         if self.nat == NatMode::Masquerade {
             markers.insert(format!("{owner}:chain:postrouting:{hash}"));
             for (index, _) in self.sorted_ipv4_prefixes().iter().enumerate() {
@@ -487,6 +553,7 @@ mod tests {
                 source_prefixes: vec!["10.8.0.0/24".parse().unwrap()],
                 destination_prefixes: Vec::new(),
                 nat: NatMode::Masquerade,
+                tunnel_ingress: Vec::new(),
             },
         )
     }
@@ -552,6 +619,7 @@ mod tests {
                 source_prefixes: vec!["10.77.0.0/24".parse().unwrap()],
                 destination_prefixes: vec!["192.168.9.0/24".parse().unwrap()],
                 nat: NatMode::Disabled,
+                tunnel_ingress: Vec::new(),
             },
         )
     }

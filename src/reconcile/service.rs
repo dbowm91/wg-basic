@@ -89,6 +89,8 @@ mod tests {
             lifecycle: LinkLifecycle::Present,
             admin_up: Some(true),
             link_mtu: None,
+            dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
+            amnezia_profile: None,
             wireguard: None,
             addresses: vec![DesiredAddress {
                 address: "10.0.0.1/24".parse().unwrap(),

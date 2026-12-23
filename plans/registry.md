@@ -25,6 +25,7 @@ Windows native server implementation is in the tree at the ADR-011 baseline `554
 | `plans/adr/009-apple-silicon-only-darwin-target.md` | Apple silicon as the only Darwin target |
 | `plans/adr/010-privileged-helper-supervision.md` | privileged supervision of the WireGuard helper |
 | `plans/adr/011-windows-server-wireguard-nt.md` | staged Windows Server 2025 x64 direction; dataplane is pinned `wireguard-nt` 1.1; no support claim until closure evidence exists |
+| `plans/adr/012-linux-dual-dataplane-wireguard-amneziawg.md` | optional Linux AmneziaWG dataplane alongside standard WireGuard; separate tunnels and exports |
 
 Implementation handoffs resolve conflicts in this order: canonical specification and terminology; accepted ADRs; subsystem roadmap; implementation plan; current repository evidence.
 
@@ -41,6 +42,7 @@ wg-basic is a Linux-first WireGuard management appliance with a privilege-separa
 | Release readiness | R001–R003 closed; R004a unsigned release; R004b signing waived; R005 checksum-only production update authorized. Releases stay checksums-only with no Minisign trust root planned. | `plans/subsystems/release-readiness-security-roadmap.md`; `004a-status.md`; `004b-waiver-status.md`; `005-checksum-only-update-authorization.md` |
 | Headless Windows Server | Implemented 2026-11-10. M001–M007 closure is blocked on `windows-2025` handshake, route, and translated-echo evidence. No support claim. | `plans/subsystems/windows-native-server-roadmap.md`; `plans/adr/011-windows-server-wireguard-nt.md`; `plans/implementation/windows-native-server/` |
 | Security-audit corrective (S001) | Closed 2026-11-16. PF token refusal, absolute `nft` pin, and separate `/healthz` admission landed. | `plans/closure/security-audit/001-status.md` |
+| Linux dual dataplane (WireGuard + AmneziaWG) | Active. M001 in `plans/implementation/dual-dataplane/001-linux-wireguard-amneziawg-dual-protocol.md`. Linux server only; macOS/Windows Amnezia not in scope. | `plans/adr/012-linux-dual-dataplane-wireguard-amneziawg.md`; `plans/implementation/dual-dataplane/` |
 
 Other closed subsystem history remains in its roadmap and closure records; it is not repeated here.
 
