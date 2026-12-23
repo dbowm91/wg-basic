@@ -85,11 +85,20 @@ Details: `architecture/management-http.md` and `architecture/authentication.md`.
 
 ## Optional metrics
 
-By default, wg-basic does not expose Prometheus or JSON metrics. To enable a
-small JSON snapshot at `GET /metrics/json`, add `--metrics` to the `serve`
-`ExecStart` line (or a systemd drop-in). The endpoint returns aggregate counts
-only (no per-client labels). Keep it on loopback or protect it at the proxy;
-anyone who can scrape it learns appliance-level totals.
+By default, wg-basic does not expose metrics. With `--metrics` on `serve`
+(systemd `ExecStart` or a drop-in), two unauthenticated aggregate endpoints
+are enabled:
+
+- `GET /metrics/json` — same JSON snapshot as before (`version`,
+  `clients_total`, `clients_enabled`, `backend_reachable`).
+- `GET /metrics/prometheus` — Prometheus text exposition with the same
+  aggregates (`wg_basic_clients_total`, `wg_basic_clients_enabled`,
+  `wg_basic_netd_reachable`, `wg_basic_info{version=...}`).
+
+There are no per-client labels, names, addresses, or keys on either route.
+Without `--metrics`, both paths return `404`. Keep scraping on loopback or
+behind a reverse proxy that limits access; anyone who can reach these URLs
+learns appliance-level totals.
 
 ## Operational pointers
 

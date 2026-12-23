@@ -106,6 +106,10 @@ struct Harness {
 impl Harness {
     /// Starts a real server on an ephemeral loopback port.
     async fn start(scratch: &Scratch) -> Self {
+        Self::start_with_metrics(scratch, false).await
+    }
+
+    async fn start_with_metrics(scratch: &Scratch, metrics_enabled: bool) -> Self {
         let startup = spawn(WorkerConfig::new(scratch.db(), scratch.absent_socket()))
             .expect("an empty store and an absent netd still start");
         let client = startup.client().clone();
@@ -124,7 +128,7 @@ impl Harness {
             .build()
             .expect("valid runtime config");
         let handle = server
-            .start_with_service(ManagementService::new(api_for(client), false))
+            .start_with_service(ManagementService::new(api_for(client), metrics_enabled))
             .await
             .expect("loopback bind succeeds");
         let addr = handle.local_addr();
@@ -285,6 +289,32 @@ async fn an_ephemeral_loopback_bind_serves_the_health_route() {
     assert_eq!(reply.body, "degraded", "no netd is running in a test");
 
     harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aggregate_metrics_routes_are_gated_by_serve_flag() {
+    let scratch = Scratch::new();
+    let disabled = Harness::start(&scratch).await;
+    assert_eq!(disabled.get("/metrics/json").status, 404);
+    assert_eq!(disabled.get("/metrics/prometheus").status, 404);
+    disabled.stop().await;
+
+    let enabled = Harness::start_with_metrics(&scratch, true).await;
+    let json = enabled.get("/metrics/json");
+    assert_eq!(json.status, 200);
+    assert!(json.body.contains("\"clients_total\""));
+    assert!(json.body.contains("\"backend_reachable\""));
+
+    let prometheus = enabled.get("/metrics/prometheus");
+    assert_eq!(prometheus.status, 200);
+    assert_eq!(
+        prometheus.header("content-type"),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    assert!(prometheus.body.contains("wg_basic_clients_total"));
+    assert!(prometheus.body.contains("wg_basic_netd_reachable"));
+    assert!(!prometheus.body.contains("client_id"));
+    enabled.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

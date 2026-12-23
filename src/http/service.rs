@@ -127,6 +127,8 @@ pub enum Route {
     Meta,
     /// Optional low-cardinality JSON metrics.
     MetricsJson,
+    /// Optional low-cardinality Prometheus text metrics.
+    MetricsPrometheus,
     /// A path this surface does not have.
     Unknown,
 }
@@ -180,6 +182,7 @@ impl Route {
             | Self::Audit(_)
             | Self::Meta
             | Self::MetricsJson
+            | Self::MetricsPrometheus
             | Self::Shell
             | Self::Asset => method == "GET",
             Self::Login | Self::Logout => method == "POST",
@@ -238,6 +241,7 @@ pub fn route(path: &str) -> Route {
         "/api/v1/clients" => Route::Product(ProductRoute::Clients, None),
         "/api/v1/meta" => Route::Meta,
         "/metrics/json" => Route::MetricsJson,
+        "/metrics/prometheus" => Route::MetricsPrometheus,
         path => product_route(path).unwrap_or(Route::Unknown),
     }
 }
@@ -303,12 +307,45 @@ pub struct ManagementService {
     metrics_enabled: bool,
 }
 
+/// Aggregate scrape snapshot shared by the JSON and Prometheus metrics routes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AggregateMetrics {
+    clients_total: usize,
+    clients_enabled: usize,
+    backend_reachable: bool,
+}
+
 impl ManagementService {
     /// Builds the service over the authenticated API.
     pub fn new(api: AuthenticatedApi, metrics_enabled: bool) -> Self {
         Self {
             api,
             metrics_enabled,
+        }
+    }
+
+    async fn aggregate_metrics(&self) -> AggregateMetrics {
+        let health = self.api.worker_health().await;
+        let snapshot = self.api.worker().product_snapshot().await;
+        let (clients_total, clients_enabled) = match snapshot {
+            Ok(snapshot) => {
+                let enabled = snapshot
+                    .clients
+                    .iter()
+                    .filter(|client| client.settings.enabled.is_enabled())
+                    .count();
+                (snapshot.clients.len(), enabled)
+            }
+            Err(_) => (0, 0),
+        };
+        let backend_reachable = health
+            .as_ref()
+            .map(|value| value.netd_reachable)
+            .unwrap_or(false);
+        AggregateMetrics {
+            clients_total,
+            clients_enabled,
+            backend_reachable,
         }
     }
 
@@ -556,31 +593,27 @@ impl ManagementService {
                 if !self.metrics_enabled {
                     return response::not_found();
                 }
-                let health = self.api.worker_health().await;
-                let snapshot = self.api.worker().product_snapshot().await;
-                let (clients_total, clients_enabled) = match snapshot {
-                    Ok(snapshot) => {
-                        let enabled = snapshot
-                            .clients
-                            .iter()
-                            .filter(|client| client.settings.enabled.is_enabled())
-                            .count();
-                        (snapshot.clients.len(), enabled)
-                    }
-                    Err(_) => (0, 0),
-                };
-                let backend_reachable = health
-                    .as_ref()
-                    .map(|value| value.netd_reachable)
-                    .unwrap_or(false);
+                let snapshot = self.aggregate_metrics().await;
                 json_response(
                     eggserve_primitives::StatusCode::OK,
                     &serde_json::json!({
                         "version": crate::release::PACKAGE_VERSION,
-                        "clients_total": clients_total,
-                        "clients_enabled": clients_enabled,
-                        "backend_reachable": backend_reachable,
+                        "clients_total": snapshot.clients_total,
+                        "clients_enabled": snapshot.clients_enabled,
+                        "backend_reachable": snapshot.backend_reachable,
                     }),
+                )
+            }
+            Route::MetricsPrometheus => {
+                if !self.metrics_enabled {
+                    return response::not_found();
+                }
+                let snapshot = self.aggregate_metrics().await;
+                let body = format_prometheus_exposition(snapshot, crate::release::PACKAGE_VERSION);
+                response::build(
+                    eggserve_primitives::StatusCode::OK,
+                    "text/plain; version=0.0.4; charset=utf-8",
+                    ResponseBody::Bytes(body.into_bytes()),
                 )
             }
             Route::Unknown => response::not_found(),
@@ -1312,6 +1345,39 @@ fn product_error(error: WorkerError) -> Response {
     }
 }
 
+fn escape_prometheus_label_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn format_prometheus_exposition(snapshot: AggregateMetrics, version: &str) -> String {
+    let reachable = if snapshot.backend_reachable { 1 } else { 0 };
+    let version = escape_prometheus_label_value(version);
+    format!(
+        "# HELP wg_basic_clients_total Managed clients in desired state.\n\
+         # TYPE wg_basic_clients_total gauge\n\
+         wg_basic_clients_total {}\n\
+         # HELP wg_basic_clients_enabled Clients enabled in desired state.\n\
+         # TYPE wg_basic_clients_enabled gauge\n\
+         wg_basic_clients_enabled {}\n\
+         # HELP wg_basic_netd_reachable Whether netd answered the worker health probe.\n\
+         # TYPE wg_basic_netd_reachable gauge\n\
+         wg_basic_netd_reachable {reachable}\n\
+         # HELP wg_basic_info wg-basic build metadata.\n\
+         # TYPE wg_basic_info gauge\n\
+         wg_basic_info{{version=\"{version}\"}} 1\n",
+        snapshot.clients_total, snapshot.clients_enabled,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1346,6 +1412,8 @@ mod tests {
         assert_eq!(route("/"), Route::Shell);
         assert_eq!(route("/assets/app.css"), Route::Asset);
         assert_eq!(route("/assets/app.js"), Route::Asset);
+        assert_eq!(route("/metrics/json"), Route::MetricsJson);
+        assert_eq!(route("/metrics/prometheus"), Route::MetricsPrometheus);
 
         // Every one of these is a near miss rather than a typo fix. A surface
         // that normalises its own paths has normalisation rules, and those are
@@ -1369,6 +1437,8 @@ mod tests {
             "/API/V1/LOGIN",
             "/api/v1/login%00",
             "/api/v2/login",
+            "/metrics/json/",
+            "/metrics/prometheus/",
         ] {
             assert_eq!(route(target), Route::Unknown, "{target:?} must not match");
         }
@@ -1563,5 +1633,22 @@ mod tests {
             panic!("the supplied key must be visible so it can be rejected");
         };
         assert!(parse_preshared(&value, true).is_none());
+    }
+
+    #[test]
+    fn prometheus_exposition_is_low_cardinality_text() {
+        let body = format_prometheus_exposition(
+            AggregateMetrics {
+                clients_total: 4,
+                clients_enabled: 3,
+                backend_reachable: true,
+            },
+            "0.1.2",
+        );
+        assert!(body.contains("wg_basic_clients_total 4\n"));
+        assert!(body.contains("wg_basic_clients_enabled 3\n"));
+        assert!(body.contains("wg_basic_netd_reachable 1\n"));
+        assert!(body.contains("wg_basic_info{version=\"0.1.2\"} 1\n"));
+        assert!(!body.contains("client_id"));
     }
 }
