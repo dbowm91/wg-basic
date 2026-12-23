@@ -59,8 +59,9 @@ mod tests {
         };
         let wg = super::super::export::render_client_artifact(&material).unwrap();
         let text = wg.expose();
-        assert!(!text.contains("Jc"));
-        assert!(!text.contains("S1"));
+        // Match Amnezia UAPI keys only; base64 material can contain those letters as substrings.
+        assert!(!text.contains("\nJc = "));
+        assert!(!text.contains("\nS1 = "));
     }
 
     #[test]
