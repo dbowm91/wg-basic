@@ -210,6 +210,8 @@ fn kernel_reconciliation_manages_link_address_and_route_and_preserves_other_link
         admin_up: Some(true),
         link_mtu: None,
         owner_tag: OwnerTag::new(installation, owner),
+        dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
+        amnezia_profile: None,
         wireguard: Some(DesiredWireGuardConfiguration {
             private_key: PrivateKey::new(private_key.clone()).unwrap(),
             listen_port: 51873,
@@ -243,6 +245,8 @@ fn kernel_reconciliation_manages_link_address_and_route_and_preserves_other_link
                 admin_up: Some(true),
                 link_mtu: None,
                 owner_tag: OwnerTag::new(InstallationId::new(), InterfaceId::new()),
+                dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
+                amnezia_profile: None,
                 wireguard: None,
                 addresses: Vec::new(),
                 routes: Vec::new(),
@@ -268,6 +272,8 @@ fn kernel_reconciliation_manages_link_address_and_route_and_preserves_other_link
         // Deletion is ownership-gated, so the remove intent must carry the same
         // durable tag that was stamped when the link was created.
         owner_tag: OwnerTag::new(installation, owner),
+        dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
+        amnezia_profile: None,
         wireguard: None,
         addresses: vec![DesiredAddress {
             address: "10.77.0.1/24".parse().unwrap(),

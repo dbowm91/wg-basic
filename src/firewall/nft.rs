@@ -203,7 +203,7 @@ pub(crate) fn replace_table(
     table_present: bool,
     existing_chains: &BTreeSet<String>,
 ) -> Result<(), FirewallError> {
-    let wireguard_interface = nft_quoted(wireguard_interface.as_str());
+    let anchor_interface = wireguard_interface;
     let egress_interface = nft_quoted(policy.egress_interface.as_str());
     let mut script = String::new();
     if table_present {
@@ -222,19 +222,45 @@ pub(crate) fn replace_table(
     }
     script.push_str(&format!(r#"add chain inet {TABLE_NAME} forward {{ type filter hook forward priority filter; policy accept; comment "{owner}:chain:forward:{hash}"; }}"#));
     script.push('\n');
-    script.push_str(&format!(r#"add rule inet {TABLE_NAME} forward oifname "{wireguard_interface}" ct state established,related accept comment "{owner}:rule:return:{hash}""#));
-    script.push('\n');
-    for (index, prefix) in policy.sorted_allowed_prefixes().iter().enumerate() {
+    for (index, tunnel) in policy
+        .tunnel_interface_names(anchor_interface)
+        .into_iter()
+        .enumerate()
+    {
+        let tunnel = nft_quoted(tunnel.as_str());
+        script.push_str(&format!(
+            r#"add rule inet {TABLE_NAME} forward oifname "{tunnel}" ct state established,related accept comment "{owner}:rule:return:{index}:{hash}""#
+        ));
+        script.push('\n');
+    }
+    for (index, (ingress, prefix)) in policy
+        .sorted_forward_ingress(anchor_interface)
+        .into_iter()
+        .enumerate()
+    {
+        let ingress = nft_quoted(ingress.as_str());
         let family = if prefix.network().addr().is_ipv4() {
             "ip"
         } else {
             "ip6"
         };
-        script.push_str(&format!(r#"add rule inet {TABLE_NAME} forward iifname "{wireguard_interface}" oifname "{egress_interface}" {family} saddr {} accept comment "{owner}:rule:allow:{index}:{hash}""#, prefix));
+        script.push_str(&format!(
+            r#"add rule inet {TABLE_NAME} forward iifname "{ingress}" oifname "{egress_interface}" {family} saddr {} accept comment "{owner}:rule:allow:{index}:{hash}""#,
+            prefix
+        ));
         script.push('\n');
     }
-    script.push_str(&format!(r#"add rule inet {TABLE_NAME} forward iifname "{wireguard_interface}" drop comment "{owner}:rule:drop:{hash}""#));
-    script.push('\n');
+    for (index, tunnel) in policy
+        .tunnel_interface_names(anchor_interface)
+        .into_iter()
+        .enumerate()
+    {
+        let tunnel = nft_quoted(tunnel.as_str());
+        script.push_str(&format!(
+            r#"add rule inet {TABLE_NAME} forward iifname "{tunnel}" drop comment "{owner}:rule:drop:{index}:{hash}""#
+        ));
+        script.push('\n');
+    }
     if policy.nat == NatMode::Masquerade {
         script.push_str(&format!(r#"add chain inet {TABLE_NAME} postrouting {{ type nat hook postrouting priority srcnat; comment "{owner}:chain:postrouting:{hash}"; }}"#));
         script.push('\n');

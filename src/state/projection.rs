@@ -212,6 +212,8 @@ fn project_interface(
         },
         admin_up: interface.admin_up,
         link_mtu,
+        dataplane_protocol: interface.dataplane_protocol,
+        amnezia_profile: interface.amnezia_profile.clone(),
         wireguard,
         addresses,
         routes,
@@ -274,6 +276,7 @@ fn project_network_policy(
         } else {
             NatMode::Disabled
         },
+        tunnel_ingress: policy.tunnel_ingress.clone(),
     })
 }
 
@@ -297,6 +300,8 @@ mod tests {
             interfaces: vec![DesiredInterface {
                 id: crate::domain::InterfaceId::new(),
                 name: "wg0".parse().unwrap(),
+                dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
+                amnezia_profile: None,
                 ownership: crate::domain::OwnershipDeclaration::Managed,
                 lifecycle: LinkLifecycle::Present,
                 admin_up: Some(true),
@@ -331,6 +336,7 @@ mod tests {
                     assigned_address: address,
                     assigned_ipv6_address: None,
                     route_policy: Default::default(),
+                    dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
                 }],
             }],
             client_routes: Default::default(),
@@ -343,6 +349,7 @@ mod tests {
                 source_prefixes: vec![NetworkPrefix::new("10.8.0.0/24".parse().unwrap())],
                 destination_prefixes: Vec::new(),
                 masquerade: true,
+                tunnel_ingress: Vec::new(),
             }),
         }
     }

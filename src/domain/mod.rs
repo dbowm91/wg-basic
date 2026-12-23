@@ -1,4 +1,5 @@
 mod auth;
+mod dataplane;
 mod generation;
 mod identifiers;
 mod intent;
@@ -15,6 +16,7 @@ pub use auth::{
     ARGON2_MEMORY_KIB, ARGON2_PARALLELISM, CSRF_TOKEN_BITS, MAX_PASSWORD_BYTES, MIN_PASSWORD_BYTES,
     SESSION_TOKEN_BITS, TIMING_EQUALISER_VERIFIER,
 };
+pub use dataplane::{AmneziaInterfaceProfile, AmneziaProfileError, DataplaneProtocol};
 pub use generation::{
     DesiredGeneration, InstallationId, INITIAL_DESIRED_GENERATION, MAX_DESIRED_GENERATION,
 };
@@ -34,6 +36,6 @@ pub use owner::{AliasMatch, OwnerTag, OwnerTagError, MAX_OWNER_TAG_LENGTH};
 pub use secret::{KeyError, PresharedKey, PrivateKey, PublicKey};
 pub use state::{
     validate_desired_state, DesiredClient, DesiredInterface, DesiredNetworkPolicy, DesiredPeer,
-    DesiredState, NetworkPolicyMode, ObservedInterface, StateValidationError,
+    DesiredState, NetworkPolicyMode, ObservedInterface, StateValidationError, TunnelIngressPolicy,
     MAX_ROUTED_LAN_DESTINATIONS,
 };

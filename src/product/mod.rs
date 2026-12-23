@@ -7,6 +7,7 @@
 pub mod allocator;
 pub mod enrollment;
 pub mod export;
+pub mod export_amnezia;
 pub mod model;
 pub mod service;
 
@@ -19,6 +20,7 @@ pub use export::{
     render_client_artifact, render_config, render_qr_svg, ArtifactError, ClientConfigMaterial,
     SecretArtifact,
 };
+pub use export_amnezia::{render_amnezia_client_artifact, AmneziaClientConfigMaterial};
 pub use model::{
     AdvertisedEndpoint, AdvertisedEndpointError, AuditAction, AuditCursor, AuditEvent,
     AuditEventId, AuditOutcome, AuditPage, AuditResourceKind, ClientEnabled, ClientLabel,
@@ -28,6 +30,7 @@ pub use model::{
     MAX_CLIENT_LABEL_BYTES, MAX_CLIENT_MTU, MIN_CLIENT_MTU,
 };
 pub use service::{
-    ClientCreateCommand, ClientDeleteCommand, ClientUpdateCommand, PresharedKeyRequest,
-    ProductError, ProductService, ServerSetupCommand, SetClientEnabledCommand, SetupResult,
+    AmneziaServerSetupCommand, ClientCreateCommand, ClientDeleteCommand, ClientUpdateCommand,
+    PresharedKeyRequest, ProductError, ProductService, ServerSetupCommand, SetClientEnabledCommand,
+    SetupResult,
 };

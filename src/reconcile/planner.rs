@@ -11,7 +11,7 @@ use super::model::{
 };
 use super::psk_cache::PresharedKeyApplyCache;
 use crate::{
-    domain::{AliasMatch, NetworkPrefix, OwnerTag, PrivateKey},
+    domain::{AliasMatch, DataplaneProtocol, NetworkPrefix, OwnerTag, PrivateKey},
     wireguard::{
         derive_public_key, prefixes_overlap, DesiredWireGuardPeer, FieldUpdate, PeerMutation,
         WireGuardDevicePatch, WireGuardPeerPatch, WireGuardValidationError,
@@ -23,7 +23,9 @@ use std::net::{IpAddr, Ipv4Addr};
 #[derive(Clone, Debug)]
 pub(crate) enum Mutation {
     CreateWireGuardLink { owner_tag: OwnerTag },
+    CreateAmneziaWireGuardLink { owner_tag: OwnerTag },
     ConfigureWireGuard(WireGuardDevicePatch),
+    ConfigureAmneziaProfile(crate::domain::AmneziaInterfaceProfile),
     AddAddress(IpNet),
     RemoveAddress(IpNet),
     AddRoute(ObservedRoute),
@@ -39,7 +41,13 @@ impl Mutation {
             Self::CreateWireGuardLink { .. } => {
                 (MutationKind::CreateWireGuardLink, "wireguard".into())
             }
+            Self::CreateAmneziaWireGuardLink { .. } => {
+                (MutationKind::CreateAmneziaWireGuardLink, "amneziawg".into())
+            }
             Self::ConfigureWireGuard(_) => (MutationKind::ConfigureWireGuard, "wireguard".into()),
+            Self::ConfigureAmneziaProfile(_) => {
+                (MutationKind::ConfigureAmneziaProfile, "amneziawg".into())
+            }
             Self::AddAddress(address) => (MutationKind::AddAddress, address.to_string()),
             Self::RemoveAddress(address) => (MutationKind::RemoveAddress, address.to_string()),
             Self::AddRoute(route) => (MutationKind::AddRoute, route_target(route)),
@@ -50,6 +58,13 @@ impl Mutation {
             Self::DeleteLink => (MutationKind::DeleteLink, "wireguard".into()),
         };
         PlannedAction { kind, target }
+    }
+}
+
+fn expected_link_kind(protocol: DataplaneProtocol) -> ObservedLinkKind {
+    match protocol {
+        DataplaneProtocol::WireGuard => ObservedLinkKind::WireGuard,
+        DataplaneProtocol::AmneziaWireGuard => ObservedLinkKind::AmneziaWireGuard,
     }
 }
 
@@ -102,6 +117,7 @@ pub(crate) fn plan_execution(
     psk_cache: Option<&PresharedKeyApplyCache>,
 ) -> Result<ExecutionPlan, ReconcileError> {
     desired.validate()?;
+    let expected_kind = expected_link_kind(desired.dataplane_protocol);
     let owner_tag = &desired.owner_tag;
     if desired.interface != observed.interface {
         return Err(ReconcileError::InvalidDesiredState);
@@ -115,7 +131,7 @@ pub(crate) fn plan_execution(
             if desired.ownership != OwnershipDeclaration::Managed {
                 return Err(ReconcileError::OwnershipRequired);
             }
-            if observed.link_kind != Some(ObservedLinkKind::WireGuard) {
+            if observed.link_kind != Some(expected_kind) {
                 return Err(ReconcileError::WrongLinkKind);
             }
             require_owned(observed, owner_tag)?;
@@ -178,11 +194,20 @@ pub(crate) fn plan_execution(
                 if desired.ownership != OwnershipDeclaration::Managed {
                     return Err(ReconcileError::OwnershipRequired);
                 }
-                mutations.push(Mutation::CreateWireGuardLink {
-                    owner_tag: owner_tag.clone(),
-                });
+                match desired.dataplane_protocol {
+                    DataplaneProtocol::WireGuard => {
+                        mutations.push(Mutation::CreateWireGuardLink {
+                            owner_tag: owner_tag.clone(),
+                        });
+                    }
+                    DataplaneProtocol::AmneziaWireGuard => {
+                        mutations.push(Mutation::CreateAmneziaWireGuardLink {
+                            owner_tag: owner_tag.clone(),
+                        });
+                    }
+                }
             } else {
-                if observed.link_kind != Some(ObservedLinkKind::WireGuard) {
+                if observed.link_kind != Some(expected_kind) {
                     return Err(ReconcileError::WrongLinkKind);
                 }
                 // Ownership is proven, so external drift in WireGuard config,
@@ -190,6 +215,11 @@ pub(crate) fn plan_execution(
                 require_owned(observed, owner_tag)?;
             }
             plan_wireguard(desired, observed, created, psk_cache, &mut mutations)?;
+            if desired.dataplane_protocol == DataplaneProtocol::AmneziaWireGuard {
+                if let Some(profile) = &desired.amnezia_profile {
+                    mutations.push(Mutation::ConfigureAmneziaProfile(profile.clone()));
+                }
+            }
             #[cfg(target_os = "linux")]
             plan_link_mtu(desired, observed, &mut mutations);
             plan_addresses(desired, observed, &mut mutations)?;
@@ -541,6 +571,8 @@ mod tests {
             admin_up: Some(true),
             link_mtu: None,
             owner_tag: owner_tag(),
+            dataplane_protocol: DataplaneProtocol::WireGuard,
+            amnezia_profile: None,
             wireguard: None,
             addresses: vec![DesiredAddress {
                 address: "10.0.0.1/24".parse().unwrap(),

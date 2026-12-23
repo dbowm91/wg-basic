@@ -17,8 +17,12 @@ use rtnetlink::{
         route::{RouteAddress, RouteAttribute, RouteMessage, RouteType},
         AddressFamily,
     },
-    AddressMessageBuilder, Handle, LinkUnspec, LinkWireguard, RouteMessageBuilder,
+    AddressMessageBuilder, Handle, LinkMessageBuilder, LinkUnspec, LinkWireguard,
+    RouteMessageBuilder,
 };
+
+#[derive(Default)]
+struct LinkAmnezia;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const MAX_OBSERVED_ADDRESSES: usize = 4096;
@@ -258,12 +262,24 @@ impl LinuxNetlinkSession {
                 LinkAttribute::Mtu(mtu) => u16::try_from(*mtu).ok(),
                 _ => None,
             });
-        let is_wireguard = link.attributes.iter().any(|attribute| match attribute {
-            LinkAttribute::LinkInfo(infos) => infos
-                .iter()
-                .any(|info| matches!(info, LinkInfo::Kind(InfoKind::Wireguard))),
-            _ => false,
-        });
+        let mut link_kind = ObservedLinkKind::Other;
+        for attribute in &link.attributes {
+            if let LinkAttribute::LinkInfo(infos) = attribute {
+                for info in infos {
+                    link_kind = match info {
+                        LinkInfo::Kind(InfoKind::Wireguard) => ObservedLinkKind::WireGuard,
+                        LinkInfo::Kind(InfoKind::Other(kind)) if kind == "amneziawg" => {
+                            ObservedLinkKind::AmneziaWireGuard
+                        }
+                        _ => link_kind,
+                    };
+                }
+            }
+        }
+        let is_dataplane_tunnel = matches!(
+            link_kind,
+            ObservedLinkKind::WireGuard | ObservedLinkKind::AmneziaWireGuard
+        );
         let mut addresses = Vec::new();
         let mut address_stream = handle
             .address()
@@ -318,11 +334,7 @@ impl LinuxNetlinkSession {
         let mut observed = ObservedManagedInterface {
             interface: interface.clone(),
             ifindex: Some(ifindex),
-            link_kind: Some(if is_wireguard {
-                ObservedLinkKind::WireGuard
-            } else {
-                ObservedLinkKind::Other
-            }),
+            link_kind: Some(link_kind),
             admin_up: Some(link.header.flags.contains(LinkFlags::Up)),
             link_mtu,
             addresses,
@@ -332,7 +344,7 @@ impl LinuxNetlinkSession {
             duplicate_owner_tag,
             wireguard: None,
         };
-        if observed.link_kind == Some(ObservedLinkKind::WireGuard) {
+        if is_dataplane_tunnel {
             let wg_handle = self.wireguard()?;
             observed.wireguard = Some(
                 observe_device_with_handle(interface, wg_handle)
@@ -419,16 +431,33 @@ impl LinuxNetlinkSession {
                     .await
                     .map_err(|_| ReconcileError::BackendFailure)?;
 
-                let index = lookup_link_index(handle, interface).await?;
-                let message = LinkUnspec::new_with_index(index)
-                    .append_extra_attribute(LinkAttribute::IfAlias(owner_tag.as_str()))
-                    .build();
+                set_owner_tag(handle, interface, &owner_tag).await?;
+            }
+            Mutation::CreateAmneziaWireGuardLink { owner_tag } => {
+                let message = LinkMessageBuilder::<LinkAmnezia>::new_with_info_kind(
+                    InfoKind::Other("amneziawg".into()),
+                )
+                .name(interface.as_str().to_owned())
+                .build();
                 handle
                     .link()
-                    .set(message)
+                    .add(message)
                     .execute()
                     .await
                     .map_err(|_| ReconcileError::BackendFailure)?;
+
+                set_owner_tag(handle, interface, &owner_tag).await?;
+            }
+            Mutation::ConfigureAmneziaProfile(profile) => {
+                crate::wireguard::amnezia_uapi::apply_interface_profile(
+                    interface.as_str(),
+                    &profile,
+                )
+                .map_err(|_| {
+                    ReconcileError::WireGuard(
+                        crate::wireguard::WireGuardValidationError::KernelRejected,
+                    )
+                })?;
             }
             Mutation::DeleteLink => {
                 let index = lookup_link_index(handle, interface).await?;
@@ -698,6 +727,24 @@ fn route_table(message: &RouteMessage) -> u32 {
             _ => None,
         })
         .unwrap_or(u32::from(message.header.table))
+}
+
+async fn set_owner_tag(
+    handle: &Handle,
+    interface: &InterfaceName,
+    owner_tag: &OwnerTag,
+) -> Result<(), ReconcileError> {
+    let index = lookup_link_index(handle, interface).await?;
+    let message = LinkUnspec::new_with_index(index)
+        .append_extra_attribute(LinkAttribute::IfAlias(owner_tag.as_str()))
+        .build();
+    handle
+        .link()
+        .set(message)
+        .execute()
+        .await
+        .map_err(|_| ReconcileError::BackendFailure)?;
+    Ok(())
 }
 
 fn route_message(route: &ObservedRoute, ifindex: u32) -> Result<RouteMessage, ReconcileError> {

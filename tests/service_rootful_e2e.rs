@@ -339,6 +339,8 @@ fn seed_managed_installation(path: &Path) -> InterfaceId {
                 interfaces: vec![DesiredInterface {
                     id: interface_id,
                     name: INTERFACE_NAME.parse().expect("a valid interface name"),
+                    dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
+                    amnezia_profile: None,
                     ownership: OwnershipDeclaration::Managed,
                     lifecycle: LinkLifecycle::Present,
                     admin_up: Some(true),
@@ -370,6 +372,7 @@ fn seed_managed_installation(path: &Path) -> InterfaceId {
                         assigned_address: "10.77.0.2/32".parse().expect("an address"),
                         assigned_ipv6_address: None,
                         route_policy: Default::default(),
+                        dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
                     }],
                 }],
                 client_routes: Default::default(),
@@ -855,6 +858,8 @@ fn no_key_material_reaches_the_management_surface() {
                 interfaces: vec![DesiredInterface {
                     id: InterfaceId::new(),
                     name: INTERFACE_NAME.parse().expect("a valid interface name"),
+                    dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
+                    amnezia_profile: None,
                     ownership: OwnershipDeclaration::Managed,
                     lifecycle: LinkLifecycle::Present,
                     admin_up: Some(true),
@@ -886,6 +891,7 @@ fn no_key_material_reaches_the_management_surface() {
                         assigned_address: "10.88.0.2/32".parse().expect("an address"),
                         assigned_ipv6_address: None,
                         route_policy: Default::default(),
+                        dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
                     }],
                 }],
                 client_routes: Default::default(),

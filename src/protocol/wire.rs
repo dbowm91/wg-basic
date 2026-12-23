@@ -273,6 +273,8 @@ mod tests {
                         crate::domain::InstallationId::new(),
                         crate::domain::InterfaceId::new(),
                     ),
+                    dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
+                    amnezia_profile: None,
                     wireguard: Some(crate::reconcile::DesiredWireGuardConfiguration {
                         private_key: crate::domain::PrivateKey::new(private_key.clone()).unwrap(),
                         listen_port: 51820,
@@ -310,6 +312,7 @@ mod tests {
                     source_prefixes: vec!["10.8.0.0/24".parse().unwrap()],
                     destination_prefixes: Vec::new(),
                     nat: crate::firewall::NatMode::Masquerade,
+                    tunnel_ingress: Vec::new(),
                 }),
             },
         };

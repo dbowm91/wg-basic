@@ -289,6 +289,8 @@ mod tests {
             interfaces: vec![DesiredInterface {
                 id: InterfaceId::new(),
                 name: "wg0".parse().unwrap(),
+                dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
+                amnezia_profile: None,
                 ownership: OwnershipDeclaration::Managed,
                 lifecycle: LinkLifecycle::Present,
                 admin_up: Some(true),
@@ -317,6 +319,7 @@ mod tests {
                     assigned_address: address,
                     assigned_ipv6_address: None,
                     route_policy: Default::default(),
+                    dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
                 }],
             }],
             client_routes: Default::default(),
@@ -392,7 +395,8 @@ mod tests {
             .unwrap();
         assert_eq!(user_version, migrations::supported_version());
         assert_eq!(
-            user_version, 10,
+            user_version,
+            migrations::current_schema_version(),
             "a fresh database is created at the current head, never behind it"
         );
 
@@ -409,6 +413,8 @@ mod tests {
             "client_global_route_prefixes",
             "network_policy",
             "network_policy_source_prefixes",
+            "network_policy_tunnel_ingress",
+            "interface_amnezia_profiles",
             "convergence_state",
             "interface_product_settings",
             "network_operational_state",
@@ -994,7 +1000,10 @@ mod tests {
         drop(connection);
 
         let store = StateStore::open(temp.db()).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 10);
+        assert_eq!(
+            store.schema_version().unwrap(),
+            migrations::current_schema_version()
+        );
         assert_eq!(
             store
                 .installation_metadata()

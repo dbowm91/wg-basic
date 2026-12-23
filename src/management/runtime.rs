@@ -102,60 +102,77 @@ impl ManagementRuntime {
     /// installation manages no interface, which is a normal empty installation
     /// rather than a failure.
     pub fn reconcile_current(&self) -> Result<Option<ReconcileOutcome>, ManagementError> {
-        let Some(intent) = self.current_intent()? else {
+        let intents = self.all_intents()?;
+        if intents.is_empty() {
             return Ok(None);
-        };
-        let generation = intent.generation;
-        crate::operational::emit(
-            "reconcile.started",
-            crate::operational::Severity::Info,
-            "serve",
-            "reconcile",
-            "started",
-            Some(("interface", intent.desired_interface.interface.as_str())),
-            Some(generation.to_storage() as u64),
-            Some("aggregate_apply"),
-        );
-        match self.apply_intent(&intent) {
-            Ok(outcome) => {
-                crate::operational::emit(
-                    if outcome.converged {
-                        "reconcile.completed"
-                    } else {
-                        "reconcile.degraded"
-                    },
-                    if outcome.converged {
-                        crate::operational::Severity::Info
-                    } else {
-                        crate::operational::Severity::Warn
-                    },
-                    "serve",
-                    "reconcile",
-                    if outcome.converged {
-                        "converged"
-                    } else {
-                        "not_converged"
-                    },
-                    Some(("interface", intent.desired_interface.interface.as_str())),
-                    Some(outcome.applied_generation.to_storage() as u64),
-                    Some("aggregate_apply"),
-                );
-                Ok(Some(outcome))
-            }
-            Err(error) => {
-                crate::operational::emit(
-                    "reconcile.degraded",
-                    crate::operational::Severity::Warn,
-                    "serve",
-                    "reconcile",
-                    "attempt_failed",
-                    Some(("interface", intent.desired_interface.interface.as_str())),
-                    Some(generation.to_storage() as u64),
-                    Some("aggregate_apply"),
-                );
-                Err(error)
+        }
+        let mut last = None;
+        for intent in intents {
+            let generation = intent.generation;
+            crate::operational::emit(
+                "reconcile.started",
+                crate::operational::Severity::Info,
+                "serve",
+                "reconcile",
+                "started",
+                Some(("interface", intent.desired_interface.interface.as_str())),
+                Some(generation.to_storage() as u64),
+                Some("aggregate_apply"),
+            );
+            match self.apply_intent(&intent) {
+                Ok(outcome) => {
+                    crate::operational::emit(
+                        if outcome.converged {
+                            "reconcile.completed"
+                        } else {
+                            "reconcile.degraded"
+                        },
+                        if outcome.converged {
+                            crate::operational::Severity::Info
+                        } else {
+                            crate::operational::Severity::Warn
+                        },
+                        "serve",
+                        "reconcile",
+                        if outcome.converged {
+                            "converged"
+                        } else {
+                            "not_converged"
+                        },
+                        Some(("interface", intent.desired_interface.interface.as_str())),
+                        Some(outcome.applied_generation.to_storage() as u64),
+                        Some("aggregate_apply"),
+                    );
+                    last = Some(outcome);
+                }
+                Err(error) => {
+                    crate::operational::emit(
+                        "reconcile.degraded",
+                        crate::operational::Severity::Warn,
+                        "serve",
+                        "reconcile",
+                        "attempt_failed",
+                        Some(("interface", intent.desired_interface.interface.as_str())),
+                        Some(generation.to_storage() as u64),
+                        Some("aggregate_apply"),
+                    );
+                    return Err(error);
+                }
             }
         }
+        Ok(last)
+    }
+
+    fn all_intents(&self) -> Result<Vec<InstallationNetworkIntent>, ManagementError> {
+        let metadata = self.store.installation_metadata()?;
+        let persisted = self.store.load()?;
+        let product = self.store.load_product()?;
+        project_all_intents(
+            metadata.installation_id,
+            persisted.generation,
+            &persisted.state,
+            &product.state,
+        )
     }
 
     /// Applies one already-committed product mutation and reports the two
@@ -679,42 +696,56 @@ fn disposition_for(body: &InstallationNetworkApplyBody) -> AttemptDisposition {
     }
 }
 
-/// Projects a persisted snapshot into one installation intent.
-///
-/// Returns `None` for an installation that manages no interface, which is a
-/// normal empty state rather than an error.
-fn build_intent(
+fn build_intents(
     installation_id: InstallationId,
     generation: DesiredGeneration,
     state: &DesiredState,
     visibility: &ClientVisibility,
-) -> Result<Option<InstallationNetworkIntent>, ManagementError> {
+) -> Result<Vec<InstallationNetworkIntent>, ManagementError> {
     let resolved: ResolvedNetworkIntent = project(state, installation_id, visibility)
         .map_err(|error| ManagementError::Projection(error.into()))?;
 
-    let Some(desired) = resolved.interfaces.into_iter().next() else {
-        return Ok(None);
-    };
-    let interface_id = match state.interfaces.first() {
-        Some(interface) => interface.id,
-        None => return Ok(None),
-    };
-    let owner_tag = OwnerTag::new(installation_id, interface_id);
-    if desired.owner_tag != owner_tag {
-        // The projection derives the tag; a mismatch would mean durable state
-        // and projection disagree, which must not reach netd.
+    if resolved.interfaces.is_empty() {
+        return Ok(Vec::new());
+    }
+    if state.interfaces.len() != resolved.interfaces.len() {
         return Err(ManagementError::Projection(
             ProjectionFailure::OwnerTagMismatch,
         ));
     }
 
-    Ok(Some(InstallationNetworkIntent::new(
-        installation_id,
-        generation,
-        interface_id,
-        desired,
-        resolved.network_policy,
-    )))
+    let policy_anchor = state
+        .network_policy
+        .as_ref()
+        .map(|policy| policy.wireguard_interface.clone());
+
+    let mut intents = Vec::with_capacity(resolved.interfaces.len());
+    for (desired, interface) in resolved.interfaces.into_iter().zip(state.interfaces.iter()) {
+        let owner_tag = OwnerTag::new(installation_id, interface.id);
+        if desired.owner_tag != owner_tag {
+            return Err(ManagementError::Projection(
+                ProjectionFailure::OwnerTagMismatch,
+            ));
+        }
+        let present = desired.lifecycle == crate::domain::LinkLifecycle::Present;
+        let network_policy = policy_anchor
+            .as_ref()
+            .filter(|anchor| **anchor == desired.interface && present)
+            .and(resolved.network_policy.clone());
+        let manage_firewall = network_policy.is_some()
+            || policy_anchor
+                .as_ref()
+                .is_some_and(|anchor| *anchor == desired.interface && !present);
+        intents.push(InstallationNetworkIntent::new(
+            installation_id,
+            generation,
+            interface.id,
+            desired,
+            network_policy,
+            manage_firewall,
+        ));
+    }
+    Ok(intents)
 }
 
 /// Projects a coherent read-only state snapshot into the exact typed intent
@@ -726,9 +757,22 @@ pub fn project_diagnostic_intent(
     state: &DesiredState,
     product: &ProductState,
 ) -> Result<Option<InstallationNetworkIntent>, ManagementError> {
+    Ok(
+        project_all_intents(installation_id, generation, state, product)?
+            .into_iter()
+            .next(),
+    )
+}
+
+fn project_all_intents(
+    installation_id: InstallationId,
+    generation: DesiredGeneration,
+    state: &DesiredState,
+    product: &ProductState,
+) -> Result<Vec<InstallationNetworkIntent>, ManagementError> {
     let visibility = ClientVisibility::from_product(state, product);
     let mut effective = state.clone();
-    if let Some(interface) = effective.interfaces.first_mut() {
+    for interface in &mut effective.interfaces {
         if product
             .network_operational_enabled
             .get(&interface.id)
@@ -742,10 +786,9 @@ pub fn project_diagnostic_intent(
             for route in &mut interface.routes {
                 route.presence = crate::domain::ResourcePresence::Absent;
             }
-            effective.network_policy = None;
         }
     }
-    build_intent(installation_id, generation, &effective, &visibility)
+    build_intents(installation_id, generation, &effective, &visibility)
 }
 
 /// Opens the store, initializing it when it does not exist yet.
@@ -770,17 +813,16 @@ mod tests {
     #[test]
     fn intent_projection_requires_a_usable_installation_state() {
         let empty = DesiredState::default();
-        let intent = build_intent(
+        let intent = build_intents(
             InstallationId::new(),
             DesiredGeneration::new(1).unwrap(),
             &empty,
             &ClientVisibility::all_enabled(),
-        );
-        assert!(
-            intent.is_ok(),
-            "an installation with no interfaces projects to no intent, not an error"
-        );
-        assert_eq!(intent.unwrap(), None);
+        )
+        .unwrap()
+        .into_iter()
+        .next();
+        assert_eq!(intent, None);
     }
 
     #[test]
@@ -791,13 +833,15 @@ mod tests {
         let interface_id = InterfaceId::new();
         let snapshot = sample_state(interface_id);
         let generation = DesiredGeneration::new(7).unwrap();
-        let intent = build_intent(
+        let intent = build_intents(
             installation,
             generation,
             &snapshot,
             &ClientVisibility::all_enabled(),
         )
         .expect("valid snapshot projects")
+        .into_iter()
+        .next()
         .expect("one interface yields one intent");
 
         assert_eq!(intent.installation_id, installation);
@@ -815,6 +859,8 @@ mod tests {
             interfaces: vec![crate::domain::DesiredInterface {
                 id: interface_id,
                 name: "wg0".parse().unwrap(),
+                dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
+                amnezia_profile: None,
                 ownership: crate::domain::OwnershipDeclaration::Managed,
                 lifecycle: crate::domain::LinkLifecycle::Present,
                 admin_up: Some(true),
@@ -850,6 +896,7 @@ mod tests {
                     assigned_address: address,
                     assigned_ipv6_address: None,
                     route_policy: Default::default(),
+                    dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
                 }],
             }],
             client_routes: Default::default(),

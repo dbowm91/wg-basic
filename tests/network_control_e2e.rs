@@ -891,6 +891,8 @@ fn three_namespace_wireguard_forwarding_nat_restart_and_preservation() {
         admin_up: None,
         link_mtu: None,
         owner_tag: server_owner.clone(),
+        dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
+        amnezia_profile: None,
         wireguard: None,
         addresses: vec![
             DesiredAddress {

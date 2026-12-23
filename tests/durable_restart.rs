@@ -426,6 +426,8 @@ fn desired_state(interface_id: InterfaceId) -> DesiredState {
         interfaces: vec![DesiredInterface {
             id: interface_id,
             name: "wg-restart".parse().unwrap(),
+            dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
+            amnezia_profile: None,
             ownership: OwnershipDeclaration::Managed,
             lifecycle: LinkLifecycle::Present,
             admin_up: Some(true),
@@ -453,6 +455,7 @@ fn desired_state(interface_id: InterfaceId) -> DesiredState {
                 assigned_address: address,
                 assigned_ipv6_address: None,
                 route_policy: Default::default(),
+                dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
             }],
         }],
         client_routes: Default::default(),
@@ -476,6 +479,7 @@ fn desired_state_with_policy(interface_id: InterfaceId) -> DesiredState {
         source_prefixes: vec![NetworkPrefix::new("10.55.0.0/24".parse().unwrap())],
         destination_prefixes: Vec::new(),
         masquerade: true,
+        tunnel_ingress: Vec::new(),
     });
     state
 }

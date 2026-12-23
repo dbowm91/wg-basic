@@ -293,7 +293,14 @@ fn intent(
     desired: DesiredManagedInterface,
     policy: Option<DesiredNetworkPolicy>,
 ) -> InstallationNetworkIntent {
-    InstallationNetworkIntent::new(installation, generation, interface_id, desired, policy)
+    InstallationNetworkIntent::new(
+        installation,
+        generation,
+        interface_id,
+        desired,
+        policy,
+        true,
+    )
 }
 
 fn apply_interface(

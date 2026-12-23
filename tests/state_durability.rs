@@ -65,6 +65,8 @@ fn desired_state(interface_id: InterfaceId) -> DesiredState {
         interfaces: vec![DesiredInterface {
             id: interface_id,
             name: "wg-durable".parse().unwrap(),
+            dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
+            amnezia_profile: None,
             ownership: OwnershipDeclaration::Managed,
             lifecycle: LinkLifecycle::Present,
             admin_up: Some(true),
@@ -92,6 +94,7 @@ fn desired_state(interface_id: InterfaceId) -> DesiredState {
                 assigned_address: address,
                 assigned_ipv6_address: None,
                 route_policy: Default::default(),
+                dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
             }],
         }],
         client_routes: Default::default(),

@@ -35,6 +35,13 @@ pub struct ClientConfigMaterial {
 pub struct SecretArtifact(String);
 
 impl SecretArtifact {
+    pub(crate) fn from_bounded_string(
+        value: String,
+        max_bytes: usize,
+    ) -> Result<Self, ArtifactError> {
+        Self::new(value, max_bytes)
+    }
+
     fn new(mut value: String, max_bytes: usize) -> Result<Self, ArtifactError> {
         if value.len() > max_bytes {
             value.zeroize();
@@ -94,7 +101,7 @@ pub fn render_config(material: &ClientConfigMaterial) -> Result<SecretArtifact, 
     render_full_config(material, private_key)
 }
 
-fn render_full_config(
+pub(crate) fn render_full_config(
     material: &ClientConfigMaterial,
     private_key: &PrivateKey,
 ) -> Result<SecretArtifact, ArtifactError> {
@@ -152,7 +159,7 @@ fn render_full_config(
     SecretArtifact::new(output, MAX_CLIENT_CONFIG_BYTES)
 }
 
-fn render_config_template(
+pub(crate) fn render_config_template(
     material: &ClientConfigMaterial,
 ) -> Result<SecretArtifact, ArtifactError> {
     if material.allowed_ips.is_empty() {
