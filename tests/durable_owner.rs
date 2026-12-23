@@ -250,6 +250,8 @@ fn present_desired(owner_tag: OwnerTag, private_key: PrivateKey) -> DesiredManag
         admin_up: Some(true),
         link_mtu: None,
         owner_tag,
+        dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
+        amnezia_profile: None,
         wireguard: Some(DesiredWireGuardConfiguration {
             private_key,
             listen_port: 51999,
@@ -277,6 +279,8 @@ fn absent_desired(owner_tag: OwnerTag) -> DesiredManagedInterface {
         admin_up: None,
         link_mtu: None,
         owner_tag,
+        dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
+        amnezia_profile: None,
         wireguard: None,
         addresses: vec![DesiredAddress {
             address: "10.44.0.1/24".parse().unwrap(),
@@ -573,6 +577,7 @@ fn the_owned_nftables_table_marker_binds_to_the_installation() {
                 source_prefixes: vec![NetworkPrefix::new("10.44.0.0/24".parse().unwrap())],
                 destination_prefixes: Vec::new(),
                 nat: NatMode::Disabled,
+                tunnel_ingress: Vec::new(),
             }),
         ),
         705,
@@ -649,6 +654,7 @@ fn a_foreign_installation_table_marker_is_a_conflict() {
                     source_prefixes: vec![NetworkPrefix::new("10.44.0.0/24".parse().unwrap())],
                     destination_prefixes: Vec::new(),
                     nat: NatMode::Disabled,
+                    tunnel_ingress: Vec::new(),
                 }),
             ),
         },
@@ -711,6 +717,7 @@ fn equal_generation_reapply_is_idempotent_and_lower_generation_is_rejected() {
                 source_prefixes: vec![NetworkPrefix::new("10.44.0.0/24".parse().unwrap())],
                 destination_prefixes: Vec::new(),
                 nat: NatMode::Disabled,
+                tunnel_ingress: Vec::new(),
             }),
         )
     };
@@ -802,6 +809,7 @@ fn the_disable_aggregate_path_removes_firewall_before_the_interface() {
                 source_prefixes: vec![NetworkPrefix::new("10.44.0.0/24".parse().unwrap())],
                 destination_prefixes: Vec::new(),
                 nat: NatMode::Disabled,
+                tunnel_ingress: Vec::new(),
             }),
         ),
         711,

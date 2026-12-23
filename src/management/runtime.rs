@@ -732,10 +732,19 @@ fn build_intents(
             .as_ref()
             .filter(|anchor| **anchor == desired.interface && present)
             .and(resolved.network_policy.clone());
-        let manage_firewall = network_policy.is_some()
-            || policy_anchor
+        // Present intents manage firewall only on the gateway anchor. Teardown
+        // must still run firewall removal when the policy was cleared in the same
+        // generation (policy_anchor is then absent from desired state).
+        let manage_firewall = if present {
+            network_policy.is_some()
+        } else {
+            policy_anchor
                 .as_ref()
-                .is_some_and(|anchor| *anchor == desired.interface && !present);
+                .is_some_and(|anchor| *anchor == desired.interface)
+                || policy_anchor.is_none()
+                    && desired.dataplane_protocol == crate::domain::DataplaneProtocol::WireGuard
+                    && state.network_policy.is_none()
+        };
         intents.push(InstallationNetworkIntent::new(
             installation_id,
             generation,
@@ -850,6 +859,48 @@ mod tests {
         assert_eq!(intent.owner_tag(), intent.desired_interface.owner_tag);
         assert!(intent.validate().is_ok());
         assert!(intent.is_present());
+    }
+
+    #[test]
+    fn disabling_the_gateway_still_tears_down_firewall_when_policy_is_cleared() {
+        let installation = InstallationId::new();
+        let interface_id = InterfaceId::new();
+        let mut snapshot = sample_state(interface_id);
+        snapshot.network_policy = Some(crate::domain::DesiredNetworkPolicy {
+            wireguard_interface: "wg0".parse().unwrap(),
+            mode: crate::domain::NetworkPolicyMode::Gateway,
+            ipv4_forwarding_required: true,
+            ipv6_forwarding_required: false,
+            egress_interface: "eth0".parse().unwrap(),
+            source_prefixes: vec![crate::domain::NetworkPrefix::new(
+                "10.8.0.0/24".parse().unwrap(),
+            )],
+            destination_prefixes: Vec::new(),
+            masquerade: true,
+            tunnel_ingress: Vec::new(),
+        });
+        let iface = &mut snapshot.interfaces[0];
+        iface.lifecycle = crate::domain::LinkLifecycle::Absent;
+        iface.admin_up = None;
+        snapshot.network_policy = None;
+
+        let intent = build_intents(
+            installation,
+            DesiredGeneration::new(2).unwrap(),
+            &snapshot,
+            &ClientVisibility::all_enabled(),
+        )
+        .expect("valid snapshot projects")
+        .into_iter()
+        .next()
+        .expect("one interface yields one intent");
+
+        assert!(
+            intent.manage_firewall,
+            "firewall removal must run before link teardown when policy was dropped with the disable"
+        );
+        assert!(!intent.is_present());
+        assert!(intent.network_policy.is_none());
     }
 
     fn sample_state(interface_id: InterfaceId) -> DesiredState {

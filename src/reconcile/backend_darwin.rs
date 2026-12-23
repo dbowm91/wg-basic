@@ -453,8 +453,9 @@ impl DarwinNetworkBackend {
             }
             Mutation::DeleteLink => self.delete_managed_tunnel(interface),
             Mutation::SetLinkMtu(_) => Err(ReconcileError::BackendFailure),
-            Mutation::CreateAmneziaWireGuardLink { .. }
-            | Mutation::ConfigureAmneziaProfile(_) => Err(ReconcileError::BackendFailure),
+            Mutation::CreateAmneziaWireGuardLink { .. } | Mutation::ConfigureAmneziaProfile(_) => {
+                Err(ReconcileError::BackendFailure)
+            }
         }
     }
 

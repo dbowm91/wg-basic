@@ -334,6 +334,8 @@ fn managed_interface(
         admin_up: Some(true),
         link_mtu: None,
         owner_tag,
+        dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
+        amnezia_profile: None,
         wireguard: Some(DesiredWireGuardConfiguration {
             private_key: PrivateKey::new(private_key).unwrap(),
             listen_port,
@@ -357,6 +359,7 @@ fn policy(nat: NatMode) -> DesiredNetworkPolicy {
         source_prefixes: vec!["10.8.0.0/24".parse::<NetworkPrefix>().unwrap()],
         destination_prefixes: Vec::new(),
         nat,
+        tunnel_ingress: Vec::new(),
     }
 }
 
