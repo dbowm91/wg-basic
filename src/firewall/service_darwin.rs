@@ -824,6 +824,7 @@ mod tests {
             source_prefixes: vec!["10.0.0.0/24".parse::<NetworkPrefix>().unwrap()],
             destination_prefixes: Vec::new(),
             nat: super::super::policy::NatMode::Disabled,
+            tunnel_ingress: Vec::new(),
         }
     }
 
@@ -836,6 +837,7 @@ mod tests {
             source_prefixes: vec!["10.0.0.0/24".parse::<NetworkPrefix>().unwrap()],
             destination_prefixes: vec!["192.168.9.0/24".parse::<NetworkPrefix>().unwrap()],
             nat: super::super::policy::NatMode::Disabled,
+            tunnel_ingress: Vec::new(),
         }
     }
 
@@ -859,6 +861,7 @@ mod tests {
             source_prefixes: vec!["10.77.0.0/24".parse::<NetworkPrefix>().unwrap()],
             destination_prefixes: Vec::new(),
             nat: super::super::policy::NatMode::Masquerade,
+            tunnel_ingress: Vec::new(),
         }
     }
 
