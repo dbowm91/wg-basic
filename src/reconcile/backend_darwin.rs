@@ -535,11 +535,43 @@ impl DarwinNetworkBackend {
                 let stale = runtime
                     .interface_name()
                     .ok_or(ReconcileError::BackendFailure)?;
-                registry
-                    .remove(&stale)
-                    .map_err(|_| ReconcileError::BackendFailure)
+                // A stale claim still names a helper and a kernel device. Stop
+                // the supervised helper first and drop the receipt only after
+                // the device is observed gone: removing the receipt while the
+                // device still exists would lose the only proof that it is
+                // ours.
+                self.stop_supervised(stale.as_str());
+                self.wait_for_teardown(registry, &stale, &runtime.utun_name)
             }
         }
+    }
+
+    /// Waits boundedly for a stopped helper's kernel device to disappear,
+    /// then drops the ownership receipt and retained desired state.
+    ///
+    /// An unreadable inventory is not an absent device: keep waiting rather
+    /// than concluding that the device is gone and dropping a receipt for a
+    /// device that is still there.
+    fn wait_for_teardown(
+        &self,
+        registry: &RuntimeRegistry,
+        interface: &InterfaceName,
+        utun_name: &str,
+    ) -> Result<(), ReconcileError> {
+        let deadline = std::time::Instant::now() + DEVICE_TEARDOWN_TIMEOUT;
+        while std::time::Instant::now() < deadline {
+            if let Ok(names) = crate::wireguard::darwin_backend::observe_utun_interfaces() {
+                if !names.iter().any(|name| name == utun_name) {
+                    registry
+                        .remove(interface)
+                        .map_err(|_| ReconcileError::BackendFailure)?;
+                    self.forget(interface.as_str());
+                    return Ok(());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err(ReconcileError::BackendFailure)
     }
 
     /// Removes the managed tunnel: stop the helper, wait for the kernel
@@ -558,31 +590,8 @@ impl DarwinNetworkBackend {
             self.forget(interface.as_str());
             return Ok(());
         }
-        {
-            let mut supervisor = self
-                .supervision
-                .helpers
-                .lock()
-                .map_err(|_| ReconcileError::BackendFailure)?;
-            supervisor.remove(interface.as_str());
-        }
-        let deadline = std::time::Instant::now() + DEVICE_TEARDOWN_TIMEOUT;
-        while std::time::Instant::now() < deadline {
-            // An unreadable inventory is not an absent device: keep waiting
-            // rather than concluding that the device is gone and dropping a
-            // receipt for a device that is still there.
-            if let Ok(names) = crate::wireguard::darwin_backend::observe_utun_interfaces() {
-                if !names.contains(&runtime.utun_name) {
-                    registry
-                        .remove(interface)
-                        .map_err(|_| ReconcileError::BackendFailure)?;
-                    self.forget(interface.as_str());
-                    return Ok(());
-                }
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Err(ReconcileError::BackendFailure)
+        self.stop_supervised(interface.as_str());
+        self.wait_for_teardown(registry, interface, &runtime.utun_name)
     }
 
     /// Forgets the retained desired state of one logical interface.
@@ -715,14 +724,6 @@ pub fn installed_helper_identity_at(
         path: PathBuf::from(crate::launchd::HELPER_PATH),
         sha256: receipt.helper_sha256,
     })
-}
-
-/// The desired managed interface shape the Darwin backend supports.
-///
-/// Darwin supports exactly the host-only shape: one managed tunnel with
-/// addresses and routes on that tunnel, and no forwarding or NAT.
-pub fn supports(desired: &DesiredManagedInterface) -> bool {
-    desired.lifecycle == crate::reconcile::model::LinkLifecycle::Present
 }
 
 #[cfg(test)]

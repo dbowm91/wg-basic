@@ -36,6 +36,12 @@ pub struct ReconcileOutcome {
     pub disposition: AttemptDisposition,
 }
 
+/// Result of one interface attempt before generation-wide evidence is written.
+struct IntentAttempt {
+    disposition: Option<AttemptDisposition>,
+    error: Option<ManagementError>,
+}
+
 /// How many times a transient failure is retried, and how long to wait.
 const MAX_TRANSIENT_RETRIES: u32 = 3;
 const TRANSIENT_BACKOFF: Duration = Duration::from_millis(250);
@@ -80,15 +86,15 @@ impl ManagementRuntime {
         &self.store
     }
 
-    /// Projects the current durable state into the intent netd expects.
-    pub fn current_intent(&self) -> Result<Option<InstallationNetworkIntent>, ManagementError> {
+    /// Projects the current durable state into every interface intent netd expects.
+    pub fn current_intents(&self) -> Result<Vec<InstallationNetworkIntent>, ManagementError> {
         let metadata = self.store.installation_metadata()?;
         let persisted = self.store.load()?;
         // A disabled managed client's peer must be absent from the intent the
         // kernel is asked to hold, so the product snapshot is read here rather
         // than projected from desired state alone.
         let product = self.store.load_product()?;
-        project_diagnostic_intent(
+        project_diagnostic_intents(
             metadata.installation_id,
             persisted.generation,
             &persisted.state,
@@ -100,14 +106,17 @@ impl ManagementRuntime {
     ///
     /// Used by startup and by reconcile-on-write. Returns `None` when the
     /// installation manages no interface, which is a normal empty installation
-    /// rather than a failure.
+    /// rather than a failure. Convergence is generation-wide: every managed
+    /// interface must converge before the generation is recorded converged.
     pub fn reconcile_current(&self) -> Result<Option<ReconcileOutcome>, ManagementError> {
         let intents = self.all_intents()?;
-        if intents.is_empty() {
+        let Some(first) = intents.first() else {
             return Ok(None);
-        }
-        let mut last = None;
-        for intent in intents {
+        };
+        let generation = first.generation;
+        self.store.record_attempt_start(generation)?;
+        let mut aggregate_disposition: Option<AttemptDisposition> = None;
+        for intent in &intents {
             let generation = intent.generation;
             crate::operational::emit(
                 "reconcile.started",
@@ -119,48 +128,73 @@ impl ManagementRuntime {
                 Some(generation.to_storage() as u64),
                 Some("aggregate_apply"),
             );
-            match self.apply_intent(&intent) {
-                Ok(outcome) => {
-                    crate::operational::emit(
-                        if outcome.converged {
-                            "reconcile.completed"
-                        } else {
-                            "reconcile.degraded"
-                        },
-                        if outcome.converged {
-                            crate::operational::Severity::Info
-                        } else {
-                            crate::operational::Severity::Warn
-                        },
-                        "serve",
-                        "reconcile",
-                        if outcome.converged {
-                            "converged"
-                        } else {
-                            "not_converged"
-                        },
-                        Some(("interface", intent.desired_interface.interface.as_str())),
-                        Some(outcome.applied_generation.to_storage() as u64),
-                        Some("aggregate_apply"),
-                    );
-                    last = Some(outcome);
-                }
-                Err(error) => {
-                    crate::operational::emit(
-                        "reconcile.degraded",
-                        crate::operational::Severity::Warn,
-                        "serve",
-                        "reconcile",
-                        "attempt_failed",
-                        Some(("interface", intent.desired_interface.interface.as_str())),
-                        Some(generation.to_storage() as u64),
-                        Some("aggregate_apply"),
-                    );
-                    return Err(error);
+            let attempt = self.attempt_intent(intent)?;
+            if let Some(disposition) = attempt.disposition {
+                if disposition != AttemptDisposition::Converged && aggregate_disposition.is_none() {
+                    aggregate_disposition = Some(disposition);
                 }
             }
+            if let Some(error) = attempt.error {
+                if let Some(disposition) = aggregate_disposition {
+                    self.store.record_attempt_result(generation, &disposition)?;
+                }
+                crate::operational::emit(
+                    "reconcile.degraded",
+                    crate::operational::Severity::Warn,
+                    "serve",
+                    "reconcile",
+                    "attempt_failed",
+                    Some(("interface", intent.desired_interface.interface.as_str())),
+                    Some(generation.to_storage() as u64),
+                    Some("aggregate_apply"),
+                );
+                return Err(error);
+            }
+            let converged = attempt.disposition == Some(AttemptDisposition::Converged);
+            crate::operational::emit(
+                if converged {
+                    "reconcile.completed"
+                } else {
+                    "reconcile.degraded"
+                },
+                if converged {
+                    crate::operational::Severity::Info
+                } else {
+                    crate::operational::Severity::Warn
+                },
+                "serve",
+                "reconcile",
+                if converged {
+                    "converged"
+                } else {
+                    "not_converged"
+                },
+                Some(("interface", intent.desired_interface.interface.as_str())),
+                Some(generation.to_storage() as u64),
+                Some("aggregate_apply"),
+            );
         }
-        Ok(last)
+        let (converged, disposition, still_current) = match aggregate_disposition {
+            None => (
+                true,
+                AttemptDisposition::Converged,
+                self.store.record_converged_if_current(generation)?,
+            ),
+            Some(disposition) => {
+                self.store.record_attempt_result(generation, &disposition)?;
+                (
+                    false,
+                    disposition,
+                    self.store.current_generation()? == generation,
+                )
+            }
+        };
+        Ok(Some(ReconcileOutcome {
+            applied_generation: generation,
+            still_current,
+            converged,
+            disposition,
+        }))
     }
 
     fn all_intents(&self) -> Result<Vec<InstallationNetworkIntent>, ManagementError> {
@@ -233,87 +267,118 @@ impl ManagementRuntime {
         Ok((receipt, committed))
     }
 
-    /// Applies one generation with bounded retry on transient failures.
-    pub fn apply_intent(
+    /// Applies one interface intent with bounded retry on transient failures.
+    ///
+    /// Evidence is generation-wide and is written by the caller; this keeps
+    /// one interface's success from marking a multi-interface generation
+    /// converged before the remaining interfaces have been attempted.
+    fn attempt_intent(
         &self,
         intent: &InstallationNetworkIntent,
-    ) -> Result<ReconcileOutcome, ManagementError> {
+    ) -> Result<IntentAttempt, ManagementError> {
         let generation = intent.generation;
-
-        self.store.record_attempt_start(generation)?;
-
         let mut attempt = 0u32;
         loop {
             match self.submit(intent) {
                 Ok(body) => {
                     let disposition = disposition_for(&body);
-                    self.store.record_attempt_result(generation, &disposition)?;
-                    // A late receipt for an older generation must never mark a
-                    // newer desired state converged.
-                    let still_current = self.store.record_converged_if_current(generation)?;
-                    let converged = disposition == AttemptDisposition::Converged;
-                    if !converged
-                        && still_current
-                        && disposition == AttemptDisposition::PartialFailure
-                    {
-                        // A partial apply is expected to converge on a fresh retry.
+                    if disposition == AttemptDisposition::PartialFailure {
+                        // A partial apply is expected to converge on a fresh
+                        // retry while the desired generation is still current.
+                        let still_current = self.store.current_generation()? == generation;
                         attempt += 1;
-                        if attempt < MAX_TRANSIENT_RETRIES {
+                        if still_current && attempt < MAX_TRANSIENT_RETRIES {
                             thread::sleep(TRANSIENT_BACKOFF);
                             continue;
                         }
                     }
-                    return Ok(ReconcileOutcome {
-                        applied_generation: generation,
-                        still_current,
-                        converged,
-                        disposition,
+                    return Ok(IntentAttempt {
+                        disposition: Some(disposition),
+                        error: None,
                     });
                 }
                 Err(ManagementError::BackendUnavailable) => {
-                    self.store.record_attempt_result(
-                        generation,
-                        &AttemptDisposition::BackendUnavailable,
-                    )?;
                     attempt += 1;
                     if attempt >= MAX_TRANSIENT_RETRIES {
-                        return Err(ManagementError::BackendUnavailable);
+                        return Ok(IntentAttempt {
+                            disposition: Some(AttemptDisposition::BackendUnavailable),
+                            error: Some(ManagementError::BackendUnavailable),
+                        });
                     }
                     thread::sleep(TRANSIENT_BACKOFF);
                 }
                 Err(ManagementError::PartialFailure) => {
                     // netd reported that one layer changed and another failed.
                     // Re-observing on a fresh attempt is expected to converge.
-                    self.store
-                        .record_attempt_result(generation, &AttemptDisposition::PartialFailure)?;
                     attempt += 1;
                     if attempt >= MAX_TRANSIENT_RETRIES {
-                        return Err(ManagementError::PartialFailure);
+                        return Ok(IntentAttempt {
+                            disposition: Some(AttemptDisposition::PartialFailure),
+                            error: Some(ManagementError::PartialFailure),
+                        });
                     }
                     thread::sleep(TRANSIENT_BACKOFF);
                 }
                 Err(ManagementError::Conflict) => {
                     // Ownership and state conflicts need an operator or a state
                     // change; retrying cannot help and desired state is preserved.
-                    self.store
-                        .record_attempt_result(generation, &AttemptDisposition::StateConflict)?;
-                    return Err(ManagementError::Conflict);
+                    return Ok(IntentAttempt {
+                        disposition: Some(AttemptDisposition::StateConflict),
+                        error: Some(ManagementError::Conflict),
+                    });
                 }
                 Err(ManagementError::Unauthorized) => {
-                    self.store
-                        .record_attempt_result(generation, &AttemptDisposition::Unauthorized)?;
-                    return Err(ManagementError::Unauthorized);
+                    return Ok(IntentAttempt {
+                        disposition: Some(AttemptDisposition::Unauthorized),
+                        error: Some(ManagementError::Unauthorized),
+                    });
                 }
                 Err(ManagementError::Rejected | ManagementError::UnexpectedResponse) => {
                     // Unsupported backend, invalid input, a kernel rejection, or
                     // a malformed reply. None of these improve by resubmitting.
-                    self.store
-                        .record_attempt_result(generation, &AttemptDisposition::Rejected)?;
-                    return Err(ManagementError::Rejected);
+                    return Ok(IntentAttempt {
+                        disposition: Some(AttemptDisposition::Rejected),
+                        error: Some(ManagementError::Rejected),
+                    });
                 }
                 Err(other) => return Err(other),
             }
         }
+    }
+
+    /// Applies one interface intent and records its single-interface evidence.
+    ///
+    /// Multi-interface reconciliation uses [`Self::reconcile_current`], which
+    /// aggregates every interface before writing generation-wide evidence.
+    pub fn apply_intent(
+        &self,
+        intent: &InstallationNetworkIntent,
+    ) -> Result<ReconcileOutcome, ManagementError> {
+        let generation = intent.generation;
+        self.store.record_attempt_start(generation)?;
+        let attempt = self.attempt_intent(intent)?;
+        if let Some(error) = attempt.error {
+            if let Some(disposition) = attempt.disposition {
+                self.store.record_attempt_result(generation, &disposition)?;
+            }
+            return Err(error);
+        }
+        let disposition = attempt.disposition.unwrap_or(AttemptDisposition::Converged);
+        let converged = disposition == AttemptDisposition::Converged;
+        let still_current = if converged {
+            // A late receipt for an older generation must never mark a newer
+            // desired state converged.
+            self.store.record_converged_if_current(generation)?
+        } else {
+            self.store.record_attempt_result(generation, &disposition)?;
+            self.store.current_generation()? == generation
+        };
+        Ok(ReconcileOutcome {
+            applied_generation: generation,
+            still_current,
+            converged,
+            disposition,
+        })
     }
 
     fn submit(
@@ -758,8 +823,10 @@ fn build_intents(
 }
 
 /// Projects a coherent read-only state snapshot into the exact typed intent
-/// sent to netd. Doctor uses this to request a plan without opening the
-/// migrating management store or applying anything.
+/// sent to netd for the first managed interface.
+///
+/// Kept for single-interface callers; multi-interface diagnostics use
+/// [`project_diagnostic_intents`].
 pub fn project_diagnostic_intent(
     installation_id: InstallationId,
     generation: DesiredGeneration,
@@ -767,10 +834,22 @@ pub fn project_diagnostic_intent(
     product: &ProductState,
 ) -> Result<Option<InstallationNetworkIntent>, ManagementError> {
     Ok(
-        project_all_intents(installation_id, generation, state, product)?
+        project_diagnostic_intents(installation_id, generation, state, product)?
             .into_iter()
             .next(),
     )
+}
+
+/// Projects every managed interface into the exact typed intents sent to netd.
+/// Doctor and purge use this to plan without opening the migrating management
+/// store or applying anything.
+pub fn project_diagnostic_intents(
+    installation_id: InstallationId,
+    generation: DesiredGeneration,
+    state: &DesiredState,
+    product: &ProductState,
+) -> Result<Vec<InstallationNetworkIntent>, ManagementError> {
+    project_all_intents(installation_id, generation, state, product)
 }
 
 fn project_all_intents(
@@ -1060,5 +1139,241 @@ mod tests {
         assert!(down.refusal.is_none());
         assert!(down.gateway.is_none());
         assert_eq!(down.ipv4_forwarding, ForwardingObservation::NotObserved);
+    }
+
+    #[cfg(unix)]
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl TempDir {
+        fn new() -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "wg-basic-runtime-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir(&path).unwrap();
+            crate::state::privacy::restrict_directory(&path).unwrap();
+            Self { path }
+        }
+
+        fn db(&self) -> PathBuf {
+            self.path.join("state.db")
+        }
+
+        fn socket(&self) -> PathBuf {
+            self.path.join("netd.sock")
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[cfg(unix)]
+    fn two_interface_state(first_id: InterfaceId, second_id: InterfaceId) -> DesiredState {
+        let mut state = sample_state(first_id);
+        let mut second = sample_state(second_id);
+        let interface = &mut second.interfaces[0];
+        interface.name = "wg1".parse().unwrap();
+        interface.listen_port = Some(51821);
+        interface.tunnel_prefixes = vec![crate::domain::NetworkPrefix::new(
+            "10.9.0.0/24".parse().unwrap(),
+        )];
+        interface.addresses[0].address = "10.9.0.1/24".parse().unwrap();
+        interface.peers.clear();
+        interface.clients.clear();
+        state.interfaces.push(second.interfaces.remove(0));
+        state
+    }
+
+    #[cfg(unix)]
+    fn start_fake_netd(
+        socket: &Path,
+        statuses: Vec<AggregateStatus>,
+    ) -> thread::JoinHandle<Vec<String>> {
+        use std::os::unix::net::UnixListener;
+        let listener = UnixListener::bind(socket).expect("bind fake netd socket");
+        thread::spawn(move || {
+            let mut seen = Vec::new();
+            for status in statuses {
+                let (mut stream, _) = listener.accept().expect("accept request");
+                let payload = crate::protocol::read_frame(&mut stream).expect("read request");
+                let request: crate::protocol::RequestEnvelope =
+                    serde_json::from_slice(&payload).expect("decode request");
+                let request_id = request.request_id;
+                let intent = match request.operation {
+                    RequestOperation::ApplyInstallationNetworkIntent { intent } => intent,
+                    other => panic!("unexpected protocol operation: {other:?}"),
+                };
+                let interface = intent.desired_interface.interface.clone();
+                seen.push(interface.as_str().to_owned());
+                let body = InstallationNetworkApplyBody {
+                    installation_id: intent.installation_id,
+                    generation: intent.generation,
+                    status,
+                    interface: crate::reconcile::ApplyReceipt {
+                        interface: interface.clone(),
+                        status: crate::reconcile::ApplyStatus::NoChange,
+                        planned_actions: Vec::new(),
+                        completed_actions: 0,
+                        failed_action: None,
+                        failure: None,
+                        observed_after: None,
+                    },
+                    firewall: crate::firewall::FirewallApplyReceipt {
+                        wireguard_interface: interface,
+                        status: crate::reconcile::ApplyStatus::NoChange,
+                        actions: Vec::new(),
+                        forwarding_changed: false,
+                        table_changed: false,
+                        failure: None,
+                        warnings: Vec::new(),
+                    },
+                    failed_layer: None,
+                    observed_after: true,
+                };
+                let response = crate::protocol::ResponseEnvelope {
+                    protocol_version: crate::protocol::PROTOCOL_VERSION,
+                    request_id,
+                    result: Ok(ResponseBody::InstallationNetworkApplied(body)),
+                };
+                let encoded = serde_json::to_vec(&response).expect("encode response");
+                crate::protocol::write_frame(&mut stream, &encoded).expect("write response");
+            }
+            seen
+        })
+    }
+
+    #[cfg(unix)]
+    fn prepared_runtime(
+        temp: &TempDir,
+        state: DesiredState,
+    ) -> (ManagementRuntime, DesiredGeneration) {
+        let store = StateStore::initialize(temp.db()).unwrap();
+        store
+            .mutate(crate::state::INITIAL_DESIRED_GENERATION, |_| Ok(state))
+            .unwrap();
+        drop(store);
+        let runtime = ManagementRuntime::open(&temp.db(), temp.socket()).unwrap();
+        let generation = runtime.store().current_generation().unwrap();
+        (runtime, generation)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_converged_apply_is_not_recorded_as_converged() {
+        let temp = TempDir::new();
+        let state = sample_state(InterfaceId::new());
+        let (runtime, generation) = prepared_runtime(&temp, state);
+        let server = start_fake_netd(&temp.socket(), vec![AggregateStatus::VerificationFailed]);
+        let intent = runtime
+            .current_intents()
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("one interface projects one intent");
+
+        let outcome = runtime.apply_intent(&intent).unwrap();
+        assert_eq!(server.join().unwrap(), vec!["wg0".to_owned()]);
+        assert!(!outcome.converged);
+        assert_eq!(outcome.disposition, AttemptDisposition::VerificationFailed);
+        assert!(outcome.still_current);
+        let convergence = runtime.store().convergence().unwrap();
+        assert_eq!(convergence.last_converged_generation, None);
+        assert_eq!(convergence.last_attempted_generation, Some(generation));
+        assert_eq!(
+            convergence.last_outcome.as_deref(),
+            Some("verification_failed")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_interface_reconciliation_keeps_the_failed_overall_disposition() {
+        let temp = TempDir::new();
+        let state = two_interface_state(InterfaceId::new(), InterfaceId::new());
+        let (runtime, generation) = prepared_runtime(&temp, state);
+        let server = start_fake_netd(
+            &temp.socket(),
+            vec![
+                AggregateStatus::VerificationFailed,
+                AggregateStatus::Applied,
+            ],
+        );
+
+        let outcome = runtime
+            .reconcile_current()
+            .unwrap()
+            .expect("two interfaces reconcile");
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["wg0".to_owned(), "wg1".to_owned()],
+            "every managed interface must be attempted"
+        );
+        assert!(!outcome.converged);
+        assert_eq!(outcome.disposition, AttemptDisposition::VerificationFailed);
+        assert!(outcome.still_current);
+        let convergence = runtime.store().convergence().unwrap();
+        assert_eq!(convergence.last_converged_generation, None);
+        assert_eq!(convergence.last_attempted_generation, Some(generation));
+        assert_eq!(
+            convergence.last_outcome.as_deref(),
+            Some("verification_failed")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_interface_converging_records_the_generation() {
+        let temp = TempDir::new();
+        let state = two_interface_state(InterfaceId::new(), InterfaceId::new());
+        let (runtime, generation) = prepared_runtime(&temp, state);
+        let server = start_fake_netd(
+            &temp.socket(),
+            vec![AggregateStatus::Applied, AggregateStatus::Applied],
+        );
+
+        let outcome = runtime
+            .reconcile_current()
+            .unwrap()
+            .expect("two interfaces reconcile");
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["wg0".to_owned(), "wg1".to_owned()]
+        );
+        assert!(outcome.converged);
+        assert_eq!(outcome.disposition, AttemptDisposition::Converged);
+        let convergence = runtime.store().convergence().unwrap();
+        assert_eq!(convergence.last_converged_generation, Some(generation));
+        assert_eq!(convergence.last_outcome.as_deref(), Some("converged"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diagnostic_projection_covers_every_managed_interface() {
+        let installation = InstallationId::new();
+        let state = two_interface_state(InterfaceId::new(), InterfaceId::new());
+        let generation = DesiredGeneration::new(3).unwrap();
+        let product = ProductState::default();
+        let all = project_diagnostic_intents(installation, generation, &state, &product)
+            .expect("valid snapshot projects");
+        assert_eq!(
+            all.iter()
+                .map(|intent| intent.desired_interface.interface.as_str())
+                .collect::<Vec<_>>(),
+            vec!["wg0", "wg1"]
+        );
+        let first = project_diagnostic_intent(installation, generation, &state, &product)
+            .expect("valid snapshot projects")
+            .expect("one interface");
+        assert_eq!(first.desired_interface.interface.as_str(), "wg0");
     }
 }

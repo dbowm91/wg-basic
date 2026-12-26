@@ -901,7 +901,7 @@ fn insert_audit_event(
             .execute(
                 "DELETE FROM audit_events WHERE event_id IN (
                     SELECT event_id FROM audit_events WHERE event_id != ?1
-                    ORDER BY occurred_at ASC, event_id ASC LIMIT ?2
+                    ORDER BY occurred_at ASC, rowid ASC LIMIT ?2
                 )",
                 rusqlite::params![event_id.to_string(), excess],
             )
@@ -988,10 +988,11 @@ mod retention_tests {
     struct Scratch(PathBuf);
     impl Scratch {
         fn new() -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
                 "wg-basic-audit-retention-{}-{}",
                 std::process::id(),
-                schema::now_seconds()
+                COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir(&path).unwrap();
@@ -1061,5 +1062,61 @@ mod retention_tests {
         let unique = ids.iter().collect::<std::collections::BTreeSet<_>>();
         assert_eq!(ids.len(), MAX_AUDIT_EVENTS as usize);
         assert_eq!(unique.len(), ids.len(), "pages have no duplicates");
+    }
+
+    #[test]
+    fn audit_pruning_ties_keep_the_same_rows_as_descending_paging_order() {
+        let scratch = Scratch::new();
+        let store = StateStore::initialize(scratch.0.join("state.db")).unwrap();
+        let mut connection = store.lock().unwrap();
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let mut inserted = Vec::new();
+        for _ in 0..(MAX_AUDIT_EVENTS as usize + 4) {
+            inserted.push(
+                insert_audit_event(
+                    &transaction,
+                    None,
+                    ProductAudit {
+                        action: AuditAction::ClientUpdate,
+                        resource_kind: AuditResourceKind::Client,
+                        resource_id: None,
+                    },
+                    None,
+                    None,
+                    5_000,
+                )
+                .unwrap()
+                .event_id
+                .to_string(),
+            );
+        }
+        transaction.commit().unwrap();
+        drop(connection);
+
+        let mut cursor = None;
+        let mut actual = Vec::new();
+        loop {
+            let page = store.audit_events_page(1_000, cursor).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            cursor = page.last().map(|event| AuditCursor {
+                occurred_at: event.occurred_at,
+                event_id: event.event_id,
+            });
+            actual.extend(page.into_iter().map(|event| event.event_id.to_string()));
+        }
+        let expected: Vec<String> = inserted[inserted.len() - MAX_AUDIT_EVENTS as usize..]
+            .iter()
+            .rev()
+            .cloned()
+            .collect();
+        assert_eq!(actual.len(), MAX_AUDIT_EVENTS as usize);
+        assert_eq!(
+            actual, expected,
+            "tie pruning must retain exactly the rows newest-first paging exposes"
+        );
     }
 }

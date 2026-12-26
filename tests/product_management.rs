@@ -22,9 +22,9 @@ use wg_basic::{
     },
     management::set_password_at,
     product::{
-        AddressRequest, AllocationContext, AllocationError, ClientCreateCommand,
-        ClientDeleteCommand, ClientLabel, ClientUpdateCommand, ProductError, ProductService,
-        ServerSetupCommand, SetClientEnabledCommand,
+        AddressRequest, AllocationContext, AllocationError, AmneziaServerSetupCommand,
+        ClientCreateCommand, ClientDeleteCommand, ClientLabel, ClientUpdateCommand, ProductError,
+        ProductService, ServerSetupCommand, SetClientEnabledCommand,
     },
     state::{StateError, StateStore},
 };
@@ -1091,6 +1091,78 @@ fn whole_network_disable_preserves_configuration_and_enable_restores_same_intent
 }
 
 #[test]
+fn whole_network_disable_and_enable_cover_both_managed_interfaces() {
+    let Setup { store, .. } = setup(|_| {});
+    let service = service(&store);
+    let principal = admin(&service);
+    let generation = store.current_generation().unwrap();
+    let _amnezia = service
+        .setup_amnezia_server(AmneziaServerSetupCommand {
+            principal_id: principal,
+            expected_generation: generation,
+            interface_name: "awg0".parse().unwrap(),
+            tunnel_prefix: NetworkPrefix::new("10.9.0.0/24".parse().unwrap()),
+            listen_port: 51821,
+            advertised_endpoint: wg_basic::product::AdvertisedEndpoint::new(
+                "vpn.example.com",
+                51821,
+            )
+            .unwrap(),
+            amnezia_profile: wg_basic::domain::AmneziaInterfaceProfile::recommended(),
+        })
+        .expect("AmneziaWG setup beside WireGuard");
+
+    let installation = store.installation_metadata().unwrap().installation_id;
+    let generation = store.current_generation().unwrap();
+    let state = store.load().unwrap().state;
+    let product = store.load_product().unwrap().state;
+    assert_eq!(state.interfaces.len(), 2);
+    assert_eq!(
+        state.network_policy.as_ref().unwrap().tunnel_ingress.len(),
+        2
+    );
+    let intents = wg_basic::management::project_diagnostic_intents(
+        installation,
+        generation,
+        &state,
+        &product,
+    )
+    .unwrap();
+    assert_eq!(intents.len(), 2);
+    assert_eq!(intents[1].desired_interface.interface.to_string(), "awg0");
+
+    let disabled_generation = service.set_network_enabled(generation, false).unwrap();
+    let disabled_product = store.load_product().unwrap().state;
+    assert_eq!(disabled_product.network_operational_enabled.len(), 2);
+    assert!(disabled_product
+        .network_operational_enabled
+        .values()
+        .all(|enabled| !*enabled));
+    let disabled_state = store.load().unwrap().state;
+    let disabled_intents = wg_basic::management::project_diagnostic_intents(
+        installation,
+        disabled_generation,
+        &disabled_state,
+        &disabled_product,
+    )
+    .unwrap();
+    assert_eq!(disabled_intents.len(), 2);
+    assert!(disabled_intents.iter().all(|intent| !intent.is_present()));
+
+    let enabled_generation = service
+        .set_network_enabled(disabled_generation, true)
+        .unwrap();
+    assert!(enabled_generation > disabled_generation);
+    assert!(store
+        .load_product()
+        .unwrap()
+        .state
+        .network_operational_enabled
+        .values()
+        .all(|enabled| *enabled));
+}
+
+#[test]
 fn disabling_one_client_leaves_the_others_and_their_addresses_alone() {
     let Setup {
         scratch: _scratch,
@@ -1250,6 +1322,47 @@ fn a_refused_mutation_appends_no_audit_row_and_does_not_advance_the_generation()
         "a mutation that never committed must leave no audit row"
     );
     let _ = scratch;
+}
+
+#[test]
+fn mutations_of_a_nonexistent_client_leave_generation_and_audit_untouched() {
+    let Setup {
+        scratch: _scratch,
+        store,
+        principal: _principal,
+        ..
+    } = setup(|_| {});
+    let service = service(&store);
+    let unknown = ClientId::new();
+    let before_generation = store.current_generation().unwrap();
+    let before_events = store.audit_events(100).unwrap().len();
+
+    let disabled = service.set_client_enabled(SetClientEnabledCommand {
+        principal_id: admin(&service),
+        expected_generation: before_generation,
+        client_id: unknown,
+        enabled: wg_basic::product::ClientEnabled::Disabled,
+        expires_at: None,
+    });
+    assert!(
+        matches!(disabled, Err(ProductError::UnknownClient(id)) if id == unknown),
+        "disabling an unknown client must be refused"
+    );
+    let deleted = service.delete_client(ClientDeleteCommand {
+        principal_id: admin(&service),
+        expected_generation: before_generation,
+        client_id: unknown,
+    });
+    assert!(
+        matches!(deleted, Err(ProductError::UnknownClient(id)) if id == unknown),
+        "deleting an unknown client must be refused"
+    );
+    assert_eq!(store.current_generation().unwrap(), before_generation);
+    assert_eq!(
+        store.audit_events(100).unwrap().len(),
+        before_events,
+        "a refused unknown-client mutation must not append audit evidence"
+    );
 }
 
 #[test]

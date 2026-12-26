@@ -181,16 +181,23 @@ pub fn recovery_snapshot_path(database: &Path, from_version: i64) -> PathBuf {
         .unwrap_or_else(|| "state.db".to_owned());
     parent.join(format!("{name}.pre-migration-v{from_version}"))
 }
-/// Applies every production migration in order.
-pub(super) fn run_migrations(connection: &mut Connection) -> Result<(), StateError> {
+/// Applies every production migration in order, optionally seeding a fresh
+/// database's singleton rows inside the same transaction as the migrations.
+pub(super) fn run_migrations(
+    connection: &mut Connection,
+    seed: Option<(
+        &crate::domain::InstallationId,
+        crate::domain::DesiredGeneration,
+    )>,
+) -> Result<(), StateError> {
     #[cfg(feature = "update-test-fixtures")]
     {
         let supported = supported_version();
         let count = MIGRATIONS.partition_point(|migration| migration.version <= supported);
-        apply_migrations(connection, &MIGRATIONS[..count])
+        apply_migrations_with_seed(connection, &MIGRATIONS[..count], seed)
     }
     #[cfg(not(feature = "update-test-fixtures"))]
-    apply_migrations(connection, MIGRATIONS)
+    apply_migrations_with_seed(connection, MIGRATIONS, seed)
 }
 
 /// Applies pending migrations in order inside one IMMEDIATE transaction.
@@ -201,6 +208,35 @@ pub(super) fn run_migrations(connection: &mut Connection) -> Result<(), StateErr
 pub(super) fn apply_migrations(
     connection: &mut Connection,
     available: &[Migration],
+) -> Result<(), StateError> {
+    apply_migrations_with(connection, available, |_| Ok(()))
+}
+
+/// Applies pending migrations and seeds a fresh database in the same
+/// transaction, so a crash cannot leave a migrated schema without its singleton
+/// installation and convergence rows.
+pub(super) fn apply_migrations_with_seed(
+    connection: &mut Connection,
+    available: &[Migration],
+    seed: Option<(
+        &crate::domain::InstallationId,
+        crate::domain::DesiredGeneration,
+    )>,
+) -> Result<(), StateError> {
+    match seed {
+        Some((installation_id, generation)) => {
+            apply_migrations_with(connection, available, |transaction| {
+                super::seed_installation(transaction, installation_id, generation)
+            })
+        }
+        None => apply_migrations(connection, available),
+    }
+}
+
+fn apply_migrations_with(
+    connection: &mut Connection,
+    available: &[Migration],
+    after_migrations: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), StateError>,
 ) -> Result<(), StateError> {
     let current: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -247,6 +283,7 @@ pub(super) fn apply_migrations(
         })?;
     }
 
+    after_migrations(&transaction)?;
     transaction.commit().map_err(StateError::database)
 }
 
@@ -295,13 +332,50 @@ pub(super) fn initialize_at_version(path: &Path, through_version: i64) -> Result
         .cloned()
         .collect();
     let mut connection = connection;
-    apply_migrations(&mut connection, &available)?;
-    super::seed_installation(
-        &connection,
-        &crate::domain::InstallationId::new(),
-        crate::domain::INITIAL_DESIRED_GENERATION,
+    apply_migrations_with_seed(
+        &mut connection,
+        &available,
+        Some((
+            &crate::domain::InstallationId::new(),
+            crate::domain::INITIAL_DESIRED_GENERATION,
+        )),
     )?;
     connection
         .close()
         .map_err(|(_, _)| StateError::Corrupt("historical fixture could not be finalized"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_seed_failure_rolls_back_the_migrations_atomically() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", true)
+            .unwrap();
+        let result = apply_migrations_with(&mut connection, MIGRATIONS, |_| {
+            Err(StateError::IntegrityCheckFailed)
+        });
+        assert!(
+            matches!(result, Err(StateError::IntegrityCheckFailed)),
+            "the injected seed failure must surface"
+        );
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            version, 0,
+            "a failed seed must not leave migrations committed"
+        );
+        let tables: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'installation'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0, "the schema must roll back with the seed");
+    }
 }

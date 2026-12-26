@@ -286,11 +286,15 @@ impl RequestGuard {
         }
         let presented = header(head, CSRF_HEADER).ok_or(RequestRejection::CsrfMissing)?;
         let expected = session.session.csrf_token.expose_once();
-        if presented.len() != expected.len() {
-            return Err(RequestRejection::CsrfInvalid);
-        }
-        let mut difference = 0u8;
-        for (left, right) in presented.bytes().zip(expected.bytes()) {
+        // Fold the length comparison into the same accumulator instead of
+        // returning early on a length mismatch; otherwise the comparison time
+        // reveals the expected token's length.
+        let mut difference = u8::from(presented.len() != expected.len());
+        let presented = presented.as_bytes();
+        let expected = expected.as_bytes();
+        for index in 0..presented.len().max(expected.len()) {
+            let left = presented.get(index).copied().unwrap_or(0);
+            let right = expected.get(index).copied().unwrap_or(0);
             difference |= left ^ right;
         }
         if difference == 0 {
@@ -314,6 +318,16 @@ const DEFAULT_HEALTH_PEER_BUCKET: crate::http::Bucket = crate::http::Bucket {
     refill_per_second: 8.0,
 };
 
+/// Default metrics scrape admission budget, independent of health and login.
+const DEFAULT_METRICS_GLOBAL_BUCKET: crate::http::Bucket = crate::http::Bucket {
+    capacity: 8,
+    refill_per_second: 8.0,
+};
+const DEFAULT_METRICS_PEER_BUCKET: crate::http::Bucket = crate::http::Bucket {
+    capacity: 8,
+    refill_per_second: 8.0,
+};
+
 /// The authenticated API surface: policy plus the two worker-backed operations.
 #[derive(Clone, Debug)]
 pub struct AuthenticatedApi {
@@ -322,6 +336,7 @@ pub struct AuthenticatedApi {
     limiter: Arc<LoginLimiter>,
     enrollment_limiter: Arc<LoginLimiter>,
     health_limiter: Arc<LoginLimiter>,
+    metrics_limiter: Arc<LoginLimiter>,
 }
 
 impl AuthenticatedApi {
@@ -363,7 +378,21 @@ impl AuthenticatedApi {
                 128,
             )),
             health_limiter,
+            metrics_limiter: Arc::new(LoginLimiter::new(
+                DEFAULT_METRICS_GLOBAL_BUCKET,
+                DEFAULT_METRICS_PEER_BUCKET,
+                128,
+            )),
         }
+    }
+
+    /// Replaces the metrics scrape admission budget.
+    ///
+    /// Used by tests that need a spent metrics budget without racing the
+    /// default refill rate.
+    pub fn with_metrics_limiter(mut self, metrics_limiter: Arc<LoginLimiter>) -> Self {
+        self.metrics_limiter = metrics_limiter;
+        self
     }
 
     /// The pure request policy.
@@ -381,6 +410,11 @@ impl AuthenticatedApi {
         &self.health_limiter
     }
 
+    /// The metrics scrape admission budget.
+    pub fn metrics_limiter(&self) -> &LoginLimiter {
+        &self.metrics_limiter
+    }
+
     /// Independent admission budget for public one-time capability consumes.
     pub(crate) fn admit_enrollment(&self, peer: SocketAddr) -> Admission {
         self.enrollment_limiter.check(peer, Instant::now())
@@ -392,6 +426,11 @@ impl AuthenticatedApi {
     /// occupy the slots login and mutations use.
     pub(crate) fn admit_health(&self, peer: SocketAddr) -> Admission {
         self.health_limiter.check(peer, Instant::now())
+    }
+
+    /// Independent admission budget for optional metrics scrapes.
+    pub(crate) fn admit_metrics(&self, peer: SocketAddr) -> Admission {
+        self.metrics_limiter.check(peer, Instant::now())
     }
 
     pub(crate) fn canonical_origin(&self) -> String {
@@ -506,12 +545,10 @@ impl AuthenticatedApi {
     /// `presented` is the raw token the browser sent. Revocation is keyed by the
     /// digest of *that* value, so it must be the token and not its digest —
     /// re-hashing a digest would simply never match.
-    pub async fn logout(&self, presented: &str) -> Response {
-        // Revoke even when the expiry cookie cannot be built: leaving the row live
-        // would keep a copied cookie usable, which is the whole point of logout.
-        let _ = self.worker.revoke_session(presented.to_owned()).await;
+    pub async fn logout(&self, presented: &str) -> Result<Response, WorkerError> {
+        self.worker.revoke_session(presented.to_owned()).await?;
         let cookie = session_cookie::session_expire_cookie(self.guard.policy()).ok();
-        self.build(StatusCode::NO_CONTENT, ResponseBody::Empty, cookie)
+        Ok(self.build(StatusCode::NO_CONTENT, ResponseBody::Empty, cookie))
     }
 
     /// Handles `GET /api/v1/session`.

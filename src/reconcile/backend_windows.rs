@@ -25,12 +25,12 @@ impl ReconcileBackend for WindowsNetworkBackend {
     ) -> Result<ObservedManagedInterface, ReconcileError> {
         let guid = adapter_guid(owner_tag.installation_id(), owner_tag.interface_id());
         match nt::probe(interface, guid) {
-            Ok(nt::Presence::Absent)
-            | Err(crate::wireguard::WireGuardValidationError::UnsupportedBackend) => {
-                return absent(interface);
-            }
+            Ok(nt::Presence::Absent) => return absent(interface),
             Ok(nt::Presence::Foreign) => return Ok(unowned(interface)),
             Ok(nt::Presence::Owned) => {}
+            // A missing or unpinned DLL is a backend failure, not proof that
+            // the adapter is absent: disabling on a broken backend would
+            // falsely converge to "no interface".
             Err(_) => return Err(ReconcileError::BackendFailure),
         }
         let luid = nt::luid(interface).map_err(map_wg)?;

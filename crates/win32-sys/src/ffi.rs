@@ -324,7 +324,17 @@ pub fn accept_pipe(pipe: &PipeHandle) -> Result<AcceptedRaw, SysError> {
             } else if code == error_io_pending() {
                 let wait = windows_sys::Win32::System::Threading::WaitForSingleObject(event, 200);
                 if wait == WAIT_TIMEOUT {
-                    windows_sys::Win32::System::IO::CancelIoEx(pipe.handle, &overlapped);
+                    // The stack OVERLAPPED outlives this call: cancel the
+                    // pending connect and wait for its completion before the
+                    // event and overlapped value go out of scope.
+                    let _ = windows_sys::Win32::System::IO::CancelIoEx(pipe.handle, &overlapped);
+                    let mut transferred = 0u32;
+                    let _ = windows_sys::Win32::System::IO::GetOverlappedResult(
+                        pipe.handle,
+                        &overlapped,
+                        &mut transferred,
+                        TRUE,
+                    );
                     CloseHandle(event);
                     return Err(SysError::os("accept timeout", WAIT_TIMEOUT));
                 }
@@ -1030,13 +1040,21 @@ fn decode_config(bytes: &[u8]) -> Result<DeviceConfig, SysError> {
         key
     });
     let peers_count = u32::from_le_bytes(bytes[72..76].try_into().unwrap()) as usize;
-    let mut cursor = 80;
+    let mut cursor = 80usize;
+    if peers_count > (bytes.len() - cursor) / 136 {
+        return Err(SysError::invalid(
+            "wireguard peer count exceeds remaining bytes",
+        ));
+    }
     let mut peers = Vec::with_capacity(peers_count);
     for _ in 0..peers_count {
-        if bytes.len() < cursor + 136 {
+        let peer_end = cursor
+            .checked_add(136)
+            .ok_or_else(|| SysError::invalid("wireguard peer offset overflow"))?;
+        if bytes.len() < peer_end {
             return Err(SysError::invalid("short wireguard peer"));
         }
-        let slot = &bytes[cursor..cursor + 136];
+        let slot = &bytes[cursor..peer_end];
         let peer_flags = u32::from_le_bytes(slot[0..4].try_into().unwrap());
         let mut public_key = [0u8; 32];
         public_key.copy_from_slice(&slot[8..40]);
@@ -1055,14 +1073,22 @@ fn decode_config(bytes: &[u8]) -> Result<DeviceConfig, SysError> {
         let rx = u64::from_le_bytes(slot[112..120].try_into().unwrap());
         let handshake = u64::from_le_bytes(slot[120..128].try_into().unwrap());
         let allowed_count = u32::from_le_bytes(slot[128..132].try_into().unwrap()) as usize;
-        cursor += 136;
+        cursor = peer_end;
+        if allowed_count > (bytes.len() - cursor) / 24 {
+            return Err(SysError::invalid(
+                "wireguard allowed ip count exceeds remaining bytes",
+            ));
+        }
         let mut allowed_ips = Vec::with_capacity(allowed_count);
         for _ in 0..allowed_count {
-            if bytes.len() < cursor + 24 {
+            let next = cursor
+                .checked_add(24)
+                .ok_or_else(|| SysError::invalid("wireguard allowed ip offset overflow"))?;
+            if bytes.len() < next {
                 return Err(SysError::invalid("short allowed ip"));
             }
-            allowed_ips.push(read_allowed(&bytes[cursor..cursor + 24]));
-            cursor += 24;
+            allowed_ips.push(read_allowed(&bytes[cursor..next]));
+            cursor = next;
         }
         peers.push(PeerConfig {
             public_key,
@@ -2178,5 +2204,23 @@ mod nat {
     struct MethodOutput {
         #[serde(default)]
         ReturnValue: u32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_rejects_unbounded_peer_and_allowed_ip_counts() {
+        let mut empty = vec![0u8; 80];
+        assert!(decode_config(&empty).is_ok());
+        empty[72..76].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_config(&empty).is_err());
+
+        let mut many_allowed = vec![0u8; 80 + 136];
+        many_allowed[72..76].copy_from_slice(&1u32.to_le_bytes());
+        many_allowed[80 + 128..80 + 132].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_config(&many_allowed).is_err());
     }
 }

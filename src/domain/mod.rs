@@ -37,5 +37,5 @@ pub use secret::{KeyError, PresharedKey, PrivateKey, PublicKey};
 pub use state::{
     validate_desired_state, DesiredClient, DesiredInterface, DesiredNetworkPolicy, DesiredPeer,
     DesiredState, NetworkPolicyMode, ObservedInterface, StateValidationError, TunnelIngressPolicy,
-    MAX_ROUTED_LAN_DESTINATIONS,
+    MAX_ROUTED_LAN_DESTINATIONS, MAX_TUNNEL_INGRESS_INTERFACES, MAX_TUNNEL_INGRESS_PREFIXES,
 };

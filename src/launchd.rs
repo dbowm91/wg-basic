@@ -361,6 +361,8 @@ pub const PLIST_MODE: u32 = 0o644;
 pub const PLIST_DIR_MODE: u32 = 0o755;
 /// The exact mode of the install receipt.
 pub const RECEIPT_MODE: u32 = 0o600;
+/// Maximum accepted size of the install receipt.
+const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
 
 /// Maps an absolute install path into an explicit root.
 fn owned_path(root: &Path, absolute: &str) -> PathBuf {
@@ -424,29 +426,107 @@ pub fn ensure_runtime_directory(path: &Path) -> Result<(), InstallError> {
     }
 }
 
-/// Writes an owned file with an exact mode, refusing a symlink in its place.
+/// Writes an owned file atomically with an exact mode.
+///
+/// The temporary file lives beside the target, so the rename stays on one
+/// filesystem. A symlink or non-regular file already at the target is refused
+/// before anything is replaced.
 fn secure_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), InstallError> {
-    if path.symlink_metadata().is_ok() {
-        let metadata = std::fs::symlink_metadata(path).map_err(|_| InstallError::Io)?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(InstallError::Modified);
+    match path.symlink_metadata() {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(InstallError::Modified);
+            }
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(InstallError::Io),
     }
-    std::fs::write(path, bytes).map_err(|_| InstallError::Io)?;
+    let parent = path.parent().ok_or(InstallError::Io)?;
+    let temporary = parent.join(format!(".wg-basic-{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-            .map_err(|_| InstallError::Io)?;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(mode);
     }
-    Ok(())
+    let mut file = options.open(&temporary).map_err(|_| InstallError::Io)?;
+    let result = (|| -> Result<(), InstallError> {
+        use std::io::Write as _;
+        file.write_all(bytes).map_err(|_| InstallError::Io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(mode))
+                .map_err(|_| InstallError::Io)?;
+        }
+        file.sync_all().map_err(|_| InstallError::Io)?;
+        drop(file);
+        std::fs::rename(&temporary, path).map_err(|_| InstallError::Io)?;
+        std::fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|_| InstallError::Io)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Creates an owned log file when missing; an existing log is never
+/// truncated, only verified regular, non-symlink, and given its exact mode.
+fn ensure_owned_log(path: &Path, mode: u32) -> Result<(), InstallError> {
+    match path.symlink_metadata() {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(InstallError::Modified);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                    .map_err(|_| InstallError::Io)?;
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => secure_file(path, b"", mode),
+        Err(_) => Err(InstallError::Io),
+    }
+}
+
+/// Checks an existing owned target against the expected bytes, leaving a
+/// missing file available for repair after a state-preserving uninstall.
+fn verify_existing_owned_file(path: &Path, expected_sha256: &str) -> Result<(), InstallError> {
+    use sha2::{Digest, Sha256};
+
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(InstallError::Modified);
+            }
+            let bytes = std::fs::read(path).map_err(|_| InstallError::Io)?;
+            let digest: String = Sha256::digest(&bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            if digest != expected_sha256 {
+                return Err(InstallError::Modified);
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(InstallError::Io),
+    }
 }
 
 /// Installs the layout under an explicit `root` (temp dir in fixtures).
 ///
 /// Verifies candidate file bytes, writes owned plists + receipt, and creates
 /// the exact owner-only directory layout. Refuses foreign/modified content by
-/// hash, and refuses a symlink anywhere in the owned layout.
+/// hash, and refuses a symlink anywhere in the owned layout. An existing
+/// receipt permits a same-version repair only for byte-identical artifacts;
+/// a newer version replaces verified owned files and a downgrade is refused.
 pub fn install_to_root(
     root: &Path,
     version: &str,
@@ -462,6 +542,8 @@ pub fn install_to_root(
     if binary_bytes.is_empty() || helper_bytes.is_empty() {
         return Err(InstallError::EmptyArtifact);
     }
+    let candidate_version =
+        crate::release::parse_stable_version(version).map_err(|_| InstallError::InvalidVersion)?;
     let hex = |bytes: &[u8]| -> String {
         Sha256::digest(bytes)
             .iter()
@@ -470,6 +552,59 @@ pub fn install_to_root(
     };
     let binary_sha256 = hex(binary_bytes);
     let helper_sha256 = hex(helper_bytes);
+    let netd_plist = render_service_plist(ServiceRole::Netd)?;
+    let serve_plist = render_service_plist(ServiceRole::Serve)?;
+    let netd_plist_sha256 = hex(netd_plist.as_bytes());
+    let serve_plist_sha256 = hex(serve_plist.as_bytes());
+    let netd_plist_relative = format!("{PLIST_DIR}/{NETD_LABEL}.plist");
+    let serve_plist_relative = format!("{PLIST_DIR}/{SERVE_LABEL}.plist");
+    let existing = match read_receipt(root) {
+        Ok(receipt) => Some(receipt),
+        Err(InstallError::NotInstalled) => None,
+        Err(error) => return Err(error),
+    };
+    if let Some(previous) = &existing {
+        if previous.target != target {
+            return Err(InstallError::Modified);
+        }
+        let previous_version = crate::release::parse_stable_version(&previous.version)
+            .map_err(|_| InstallError::ReceiptCorrupt)?;
+        if candidate_version < previous_version {
+            return Err(InstallError::VersionDowngrade);
+        }
+        if candidate_version == previous_version
+            && (binary_sha256 != previous.binary_sha256
+                || helper_sha256 != previous.helper_sha256
+                || netd_plist_sha256 != previous.netd_plist_sha256
+                || serve_plist_sha256 != previous.serve_plist_sha256)
+        {
+            return Err(InstallError::Modified);
+        }
+        for (absolute, expected) in [
+            (BINARY_PATH, previous.binary_sha256.as_str()),
+            (HELPER_PATH, previous.helper_sha256.as_str()),
+            (
+                netd_plist_relative.as_str(),
+                previous.netd_plist_sha256.as_str(),
+            ),
+            (
+                serve_plist_relative.as_str(),
+                previous.serve_plist_sha256.as_str(),
+            ),
+        ] {
+            verify_existing_owned_file(&owned_path(root, absolute), expected)?;
+        }
+    } else {
+        for (absolute, expected) in [
+            (BINARY_PATH, binary_sha256.as_str()),
+            (HELPER_PATH, helper_sha256.as_str()),
+            (netd_plist_relative.as_str(), netd_plist_sha256.as_str()),
+            (serve_plist_relative.as_str(), serve_plist_sha256.as_str()),
+        ] {
+            verify_existing_owned_file(&owned_path(root, absolute), expected)?;
+        }
+    }
+    let management_identity = existing.and_then(|receipt| receipt.management_identity);
 
     for (directory, mode) in [
         ("usr/local/bin", PROGRAM_MODE),
@@ -484,18 +619,15 @@ pub fn install_to_root(
 
     secure_file(&owned_path(root, BINARY_PATH), binary_bytes, PROGRAM_MODE)?;
     secure_file(&owned_path(root, HELPER_PATH), helper_bytes, PROGRAM_MODE)?;
-    secure_file(&owned_path(root, NETD_LOG), b"", LOG_FILE_MODE)?;
-    secure_file(&owned_path(root, SERVE_LOG), b"", LOG_FILE_MODE)?;
-
-    let netd_plist = render_service_plist(ServiceRole::Netd)?;
-    let serve_plist = render_service_plist(ServiceRole::Serve)?;
+    ensure_owned_log(&owned_path(root, NETD_LOG), LOG_FILE_MODE)?;
+    ensure_owned_log(&owned_path(root, SERVE_LOG), LOG_FILE_MODE)?;
     secure_file(
-        &owned_path(root, &format!("{PLIST_DIR}/{NETD_LABEL}.plist")),
+        &owned_path(root, &netd_plist_relative),
         netd_plist.as_bytes(),
         PLIST_MODE,
     )?;
     secure_file(
-        &owned_path(root, &format!("{PLIST_DIR}/{SERVE_LABEL}.plist")),
+        &owned_path(root, &serve_plist_relative),
         serve_plist.as_bytes(),
         PLIST_MODE,
     )?;
@@ -504,11 +636,11 @@ pub fn install_to_root(
         product: "wg-basic".into(),
         version: version.into(),
         target: target.into(),
-        binary_sha256: binary_sha256.clone(),
-        helper_sha256: helper_sha256.clone(),
-        netd_plist_sha256: hex(netd_plist.as_bytes()),
-        serve_plist_sha256: hex(serve_plist.as_bytes()),
-        management_identity: None,
+        binary_sha256,
+        helper_sha256,
+        netd_plist_sha256,
+        serve_plist_sha256,
+        management_identity,
     };
     let encoded = serde_json::to_vec_pretty(&receipt).map_err(|_| InstallError::Io)?;
     secure_file(
@@ -540,38 +672,140 @@ pub fn bind_management_identity(
     Ok(receipt)
 }
 
-/// Reads the install receipt without verifying the installed content.
+/// Reads and validates the install receipt.
+///
+/// The receipt is a security boundary: netd authorizes a peer UID and binds
+/// the socket group from it. It must therefore be a regular, non-symlink file
+/// with the exact mode, a single link, and a bounded size, and every field
+/// must be structurally valid before any consumer trusts it.
 fn read_receipt(root: &Path) -> Result<DarwinInstallReceipt, InstallError> {
-    let encoded = std::fs::read(owned_path(root, &format!("{STATE_DIR}/{RECEIPT_NAME}")))
-        .map_err(|_| InstallError::NotInstalled)?;
-    serde_json::from_slice(&encoded).map_err(|_| InstallError::ReceiptCorrupt)
+    use std::io::Read as _;
+
+    let path = owned_path(root, &format!("{STATE_DIR}/{RECEIPT_NAME}"));
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(InstallError::NotInstalled)
+        }
+        Err(_) => return Err(InstallError::Io),
+    };
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > MAX_RECEIPT_BYTES
+    {
+        return Err(InstallError::ReceiptCorrupt);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.mode() & 0o7777 != RECEIPT_MODE || metadata.nlink() != 1 {
+            return Err(InstallError::ReceiptCorrupt);
+        }
+    }
+    let file = std::fs::File::open(&path).map_err(|_| InstallError::ReceiptCorrupt)?;
+    let opened = file.metadata().map_err(|_| InstallError::ReceiptCorrupt)?;
+    if opened.file_type().is_symlink() || !opened.is_file() {
+        return Err(InstallError::ReceiptCorrupt);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
+            return Err(InstallError::ReceiptCorrupt);
+        }
+    }
+    let mut encoded = Vec::new();
+    let mut limited = file.take(MAX_RECEIPT_BYTES + 1);
+    limited
+        .read_to_end(&mut encoded)
+        .map_err(|_| InstallError::Io)?;
+    if encoded.len() as u64 > MAX_RECEIPT_BYTES {
+        return Err(InstallError::ReceiptCorrupt);
+    }
+    let receipt: DarwinInstallReceipt =
+        serde_json::from_slice(&encoded).map_err(|_| InstallError::ReceiptCorrupt)?;
+    validate_receipt(&receipt)?;
+    Ok(receipt)
+}
+
+/// Checks the structural invariants of a decoded receipt.
+fn validate_receipt(receipt: &DarwinInstallReceipt) -> Result<(), InstallError> {
+    if receipt.product != "wg-basic" {
+        return Err(InstallError::ReceiptCorrupt);
+    }
+    crate::release::parse_stable_version(&receipt.version)
+        .map_err(|_| InstallError::ReceiptCorrupt)?;
+    if !DARWIN_TARGETS.contains(&receipt.target.as_str()) {
+        return Err(InstallError::ReceiptCorrupt);
+    }
+    for digest in [
+        &receipt.binary_sha256,
+        &receipt.helper_sha256,
+        &receipt.netd_plist_sha256,
+        &receipt.serve_plist_sha256,
+    ] {
+        if !is_sha256_hex(digest) {
+            return Err(InstallError::ReceiptCorrupt);
+        }
+    }
+    if let Some(identity) = &receipt.management_identity {
+        if identity.user.is_empty() || identity.group.is_empty() || identity.uid < MIN_SERVICE_UID {
+            return Err(InstallError::ReceiptCorrupt);
+        }
+    }
+    Ok(())
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Verifies an installed root against its receipt: exact labels, exact
-/// plist bytes, exact binary/helper hashes, and the exact directory modes.
-/// Anything else is refused.
+/// plist bytes, exact binary/helper hashes, exact file modes and
+/// non-symlink metadata, and the exact directory modes. Anything else is
+/// refused.
 pub fn verify_installed_root(root: &Path) -> Result<DarwinInstallReceipt, InstallError> {
     use sha2::{Digest, Sha256};
 
     let receipt = read_receipt(root)?;
-    let hex_file = |absolute: &str| -> Result<String, InstallError> {
-        let bytes =
-            std::fs::read(owned_path(root, absolute)).map_err(|_| InstallError::Modified)?;
+    let hex_file = |absolute: &str, expected_mode: u32| -> Result<String, InstallError> {
+        #[cfg(not(unix))]
+        let _ = expected_mode;
+        let path = owned_path(root, absolute);
+        let metadata = std::fs::symlink_metadata(&path).map_err(|_| InstallError::Modified)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(InstallError::Modified);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if metadata.mode() & 0o7777 != expected_mode {
+                return Err(InstallError::Modified);
+            }
+        }
+        let bytes = std::fs::read(&path).map_err(|_| InstallError::Modified)?;
         Ok(Sha256::digest(&bytes)
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect())
     };
-    if hex_file(BINARY_PATH)? != receipt.binary_sha256 {
+    if hex_file(BINARY_PATH, PROGRAM_MODE)? != receipt.binary_sha256 {
         return Err(InstallError::Modified);
     }
-    if hex_file(HELPER_PATH)? != receipt.helper_sha256 {
+    if hex_file(HELPER_PATH, PROGRAM_MODE)? != receipt.helper_sha256 {
         return Err(InstallError::Modified);
     }
-    // Foreign labels are never adopted: exactly our two plists may exist.
-    for label in [NETD_LABEL, SERVE_LABEL] {
-        let path = owned_path(root, &format!("{PLIST_DIR}/{label}.plist"));
-        if !path.is_file() {
+    // Foreign labels are never adopted: exactly our two plists may exist, and
+    // each must match the digest the receipt recorded when it was written.
+    for (label, expected) in [
+        (NETD_LABEL, &receipt.netd_plist_sha256),
+        (SERVE_LABEL, &receipt.serve_plist_sha256),
+    ] {
+        let relative = format!("{PLIST_DIR}/{label}.plist");
+        if hex_file(&relative, PLIST_MODE)? != *expected {
             return Err(InstallError::Modified);
         }
     }
@@ -689,14 +923,32 @@ pub fn restrict_socket_to_owner(socket: &Path) -> Result<(), InstallError> {
     Ok(())
 }
 
-/// The installed helper's digest, if an install receipt exists.
+/// The installed helper's digest, from a verified installation layout.
 pub fn installed_helper_digest(root: &Path) -> Option<String> {
-    read_receipt(root).ok().map(|receipt| receipt.helper_sha256)
+    verify_installed_root(root)
+        .ok()
+        .map(|receipt| receipt.helper_sha256)
 }
 
-/// The management identity recorded in the install receipt, if any.
+fn recorded_management_identity_with(
+    root: &Path,
+    resolved: Result<ServiceIdentity, InstallError>,
+) -> Option<ServiceIdentity> {
+    let receipt = verify_installed_root(root).ok()?;
+    let recorded = receipt.management_identity?;
+    let resolved = resolved.ok()?;
+    (recorded == resolved).then_some(recorded)
+}
+
+/// The management identity recorded in the verified install receipt, when it
+/// still agrees with the directory service.
+///
+/// The receipt lives in the management-owned state directory, so the
+/// management account can rewrite its bytes. Comparing the recorded identity
+/// against a fresh directory-service resolution means a rewritten receipt
+/// cannot name any account but the real management one.
 pub fn recorded_management_identity(root: &Path) -> Option<ServiceIdentity> {
-    read_receipt(root).ok()?.management_identity
+    recorded_management_identity_with(root, resolve_service_identity(ServiceRole::Serve))
 }
 
 /// The installed service status an operator can read without privileges.
@@ -751,7 +1003,11 @@ pub fn uninstall_preserving_state(root: &Path) -> Result<(), InstallError> {
         &format!("{PLIST_DIR}/{NETD_LABEL}.plist"),
         &format!("{PLIST_DIR}/{SERVE_LABEL}.plist"),
     ] {
-        let _ = std::fs::remove_file(owned_path(root, owned));
+        match std::fs::remove_file(owned_path(root, owned)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(InstallError::Io),
+        }
     }
     Ok(())
 }
@@ -762,6 +1018,12 @@ pub enum InstallError {
     UnsupportedTarget,
     #[error("release artifact is empty")]
     EmptyArtifact,
+    #[error("release version is not stable SemVer")]
+    InvalidVersion,
+    #[error("installed version is newer than the candidate; downgrade is refused")]
+    VersionDowngrade,
+    #[error("service is still registered after uninstall")]
+    StillRegistered,
     #[error("installation I/O failed")]
     Io,
     #[error("no verified installation exists")]
@@ -1053,5 +1315,116 @@ mod tests {
                 "launchd installer must not claim signing or update capability"
             );
         }
+    }
+
+    #[test]
+    fn verify_installed_root_refuses_tampered_plists_and_symlinked_programs() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = temp_root("tamper-layout");
+        install_to_root(&root, "0.1.0", "aarch64-apple-darwin", b"bin", b"helper").unwrap();
+        verify_installed_root(&root).unwrap();
+        let plist = root.join(format!("{PLIST_DIR}/{NETD_LABEL}.plist").trim_start_matches('/'));
+        let original = std::fs::read(&plist).unwrap();
+        std::fs::write(&plist, b"tampered").unwrap();
+        std::fs::set_permissions(&plist, std::fs::Permissions::from_mode(PLIST_MODE)).unwrap();
+        assert_eq!(
+            verify_installed_root(&root).unwrap_err(),
+            InstallError::Modified
+        );
+        std::fs::write(&plist, original).unwrap();
+        let helper = root.join(HELPER_PATH.trim_start_matches('/'));
+        let bytes = std::fs::read(&helper).unwrap();
+        std::fs::remove_file(&helper).unwrap();
+        let target = root.join("helper-target");
+        std::fs::write(&target, bytes).unwrap();
+        std::os::unix::fs::symlink(&target, &helper).unwrap();
+        assert_eq!(
+            verify_installed_root(&root).unwrap_err(),
+            InstallError::Modified
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn receipt_metadata_and_fields_are_validated() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = temp_root("receipt-metadata");
+        install_to_root(&root, "0.1.0", "aarch64-apple-darwin", b"bin", b"helper").unwrap();
+        let receipt = root.join(format!("{STATE_DIR}/{RECEIPT_NAME}").trim_start_matches('/'));
+        let saved = std::fs::read(&receipt).unwrap();
+        std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            read_receipt(&root).unwrap_err(),
+            InstallError::ReceiptCorrupt
+        );
+        std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(RECEIPT_MODE)).unwrap();
+        std::fs::remove_file(&receipt).unwrap();
+        let target = root.join("receipt-target");
+        std::fs::write(&target, saved).unwrap();
+        std::os::unix::fs::symlink(&target, &receipt).unwrap();
+        assert_eq!(
+            read_receipt(&root).unwrap_err(),
+            InstallError::ReceiptCorrupt
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn same_version_install_only_repairs_identical_artifacts_and_preserves_logs() {
+        let root = temp_root("version-policy");
+        let receipt =
+            install_to_root(&root, "0.1.0", "aarch64-apple-darwin", b"bin", b"helper").unwrap();
+        let log = root.join(NETD_LOG.trim_start_matches('/'));
+        std::fs::write(&log, b"existing log line\n").unwrap();
+        std::fs::remove_file(root.join(BINARY_PATH.trim_start_matches('/'))).unwrap();
+        let repaired =
+            install_to_root(&root, "0.1.0", "aarch64-apple-darwin", b"bin", b"helper").unwrap();
+        assert_eq!(repaired, receipt);
+        verify_installed_root(&root).unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), b"existing log line\n");
+        assert_eq!(
+            install_to_root(&root, "0.1.0", "aarch64-apple-darwin", b"other", b"helper")
+                .unwrap_err(),
+            InstallError::Modified
+        );
+        assert_eq!(
+            install_to_root(&root, "0.0.9", "aarch64-apple-darwin", b"bin", b"helper").unwrap_err(),
+            InstallError::VersionDowngrade
+        );
+        assert!(
+            install_to_root(&root, "0.2.0", "aarch64-apple-darwin", b"bin2", b"helper2").is_ok()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recorded_management_identity_must_still_match_the_directory_service() {
+        let uid = nix::unistd::geteuid().as_raw();
+        let gid = nix::unistd::getegid().as_raw();
+        if uid < MIN_SERVICE_UID {
+            return;
+        }
+        let root = temp_root("identity-match");
+        install_to_root(&root, "0.1.0", "aarch64-apple-darwin", b"bin", b"helper").unwrap();
+        let identity = ServiceIdentity {
+            user: SERVE_USER.into(),
+            group: SERVE_GROUP.into(),
+            uid,
+            gid,
+        };
+        bind_management_identity(&root, &identity).unwrap();
+        verify_installed_root(&root).unwrap();
+        assert_eq!(
+            recorded_management_identity_with(&root, Ok(identity.clone())),
+            Some(identity.clone())
+        );
+        let other = ServiceIdentity {
+            uid: uid + 1,
+            ..identity
+        };
+        assert_eq!(recorded_management_identity_with(&root, Ok(other)), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

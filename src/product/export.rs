@@ -35,13 +35,6 @@ pub struct ClientConfigMaterial {
 pub struct SecretArtifact(String);
 
 impl SecretArtifact {
-    pub(crate) fn from_bounded_string(
-        value: String,
-        max_bytes: usize,
-    ) -> Result<Self, ArtifactError> {
-        Self::new(value, max_bytes)
-    }
-
     fn new(mut value: String, max_bytes: usize) -> Result<Self, ArtifactError> {
         if value.len() > max_bytes {
             value.zeroize();
@@ -105,6 +98,16 @@ pub(crate) fn render_full_config(
     material: &ClientConfigMaterial,
     private_key: &PrivateKey,
 ) -> Result<SecretArtifact, ArtifactError> {
+    render_full_config_with_interface_fields(material, private_key, &[])
+}
+
+/// Renders one deterministic configuration with additional interface-scoped
+/// fields placed inside the [Interface] section before the peer section.
+pub(crate) fn render_full_config_with_interface_fields(
+    material: &ClientConfigMaterial,
+    private_key: &PrivateKey,
+    interface_fields: &[(&str, String)],
+) -> Result<SecretArtifact, ArtifactError> {
     if material.allowed_ips.is_empty() {
         return Err(ArtifactError::NoAllowedRoutes);
     }
@@ -134,6 +137,7 @@ pub(crate) fn render_full_config(
             .join(", ");
         writeln!(&mut output, "DNS = {dns}").unwrap();
     }
+    write_interface_fields(&mut output, interface_fields);
     output.push('\n');
     writeln!(&mut output, "[Peer]").unwrap();
     writeln!(
@@ -161,6 +165,15 @@ pub(crate) fn render_full_config(
 
 pub(crate) fn render_config_template(
     material: &ClientConfigMaterial,
+) -> Result<SecretArtifact, ArtifactError> {
+    render_config_template_with_interface_fields(material, &[])
+}
+
+/// Renders a template with additional interface-scoped fields placed inside
+/// the [Interface] section before the peer section.
+pub(crate) fn render_config_template_with_interface_fields(
+    material: &ClientConfigMaterial,
+    interface_fields: &[(&str, String)],
 ) -> Result<SecretArtifact, ArtifactError> {
     if material.allowed_ips.is_empty() {
         return Err(ArtifactError::NoAllowedRoutes);
@@ -196,6 +209,7 @@ pub(crate) fn render_config_template(
             .join(", ");
         writeln!(&mut output, "DNS = {dns}").unwrap();
     }
+    write_interface_fields(&mut output, interface_fields);
     output.push('\n');
     writeln!(&mut output, "[Peer]").unwrap();
     writeln!(
@@ -219,6 +233,13 @@ pub(crate) fn render_config_template(
         writeln!(&mut output, "PersistentKeepalive = {keepalive}").unwrap();
     }
     SecretArtifact::new(output, MAX_CLIENT_CONFIG_BYTES)
+}
+
+fn write_interface_fields(output: &mut String, interface_fields: &[(&str, String)]) {
+    use std::fmt::Write as _;
+    for (key, value) in interface_fields {
+        writeln!(output, "{key} = {value}").unwrap();
+    }
 }
 
 /// Encodes config text as a fixed-vocabulary SVG QR image with a four-module

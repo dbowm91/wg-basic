@@ -67,19 +67,20 @@ pub(crate) fn observe_firewall(
         chains: BTreeMap::new(),
         rules: BTreeMap::new(),
     };
-    let output = match run_nft(&["-j", "list", "table", "inet", TABLE_NAME], None) {
-        Ok(output) => output,
-        Err(FirewallError::BackendFailure) => {
+    ensure_nft_version()?;
+    let output = run_nft_raw(&["-j", "list", "table", "inet", TABLE_NAME], None)?;
+    if !output.success {
+        if table_absent_from_stderr(&output.stderr) {
             return Ok(FirewallObservation {
                 forwarding_enabled,
                 ipv6_forwarding_enabled,
                 table: absent_table,
             });
         }
-        Err(error) => return Err(error),
-    };
+        return Err(FirewallError::BackendFailure);
+    }
     let json: serde_json::Value =
-        serde_json::from_slice(&output).map_err(|_| FirewallError::BackendFailure)?;
+        serde_json::from_slice(&output.stdout).map_err(|_| FirewallError::BackendFailure)?;
     let objects = json
         .get("nftables")
         .and_then(serde_json::Value::as_array)
@@ -283,15 +284,43 @@ pub(crate) fn remove_table() -> Result<(), FirewallError> {
     run_nft(&["delete", "table", "inet", TABLE_NAME], None).map(|_| ())
 }
 
-fn run_nft(args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, FirewallError> {
+struct NftCommandOutput {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn ensure_nft_version() -> Result<(), FirewallError> {
     if NFT_VERSION_ACCEPTED.get().is_none() {
-        let version = run_nft_unchecked(&["--version"], None)?;
-        if !nft_version_supported(&version) {
+        let version = run_nft_raw(&["--version"], None)?;
+        if !version.success {
+            return Err(FirewallError::BackendFailure);
+        }
+        if !nft_version_supported(&version.stdout) {
             return Err(FirewallError::Unsupported);
         }
         let _ = NFT_VERSION_ACCEPTED.set(());
     }
-    run_nft_unchecked(args, input)
+    Ok(())
+}
+
+fn run_nft(args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, FirewallError> {
+    ensure_nft_version()?;
+    let output = run_nft_raw(args, input)?;
+    if !output.success {
+        return Err(FirewallError::BackendFailure);
+    }
+    Ok(output.stdout)
+}
+
+/// Whether an nft listing failure means the owned table is simply absent.
+///
+/// `nft list table` reports a missing table as "No such file or directory".
+/// Every other failure, including permission errors and timeouts, stays a
+/// backend error: treating them as absence would make a silently unreadable
+/// firewall look like a clean empty one.
+fn table_absent_from_stderr(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).contains("No such file or directory")
 }
 
 fn nft_version_supported(output: &[u8]) -> bool {
@@ -346,7 +375,7 @@ fn resolve_nft_path_from(candidates: &[&str]) -> Result<PathBuf, FirewallError> 
     Err(FirewallError::Unsupported)
 }
 
-fn run_nft_unchecked(args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, FirewallError> {
+fn run_nft_raw(args: &[&str], input: Option<&[u8]>) -> Result<NftCommandOutput, FirewallError> {
     if input.is_some_and(|input| input.len() > MAX_NFT_INPUT) {
         return Err(FirewallError::ResourceLimitExceeded);
     }
@@ -392,16 +421,17 @@ fn run_nft_unchecked(args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, Fir
         }
         thread::sleep(Duration::from_millis(10));
     };
-    let output = stdout_reader
+    let stdout = stdout_reader
         .join()
         .map_err(|_| FirewallError::BackendFailure)??;
-    let _ = stderr_reader
+    let stderr = stderr_reader
         .join()
         .map_err(|_| FirewallError::BackendFailure)??;
-    if !status.success() {
-        return Err(FirewallError::BackendFailure);
-    }
-    Ok(output)
+    Ok(NftCommandOutput {
+        success: status.success(),
+        stdout,
+        stderr,
+    })
 }
 
 fn read_limited(reader: &mut impl Read, limit: usize) -> Result<Vec<u8>, FirewallError> {
@@ -532,5 +562,14 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_missing_table_stderr_is_classified_as_absent() {
+        assert!(table_absent_from_stderr(
+            b"Error: Could not process rule: No such file or directory\n"
+        ));
+        assert!(!table_absent_from_stderr(b"Error: Permission denied\n"));
+        assert!(!table_absent_from_stderr(b""));
     }
 }

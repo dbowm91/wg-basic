@@ -34,7 +34,7 @@ use wg_basic::{
         headers::header_value, Admission, AuthenticatedApi, Bucket, LoginLimiter, OriginPolicy,
         RequestGuard, RequestRejection, CSRF_HEADER,
     },
-    management::{spawn, WorkerClient, WorkerConfig},
+    management::{spawn, WorkerClient, WorkerConfig, WorkerError},
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -757,11 +757,52 @@ async fn revoking_a_session_makes_its_cookie_stop_working() {
 
     assert!(api.authenticate(&with_cookie()).await.is_some());
 
-    api.logout(&pair).await;
+    api.logout(&pair).await.expect("revocation succeeds");
 
     assert!(
         api.authenticate(&with_cookie()).await.is_none(),
         "a revoked session must stop authenticating immediately"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_logout_revocation_is_not_reported_as_success() {
+    let scratch = Scratch::new();
+    let startup =
+        spawn(WorkerConfig::new(scratch.db(), scratch.absent_socket())).expect("worker starts");
+    let client = startup.client().clone();
+    client
+        .set_admin_password("admin".to_owned(), PASSWORD.to_owned())
+        .await
+        .expect("an admin is provisioned");
+    let api = loopback_api(client);
+    let request = head(
+        "POST",
+        "/api/v1/login",
+        "127.0.0.1:8000",
+        &[
+            ("content-type", "application/json"),
+            ("origin", "http://127.0.0.1:8000"),
+        ],
+    );
+    let login = api
+        .login(&request, &login_body(), loopback())
+        .await
+        .expect("login");
+    let pair = cookie_pair(&header_value(&login, "set-cookie").unwrap())
+        .split_once('=')
+        .expect("a cookie pair has a value")
+        .1
+        .to_owned();
+
+    startup.stop().await.expect("the worker stops");
+    let error = api
+        .logout(&pair)
+        .await
+        .expect_err("a stopped worker cannot confirm revocation");
+    assert!(
+        matches!(error, WorkerError::Stopped),
+        "expected the worker failure to propagate, got {error:?}"
     );
 }
 

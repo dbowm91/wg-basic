@@ -44,7 +44,6 @@ use super::{
     error::StateError,
     schema::{self, OpenIntent},
 };
-use crate::domain::{InstallationId, INITIAL_DESIRED_GENERATION};
 use rusqlite::Connection;
 use std::{
     path::{Path, PathBuf},
@@ -108,15 +107,9 @@ impl StateStore {
         expected_uid: u32,
     ) -> Result<Self, StateError> {
         let connection = schema::open_connection(path, intent, expected_uid)?;
-        if intent == OpenIntent::Initialize {
-            schema::seed_installation(
-                &connection,
-                &InstallationId::new(),
-                INITIAL_DESIRED_GENERATION,
-            )?;
-        }
-        // Checked after seeding, so "exactly one row" holds for a brand-new
-        // store and a missing installation row fails closed on reopen.
+        // Fresh initialization seeds atomically with the migrations; this
+        // check holds for a brand-new store and a missing installation row
+        // fails closed on reopen of an already-migrated database.
         schema::enforce_singleton(&connection)?;
         super::inuse::register(path);
         Ok(Self {

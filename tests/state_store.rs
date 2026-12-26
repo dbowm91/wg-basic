@@ -284,6 +284,49 @@ fn reopening_a_missing_database_is_refused_rather_than_created() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn out_of_range_amnezia_profile_rows_are_corrupt_not_truncated() {
+    for (column, value) in [
+        ("junk_packet_count", 70_000i64),
+        ("init_header", 4_294_967_296i64),
+    ] {
+        let temp = TempDir::new();
+        let store = StateStore::initialize(temp.db()).unwrap();
+        let mut state = sample_state();
+        let interface = &mut state.interfaces[0];
+        interface.dataplane_protocol = wg_basic::domain::DataplaneProtocol::AmneziaWireGuard;
+        interface.amnezia_profile = Some(wg_basic::domain::AmneziaInterfaceProfile::recommended());
+        interface.peers.clear();
+        interface.clients.clear();
+        let interface_id = interface.id;
+        store
+            .mutate(INITIAL_DESIRED_GENERATION, |_| Ok(state.clone()))
+            .unwrap();
+        assert_eq!(
+            store.load().unwrap().state.interfaces[0].amnezia_profile,
+            state.interfaces[0].amnezia_profile
+        );
+        drop(store);
+
+        let connection = rusqlite::Connection::open(temp.db()).unwrap();
+        connection
+            .execute(
+                &format!(
+                    "UPDATE interface_amnezia_profiles SET {column} = ?1 WHERE interface_id = ?2"
+                ),
+                rusqlite::params![value, interface_id.to_string()],
+            )
+            .unwrap();
+        drop(connection);
+
+        let reopened = StateStore::open(temp.db()).unwrap();
+        assert!(
+            matches!(reopened.load(), Err(StateError::Corrupt(_))),
+            "{column} overflow must fail closed rather than truncate"
+        );
+    }
+}
+
+#[test]
 fn desired_state_round_trips_through_the_store_with_every_relationship() {
     let temp = TempDir::new();
     let store = StateStore::initialize(temp.db()).unwrap();

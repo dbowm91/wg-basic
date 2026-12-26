@@ -12,7 +12,7 @@
 
 use std::{
     collections::HashSet,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
 
@@ -24,39 +24,73 @@ fn open_databases() -> &'static Mutex<HashSet<PathBuf>> {
 /// Records that this process holds `path` open.
 pub(crate) fn register(path: &Path) {
     if let Ok(mut open) = open_databases().lock() {
-        open.insert(path.to_path_buf());
+        open.insert(canonical_key(path));
     }
 }
 
 /// Records that this process no longer holds `path` open.
 pub(crate) fn unregister(path: &Path) {
+    let key = canonical_key(path);
     if let Ok(mut open) = open_databases().lock() {
-        open.remove(path);
+        open.remove(&key);
     }
 }
 
 /// Whether this process currently holds `path` open.
 ///
-/// Normalizes the path first, so `/a/b` and `/a/./b` are recognized as the same
-/// database rather than looking like two unrelated files.
+/// Compares canonical keys, so equivalent spellings (`/a/./b`, `/a/x/../b`,
+/// or a symlinked parent) name the same database rather than looking unrelated.
 pub(crate) fn is_open_in_this_process(path: &Path) -> bool {
-    let normalized = normalize(path);
+    let key = canonical_key(path);
     open_databases()
         .lock()
-        .map(|open| open.iter().any(|entry| normalize(entry) == normalized))
+        .map(|open| open.contains(&key))
         .unwrap_or(true)
 }
 
-/// Best-effort lexical normalization.
+/// Canonicalizes a database path where the filesystem allows it.
 ///
-/// This deliberately does not resolve symlinks or touch the filesystem: it only
-/// removes `.` segments and collapses repeated separators so two spellings of
-/// one path compare equal.
+/// An existing file is resolved through symlinks and `..`; when the file does
+/// not exist yet (or a symlinked component cannot be resolved), the deepest
+/// existing ancestor is canonicalized and the remaining lexical segments are
+/// normalized on top. This keeps open and restore checks consistent for paths
+/// that are equivalent on disk.
+fn canonical_key(path: &Path) -> PathBuf {
+    let lexical = normalize(path);
+    if let Ok(canonical) = std::fs::canonicalize(&lexical) {
+        return canonical;
+    }
+    if let Some(name) = lexical.file_name() {
+        if let Some(parent) = lexical.parent() {
+            if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+                let candidate = canonical_parent.join(name);
+                if let Ok(canonical) = std::fs::canonicalize(&candidate) {
+                    return canonical;
+                }
+                return candidate;
+            }
+        }
+    }
+    lexical
+}
+
+/// Lexical normalization removes `.` segments, collapses repeated separators,
+/// and resolves `..` against preceding normal components.
 fn normalize(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
-            std::path::Component::CurDir => {}
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else if !normalized.has_root() {
+                    normalized.push(component.as_os_str());
+                }
+            }
             other => normalized.push(other.as_os_str()),
         }
     }
@@ -77,6 +111,9 @@ mod tests {
         assert!(is_open_in_this_process(Path::new(
             "/tmp/./wgb-registry-a.db"
         )));
+        assert!(is_open_in_this_process(Path::new(
+            "/tmp/wgb-registry-sub/../wgb-registry-a.db"
+        )));
         unregister(path);
         assert!(!is_open_in_this_process(path));
     }
@@ -87,5 +124,31 @@ mod tests {
             normalize(Path::new("/tmp//./state.db")),
             normalize(Path::new("/tmp/state.db"))
         );
+    }
+
+    #[test]
+    fn normalization_resolves_parent_components() {
+        assert_eq!(
+            normalize(Path::new("/tmp/a/b/../state.db")),
+            PathBuf::from("/tmp/a/state.db")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registration_detects_symlink_and_parent_spellings() {
+        let root = std::env::temp_dir().join(format!("wg-basic-inuse-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        let database = root.join("real/state.db");
+        std::fs::write(&database, b"placeholder").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(root.join("real"), &link).unwrap();
+
+        register(&database);
+        assert!(is_open_in_this_process(&link.join("state.db")));
+        assert!(is_open_in_this_process(&root.join("link/../real/state.db")));
+        unregister(&link.join("state.db"));
+        assert!(!is_open_in_this_process(&database));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

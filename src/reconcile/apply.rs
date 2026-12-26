@@ -67,18 +67,19 @@ pub(crate) struct MutationBatchError {
 
 /// Whether a plan has reached the desired state.
 ///
-/// An empty plan has. A plan whose only leftovers are preshared-key sets has
-/// too: observation never returns the key bytes, so a successful set cannot
-/// be confirmed by reading it back. A leftover clear is not accepted, because
-/// presence of a key is observable and a clear that is still planned did not
-/// stick.
+/// An empty plan has. A plan whose only leftovers are writes that observation
+/// cannot confirm has too: observation never returns preshared-key bytes, and
+/// the AmneziaWG profile has no UAPI readback. A leftover preshared-key clear
+/// is not accepted, because presence of a key is observable and a clear that
+/// is still planned did not stick; nor is any observable kernel resource.
 pub(crate) fn plan_reached(plan: &super::planner::ExecutionPlan) -> bool {
-    plan.mutations.iter().all(is_unconfirmed_preshared_set)
+    plan.mutations.iter().all(is_unconfirmable_write)
 }
 
-fn is_unconfirmed_preshared_set(mutation: &Mutation) -> bool {
+fn is_unconfirmable_write(mutation: &Mutation) -> bool {
     use crate::wireguard::{FieldUpdate, PeerMutation};
     match mutation {
+        Mutation::ConfigureAmneziaProfile(_) => true,
         Mutation::ConfigureWireGuard(patch) => {
             matches!(patch.private_key, FieldUpdate::Keep)
                 && matches!(patch.listen_port, FieldUpdate::Keep)

@@ -115,8 +115,12 @@ pub fn install(root: &Path, binary: &Path, helper: &Path) -> Result<InstalledSta
         &helper_bytes,
     )?;
     let identity = launchd::resolve_service_identity(ServiceRole::Serve)?;
-    launchd::apply_service_ownership(root, &identity)?;
+    // Bind the identity before handing the layout to the management account:
+    // the receipt is rewritten atomically and must end up owned by the
+    // management identity that reads it, not left root-owned in its state
+    // directory.
     launchd::bind_management_identity(root, &identity)?;
+    launchd::apply_service_ownership(root, &identity)?;
 
     // The privileged daemon comes first: the management daemon retries the
     // socket at runtime, so load order is not the only ordering guarantee.
@@ -162,8 +166,16 @@ pub fn uninstall(root: &Path) -> Result<(), InstallError> {
     if !nix::unistd::Uid::effective().is_root() {
         return Err(InstallError::PrivilegeRequired);
     }
-    let _ = run(LaunchctlOperation::Bootout, ServiceRole::Serve);
-    let _ = run(LaunchctlOperation::Bootout, ServiceRole::Netd);
+    // Stop the management daemon before the privileged one, and prove each
+    // registration actually disappeared before removing any owned file.
+    for role in [ServiceRole::Serve, ServiceRole::Netd] {
+        if is_registered(role) {
+            run(LaunchctlOperation::Bootout, role)?;
+            if is_registered(role) {
+                return Err(InstallError::StillRegistered);
+            }
+        }
+    }
     launchd::uninstall_preserving_state(root)
 }
 

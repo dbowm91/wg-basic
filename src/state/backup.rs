@@ -327,6 +327,8 @@ fn stage_restore(
     let schema_version = inspection.schema_version()?;
     let persisted = inspection.load()?;
     validate_desired_state(&persisted.state).map_err(StateError::Validation)?;
+    let product = inspection.load_product()?;
+    super::store::product::validate_product(&persisted.state, &product.state)?;
     let metadata = inspection.installation_metadata()?;
     if metadata.installation_id != installation_id_from_path(candidate)? {
         return Err(StateError::Corrupt(
@@ -599,10 +601,23 @@ fn temporary_artifact(destination: &Path, suffix: &str) -> Result<PathBuf, State
     Ok(parent.join(format!(".{name}{suffix}.{}", std::process::id())))
 }
 
-/// Renames a finished artifact into its final name.
+/// Installs a finished artifact under its final name without overwriting.
+///
+/// A hard link is atomic and fails when the destination already exists, so a
+/// concurrent creator between destination inspection and installation is
+/// refused rather than silently replaced. The temporary name is then removed.
 fn promote(temporary: &Path, destination: &Path) -> Result<(), StateError> {
-    fs::rename(temporary, destination)
-        .map_err(|_| StateError::Corrupt("backup could not be installed"))?;
+    match fs::hard_link(temporary, destination) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(StateError::BackupDestinationExists {
+                path: destination.display().to_string(),
+            });
+        }
+        Err(_) => return Err(StateError::Corrupt("backup could not be installed")),
+    }
+    fs::remove_file(temporary)
+        .map_err(|_| StateError::Corrupt("backup temporary could not be removed"))?;
     sync_directory(&parent_of(destination)?)?;
     Ok(())
 }
@@ -758,6 +773,29 @@ mod tests {
             first,
             PathBuf::from("/var/lib/wg-basic/state.db.pre-restore")
         );
+    }
+
+    #[test]
+    fn promote_refuses_a_destination_that_appeared_after_inspection() {
+        use std::fs;
+
+        let root =
+            std::env::temp_dir().join(format!("wg-basic-promote-race-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        crate::state::privacy::restrict_directory(&root).unwrap();
+        let temporary = root.join("temporary");
+        let destination = root.join("destination.db");
+        fs::write(&temporary, b"replacement").unwrap();
+        fs::write(&destination, b"existing").unwrap();
+
+        let error = promote(&temporary, &destination).unwrap_err();
+        assert!(
+            matches!(error, StateError::BackupDestinationExists { .. }),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(&destination).unwrap(), b"existing");
+        assert_eq!(fs::read(&temporary).unwrap(), b"replacement");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

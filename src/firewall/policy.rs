@@ -4,7 +4,10 @@
 //! bounded set of source prefixes, and the NAT mode. Nothing else is expressible.
 
 use crate::{
-    domain::{InterfaceName, NetworkPolicyMode, NetworkPrefix},
+    domain::{
+        InterfaceName, NetworkPolicyMode, NetworkPrefix, MAX_TUNNEL_INGRESS_INTERFACES,
+        MAX_TUNNEL_INGRESS_PREFIXES,
+    },
     reconcile::ApplyStatus,
 };
 use serde::{Deserialize, Serialize};
@@ -134,7 +137,52 @@ impl DesiredNetworkPolicy {
         {
             return Err(FirewallError::InvalidPolicy);
         }
+        self.validate_tunnel_ingress()?;
         self.validate_mode()
+    }
+
+    fn validate_tunnel_ingress(&self) -> Result<(), FirewallError> {
+        if self.tunnel_ingress.is_empty() {
+            return Ok(());
+        }
+        if self.mode != NetworkPolicyMode::Gateway
+            || self.tunnel_ingress.len() > MAX_TUNNEL_INGRESS_INTERFACES
+        {
+            return Err(FirewallError::InvalidPolicy);
+        }
+        let mut interfaces = BTreeSet::new();
+        let mut total_prefixes = 0usize;
+        for entry in &self.tunnel_ingress {
+            if entry.source_prefixes.is_empty()
+                || !interfaces.insert(entry.interface.as_str().to_owned())
+            {
+                return Err(FirewallError::InvalidPolicy);
+            }
+            total_prefixes = total_prefixes.saturating_add(entry.source_prefixes.len());
+            if total_prefixes > MAX_TUNNEL_INGRESS_PREFIXES {
+                return Err(FirewallError::InvalidPolicy);
+            }
+            let mut prefixes = BTreeSet::new();
+            for prefix in &entry.source_prefixes {
+                let network = prefix.network();
+                let addr = network.addr();
+                let ipv6_link_local = match addr {
+                    std::net::IpAddr::V6(address) => address.is_unicast_link_local(),
+                    std::net::IpAddr::V4(_) => false,
+                };
+                if !prefixes.insert(prefix.to_string())
+                    || addr.is_unspecified()
+                    || addr.is_multicast()
+                    || addr.is_loopback()
+                    || ipv6_link_local
+                    || (addr.is_ipv6() && self.ipv6_forwarding != Ipv6Forwarding::Required)
+                    || !self.source_prefixes.contains(prefix)
+                {
+                    return Err(FirewallError::InvalidPolicy);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Validates the mode-specific contract.
@@ -664,6 +712,92 @@ mod tests {
         invalid.destination_prefixes = vec!["2001:db8:9::/64".parse().unwrap()];
         assert_eq!(
             invalid.validate(&interface),
+            Err(FirewallError::InvalidPolicy)
+        );
+    }
+
+    #[test]
+    fn tunnel_ingress_validation_is_structural_and_bounded() {
+        let (interface, policy) = fixture();
+        let mut valid = policy.clone();
+        valid.source_prefixes.push("10.9.0.0/24".parse().unwrap());
+        valid.tunnel_ingress = vec![
+            crate::domain::TunnelIngressPolicy {
+                interface: "wg0".parse().unwrap(),
+                source_prefixes: vec!["10.8.0.0/24".parse().unwrap()],
+            },
+            crate::domain::TunnelIngressPolicy {
+                interface: "awg0".parse().unwrap(),
+                source_prefixes: vec!["10.9.0.0/24".parse().unwrap()],
+            },
+        ];
+        assert!(valid.validate(&interface).is_ok());
+
+        let mut invalid = valid.clone();
+        invalid.tunnel_ingress[1].interface = "wg0".parse().unwrap();
+        assert_eq!(
+            invalid.validate(&interface),
+            Err(FirewallError::InvalidPolicy)
+        );
+
+        let mut invalid = valid.clone();
+        invalid.tunnel_ingress[0].source_prefixes.clear();
+        assert_eq!(
+            invalid.validate(&interface),
+            Err(FirewallError::InvalidPolicy)
+        );
+
+        let mut invalid = valid.clone();
+        invalid.tunnel_ingress[1].source_prefixes = vec!["224.0.0.1/32".parse().unwrap()];
+        assert_eq!(
+            invalid.validate(&interface),
+            Err(FirewallError::InvalidPolicy)
+        );
+
+        let mut invalid = valid.clone();
+        invalid.tunnel_ingress[0]
+            .source_prefixes
+            .push("10.8.0.0/24".parse().unwrap());
+        assert_eq!(
+            invalid.validate(&interface),
+            Err(FirewallError::InvalidPolicy)
+        );
+
+        let mut invalid = valid.clone();
+        invalid.tunnel_ingress[1].source_prefixes = vec!["10.10.0.0/24".parse().unwrap()];
+        assert_eq!(
+            invalid.validate(&interface),
+            Err(FirewallError::InvalidPolicy)
+        );
+
+        let mut host_only = valid.clone();
+        host_only.mode = NetworkPolicyMode::HostOnly;
+        host_only.ipv4_forwarding = Ipv4Forwarding::NotRequired;
+        host_only.nat = NatMode::Disabled;
+        assert_eq!(
+            host_only.validate(&interface),
+            Err(FirewallError::InvalidPolicy)
+        );
+
+        let mut ipv6 = fixture().1;
+        ipv6.source_prefixes.push("fd00::/64".parse().unwrap());
+        ipv6.tunnel_ingress = vec![crate::domain::TunnelIngressPolicy {
+            interface: "wg0".parse().unwrap(),
+            source_prefixes: vec!["fd00::/64".parse().unwrap()],
+        }];
+        assert_eq!(ipv6.validate(&interface), Err(FirewallError::InvalidPolicy));
+        ipv6.ipv6_forwarding = Ipv6Forwarding::Required;
+        assert!(ipv6.validate(&interface).is_ok());
+
+        let mut too_many_interfaces = valid;
+        too_many_interfaces.tunnel_ingress = (0..=MAX_TUNNEL_INGRESS_INTERFACES)
+            .map(|index| crate::domain::TunnelIngressPolicy {
+                interface: format!("tun{index}").parse().unwrap(),
+                source_prefixes: vec!["10.8.0.0/24".parse().unwrap()],
+            })
+            .collect();
+        assert_eq!(
+            too_many_interfaces.validate(&interface),
             Err(FirewallError::InvalidPolicy)
         );
     }

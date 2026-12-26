@@ -443,7 +443,10 @@ impl ManagementService {
                 let presented = guard
                     .presented_token(head)
                     .expect("authentication resolved only from a presented cookie");
-                self.api.logout(&presented).await
+                match self.api.logout(&presented).await {
+                    Ok(response) => response,
+                    Err(error) => response_for_worker_error(error),
+                }
             }
             Route::Session => {
                 let Some(session) = self.api.authenticate(head).await else {
@@ -598,6 +601,10 @@ impl ManagementService {
                 if !self.metrics_enabled {
                     return response::not_found();
                 }
+                match self.api.admit_metrics(peer) {
+                    super::Admission::Refused { .. } => return response::unavailable(),
+                    super::Admission::Allowed { .. } => {}
+                }
                 let snapshot = self.aggregate_metrics().await;
                 json_response(
                     eggserve_primitives::StatusCode::OK,
@@ -612,6 +619,10 @@ impl ManagementService {
             Route::MetricsPrometheus => {
                 if !self.metrics_enabled {
                     return response::not_found();
+                }
+                match self.api.admit_metrics(peer) {
+                    super::Admission::Refused { .. } => return response::unavailable(),
+                    super::Admission::Allowed { .. } => {}
                 }
                 let snapshot = self.aggregate_metrics().await;
                 let body = format_prometheus_exposition(snapshot, crate::release::PACKAGE_VERSION);
@@ -1112,27 +1123,44 @@ fn response_for_worker_error(error: WorkerError) -> Response {
     }
 }
 
+/// Whether a request is refused by a check that needs no body.
+///
+/// The transport asks this when choosing a body policy and `call` asks it again
+/// before reading; keeping one predicate means a refused request cannot be
+/// buffered and an accepted one cannot skip its body.
+fn head_is_refused(api: &AuthenticatedApi, head: &RequestHead, matched: Route) -> bool {
+    let guard = api.guard();
+    guard.check_host(head).is_err()
+        || !matched.accepts(head.method().as_str())
+        || guard.check_origin(head).is_err()
+}
+
 impl Service for ManagementService {
     /// Only login and the explicitly bounded product mutation routes carry bodies.
     ///
-    /// The runtime consults this before routing, so a body on any other route is
-    /// refused by the transport rather than by application code. Each permitted
-    /// route has its own bound, checked again by its handler.
+    /// The runtime consults this before reading anything, so a body on any other
+    /// route is refused by the transport rather than by application code. A
+    /// request a body-independent check already refuses is streamed, letting
+    /// `call` deliver the refusal without consuming (or waiting for) the
+    /// attacker-supplied body. Accepted requests stay on the transport's
+    /// pre-buffer so its body deadline keeps its bounded `408` answer. Each
+    /// permitted route has its own bound, checked again by its handler.
     fn request_body_policy(&self, head: &RequestHead) -> RequestBodyPolicy {
         let matched = route(head.target().path());
-        match matched {
-            matched if request_has_body(matched, head.method().as_str()) => {
-                RequestBodyPolicy::Buffer {
-                    max_bytes: (if matches!(matched, Route::Login) {
-                        LOGIN_BODY_LIMIT
-                    } else if matches!(matched, Route::EnrollmentConsume(_)) {
-                        super::api::ENROLLMENT_BODY_LIMIT
-                    } else {
-                        PRODUCT_BODY_LIMIT
-                    }) as u64,
-                }
-            }
-            _ => RequestBodyPolicy::Reject,
+        if !request_has_body(matched, head.method().as_str()) {
+            return RequestBodyPolicy::Reject;
+        }
+        let max_bytes = (if matches!(matched, Route::Login) {
+            LOGIN_BODY_LIMIT
+        } else if matches!(matched, Route::EnrollmentConsume(_)) {
+            super::api::ENROLLMENT_BODY_LIMIT
+        } else {
+            PRODUCT_BODY_LIMIT
+        }) as u64;
+        if head_is_refused(&self.api, head, matched) {
+            RequestBodyPolicy::Stream { max_bytes }
+        } else {
+            RequestBodyPolicy::Buffer { max_bytes }
         }
     }
 
@@ -1157,6 +1185,12 @@ impl Service for ManagementService {
         let accepts_body = request_has_body(matched, head.method().as_str());
         let service = self.clone();
         Box::pin(async move {
+            // Host, route/method, and Origin are pure checks that need no body.
+            // Refusing before reading the body keeps an unaccepted request from
+            // consuming the buffered body budget or stalling on a slow sender.
+            if head_is_refused(&service.api, &head, matched) {
+                return Ok(service.dispatch(&head, &[], peer).await);
+            }
             // The body is read only for routes whose body policy allows
             // it. Every other route is `Reject`, so the runtime never hands one
             // bytes to buffer.
@@ -1178,21 +1212,30 @@ impl Service for ManagementService {
 async fn collect_bounded_body(mut body: eggserve_primitives::RequestBody, limit: usize) -> Vec<u8> {
     let mut collected = Vec::new();
     while let Some(chunk) = body.next().await {
-        let Ok(chunk) = chunk else {
-            // A transport error mid-body is indistinguishable from an empty body
-            // to the route, which will refuse it as malformed.
-            break;
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(eggserve_primitives::RequestBodyError::LimitExceeded { .. })
+            | Err(eggserve_primitives::RequestBodyError::DeclaredLengthTooLarge { .. }) => {
+                return overflow_marker(limit);
+            }
+            Err(_) => {
+                // A transport error mid-body is indistinguishable from an empty body
+                // to the route, which will refuse it as malformed.
+                break;
+            }
         };
         if collected.len().saturating_add(chunk.len()) > limit {
-            // Pad to exactly the limit so the route's own bound is the one that
-            // rejects it. Truncating below the limit would turn an oversized
-            // request into a well-formed smaller one.
-            collected.resize(limit, 0);
-            return collected;
+            return overflow_marker(limit);
         }
         collected.extend_from_slice(&chunk);
     }
     collected
+}
+
+/// Returns one byte more than the route bound so the route's `> limit` check
+/// refuses the request instead of parsing a silently truncated body.
+fn overflow_marker(limit: usize) -> Vec<u8> {
+    vec![0; limit.saturating_add(1)]
 }
 
 #[derive(serde::Deserialize)]
@@ -1688,6 +1731,26 @@ mod tests {
             panic!("the supplied key must be visible so it can be rejected");
         };
         assert!(parse_preshared(&value, true).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_body_is_reported_instead_of_truncated_to_the_limit() {
+        let exact = eggserve_primitives::RequestBody::from_bytes(vec![b'a'; 8], 64);
+        assert_eq!(collect_bounded_body(exact, 8).await.len(), 8);
+
+        let over_within_transport = eggserve_primitives::RequestBody::from_bytes(vec![b'a'; 9], 64);
+        assert_eq!(
+            collect_bounded_body(over_within_transport, 8).await.len(),
+            9,
+            "the route must see one byte past its bound so its 413 check fires"
+        );
+
+        let transport_enforced = eggserve_primitives::RequestBody::from_bytes(vec![b'a'; 9], 8);
+        assert_eq!(
+            collect_bounded_body(transport_enforced, 8).await.len(),
+            9,
+            "a transport limit error is an overflow, not an empty truncated body"
+        );
     }
 
     #[test]

@@ -745,16 +745,16 @@ pub fn install_local(candidate: &Path) -> Result<(), String> {
     }
     let _lock = InstallLock::acquire(&lock_path).map_err(|error| error.to_string())?;
 
+    let binary_sha256 = sha256(&fs::read(&candidate).map_err(|_| "candidate cannot be read")?);
     let old = read_metadata(system_dir)?;
     if let Some(previous) = &old {
-        if previous.version != version {
-            crate::release::require_newer(&previous.version, version).map_err(|_| {
-                "installed version is newer than the candidate; downgrade is not supported"
-                    .to_owned()
-            })?;
-        }
+        check_install_version(
+            &previous.version,
+            &previous.binary_sha256,
+            version,
+            &binary_sha256,
+        )?;
     }
-    let binary_sha256 = sha256(&fs::read(&candidate).map_err(|_| "candidate cannot be read")?);
     // An existing destination is replaceable only after the receipt and the
     // current bytes agree, or when an interrupted first install left the exact
     // same root-owned candidate bytes in place.
@@ -971,14 +971,37 @@ fn run_install_health_smoke() -> Result<(), String> {
     )
     .map_err(|_| "invalid serve service specification")?;
     let mut manager = SystemdManager::new(SystemExecutor::default(), install);
-    manager
-        .stop(&spec, Duration::from_secs(15))
-        .map_err(|_| "could not quiesce serve for read-only doctor inspection")?;
-
-    manager
-        .start(&spec, Duration::from_secs(20))
-        .map_err(|_| "doctor preflight or serve restart failed")?;
+    require_completed_transition(
+        manager.stop(&spec, Duration::from_secs(15)),
+        "quiescing serve for read-only doctor inspection",
+    )?;
+    require_completed_transition(
+        manager.start(&spec, Duration::from_secs(20)),
+        "doctor preflight or serve restart",
+    )?;
     check_health_endpoint()
+}
+
+/// Requires one Eggup transition to report success and its own completion.
+///
+/// A returned error and a transition that did not reach its desired state are
+/// both failures. The detail is product-generated and bounded, but it is
+/// truncated here as well so an error line stays bounded.
+fn require_completed_transition(
+    transition: Result<eggup_service::TransitionResult, eggup_service::ServiceError>,
+    action: &str,
+) -> Result<(), String> {
+    let transition = transition.map_err(|error| format!("{action} failed: {error}"))?;
+    if transition.completed() {
+        return Ok(());
+    }
+    let detail: String = transition.detail.chars().take(160).collect();
+    let detail = detail.trim();
+    if detail.is_empty() {
+        Err(format!("{action} could not be proven"))
+    } else {
+        Err(format!("{action} could not be proven: {detail}"))
+    }
 }
 
 fn check_health_endpoint() -> Result<(), String> {
@@ -1013,6 +1036,31 @@ fn check_health_endpoint() -> Result<(), String> {
         return Err("post-install management health endpoint did not return HTTP 200".into());
     }
     Ok(())
+}
+
+/// Applies the local install version policy against an existing receipt.
+///
+/// A newer release is accepted. The same release is accepted only for the
+/// byte-identical binary, so a same-version install repairs owned files
+/// instead of silently replacing one build with another under the same
+/// version. A downgrade is refused.
+fn check_install_version(
+    previous_version: &str,
+    previous_binary_sha256: &str,
+    candidate_version: &str,
+    candidate_binary_sha256: &str,
+) -> Result<(), String> {
+    if previous_version == candidate_version {
+        if previous_binary_sha256 == candidate_binary_sha256 {
+            Ok(())
+        } else {
+            Err("same-version install requires the byte-identical installed binary; replacing it with another artifact under the same version is refused".into())
+        }
+    } else {
+        crate::release::require_newer(previous_version, candidate_version).map_err(|_| {
+            "installed version is newer than the candidate; downgrade is not supported".to_owned()
+        })
+    }
 }
 
 fn require_effective_root(uid: u32) -> Result<(), String> {
@@ -1146,16 +1194,16 @@ fn install_unit(
     if refresh {
         verify_owned_file(Path::new(path), &sha256(definition.as_bytes()), 0)
             .map_err(|_| "modified systemd unit refused")?;
-        manager
-            .stop(&spec, std::time::Duration::from_secs(15))
-            .map_err(|_| "owned service could not be stopped")?;
+        require_completed_transition(
+            manager.stop(&spec, std::time::Duration::from_secs(15)),
+            "stopping the owned service for refresh",
+        )?;
     }
-    manager
-        .install(&spec)
-        .map_err(|_| "systemd refused the owned unit installation")?;
-    manager
-        .start(&spec, std::time::Duration::from_secs(20))
-        .map_err(|error| format!("systemd could not start the product service: {error}"))?;
+    require_completed_transition(manager.install(&spec), "installing the owned systemd unit")?;
+    require_completed_transition(
+        manager.start(&spec, std::time::Duration::from_secs(20)),
+        "starting the product service",
+    )?;
     Ok(())
 }
 
@@ -1320,5 +1368,15 @@ mod tests {
     fn non_root_install_refuses_before_any_install_action() {
         assert!(require_effective_root(1000).is_err());
         assert!(require_effective_root(0).is_ok());
+    }
+
+    #[test]
+    fn install_version_policy_requires_newer_or_byte_identical_same_version() {
+        let digest = "a".repeat(64);
+        let other = "b".repeat(64);
+        assert!(check_install_version("0.1.0", &digest, "0.2.0", &other).is_ok());
+        assert!(check_install_version("0.1.0", &digest, "0.1.0", &digest).is_ok());
+        assert!(check_install_version("0.1.0", &digest, "0.1.0", &other).is_err());
+        assert!(check_install_version("0.2.0", &digest, "0.1.0", &other).is_err());
     }
 }

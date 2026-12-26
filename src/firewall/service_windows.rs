@@ -100,6 +100,12 @@ impl FirewallService {
             })
             .collect();
         let decision = windows::decide_nat(&observed, &owned, &prefix);
+        // Refuse before touching forwarding: a foreign NetNAT means this
+        // apply changes nothing.
+        if matches!(&decision, NatDecision::Refuse { .. }) {
+            return Err(FirewallError::ForeignNetNat);
+        }
+        let filter = listen_filter(installation_id, interface)?;
         let previous = wg_basic_win32_sys::ipv4_forwarding_enabled()
             .map_err(|_| FirewallError::BackendFailure)?;
         let record = match read_receipt() {
@@ -109,35 +115,57 @@ impl FirewallService {
             },
             None => windows::forwarding_on_apply(previous),
         };
-        if !previous {
-            wg_basic_win32_sys::set_ipv4_forwarding(true)
-                .map_err(|_| FirewallError::BackendFailure)?;
-        }
-        let _created = match decision {
-            NatDecision::Refuse { .. } => return Err(FirewallError::ForeignNetNat),
-            NatDecision::Adopt { .. } => false,
-            NatDecision::Create { name, prefix } => {
-                wg_basic_win32_sys::create_nat(&name, &prefix)
+        let mut forwarding_changed = false;
+        let mut created_nat = false;
+        let mut installed_filter = false;
+        let outcome = (|| -> Result<(), FirewallError> {
+            if !previous {
+                wg_basic_win32_sys::set_ipv4_forwarding(true)
                     .map_err(|_| FirewallError::BackendFailure)?;
-                true
+                forwarding_changed = true;
             }
-        };
-        let filter_name = listen_filter(installation_id, interface)?;
-        if let Some(name) = &filter_name {
-            wg_basic_win32_sys::install_filter(name, listen_port(interface)?)
-                .map_err(|_| FirewallError::BackendFailure)?;
+            match &decision {
+                NatDecision::Create { name, prefix } => {
+                    wg_basic_win32_sys::create_nat(name, prefix)
+                        .map_err(|_| FirewallError::BackendFailure)?;
+                    created_nat = true;
+                }
+                NatDecision::Adopt { .. } | NatDecision::Refuse { .. } => {}
+            }
+            if let Some((name, port)) = &filter {
+                wg_basic_win32_sys::install_filter(name, *port)
+                    .map_err(|_| FirewallError::BackendFailure)?;
+                installed_filter = true;
+            }
+            write_receipt(&GatewayReceipt {
+                nat_name: owned.clone(),
+                filter_name: filter.as_ref().map(|(name, _)| name.clone()),
+                previous_enabled: record.previous_enabled,
+                changed_by_us: record.changed_by_us,
+            })
+        })();
+        if let Err(error) = outcome {
+            if installed_filter {
+                if let Some((name, _)) = &filter {
+                    let _ = wg_basic_win32_sys::delete_filter(name);
+                }
+            }
+            if created_nat {
+                if let NatDecision::Create { name, .. } = &decision {
+                    let _ = wg_basic_win32_sys::delete_nat(name);
+                }
+            }
+            if forwarding_changed {
+                let _ = wg_basic_win32_sys::set_ipv4_forwarding(previous);
+            }
+            let _ = std::fs::remove_file(receipt_path());
+            return Err(error);
         }
-        write_receipt(&GatewayReceipt {
-            nat_name: owned,
-            filter_name,
-            previous_enabled: record.previous_enabled,
-            changed_by_us: record.changed_by_us,
-        })?;
         Ok(FirewallApplyReceipt {
             wireguard_interface: interface.clone(),
             status: ApplyStatus::Applied,
             actions: vec![super::policy::FirewallActionKind::EnableIpv4Forwarding],
-            forwarding_changed: record.changed_by_us && !previous,
+            forwarding_changed: forwarding_changed && record.changed_by_us,
             table_changed: false,
             failure: None,
             warnings: Vec::new(),
@@ -230,9 +258,9 @@ fn listen_port(interface: &InterfaceName) -> Result<u16, FirewallError> {
 fn listen_filter(
     installation: InstallationId,
     interface: &InterfaceName,
-) -> Result<Option<String>, FirewallError> {
+) -> Result<Option<(String, u16)>, FirewallError> {
     let port = listen_port(interface)?;
-    Ok(Some(format!("wg-basic-{installation}-udp-{port}")))
+    Ok(Some((format!("wg-basic-{installation}-udp-{port}"), port)))
 }
 
 fn receipt_path() -> std::path::PathBuf {

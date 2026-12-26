@@ -1,10 +1,10 @@
 //! Fail-closed update policy and crash-durable transaction journal.
 //!
 //! Release authenticity is always verified before manifest projection. The
-//! Production update authenticates releases with HTTPS plus manifest-bound SHA-256
-//! integrity (checksums-only, eggsact-shaped). An optional Minisign trust root
-//! remains unprovisioned; fixture signing exercises the signed path only.
-//! it; update entrypoints therefore refuse to discover or acquire releases.
+//! production update authenticates releases with HTTPS plus manifest-bound SHA-256
+//! integrity (checksums-only). Minisign authentication is used only when an
+//! explicit trust root is supplied or fixture signing is enabled; the production
+//! Minisign trust root remains unprovisioned.
 
 use eggup_acquisition::{
     AcquisitionRequest, AcquisitionTransport, CancelFlag, FetchLimits, FetchOutcome,
@@ -1151,34 +1151,55 @@ fn validate_running_product_health(expected: &StateIdentity) -> Result<(), Strin
 
 fn fail_before_services(journal: &UpdateJournal, cause: String) -> Result<(), String> {
     let path = Path::new(UPDATE_JOURNAL_PATH);
-    let current = read_journal(path)
+    let on_disk = read_journal(path)
         .map_err(|_| "update journal is unavailable; manual recovery is required")?;
-    let rolling = if current.phase == UpdatePhase::RollingBack {
-        current
-    } else {
-        advance_journal(path, &current, UpdatePhase::RollingBack)
-            .map_err(|_| "could not persist pre-update rollback phase")?
-    };
-    let expected = journal
-        .old_state_identity
-        .as_ref()
-        .ok_or("pre-update rollback lacks state identity evidence")?;
-    let old_binary = crate::distribution::verify_owned_file(
+    let mut desired = on_disk.clone();
+    if desired.old_state_identity.is_none() {
+        desired.old_state_identity = journal.old_state_identity.clone();
+    }
+    if desired.phase != UpdatePhase::RollingBack {
+        desired.phase = UpdatePhase::RollingBack;
+    }
+    let rolling = replace_journal(path, &on_disk, desired)
+        .map_err(|_| "could not persist pre-update rollback phase")?;
+    if crate::distribution::verify_owned_file(
         Path::new(crate::distribution::BINARY_PATH),
         &journal.old_binary_sha256,
         0,
     )
-    .is_ok();
-    let state = read_state_identity(Path::new(crate::distribution::STATE_PATH));
-    if !old_binary || state.as_ref() != Ok(expected) {
+    .is_err()
+    {
         mark_recovery_required(path);
         return Err(
             "pre-update failure left an unproven binary/state pair; operator recovery is required"
                 .into(),
         );
     }
+    let state = read_state_identity(Path::new(crate::distribution::STATE_PATH));
+    let expected = match rolling.old_state_identity.clone() {
+        Some(expected) => {
+            if state.as_ref() != Ok(&expected) {
+                mark_recovery_required(path);
+                return Err(
+                    "pre-update failure left an unproven binary/state pair; operator recovery is required"
+                        .into(),
+                );
+            }
+            expected
+        }
+        None => match state {
+            Ok(observed) => observed,
+            Err(_) => {
+                mark_recovery_required(path);
+                return Err(
+                    "pre-update failure left an unproven binary/state pair; operator recovery is required"
+                        .into(),
+                );
+            }
+        },
+    };
     if let Err(error) =
-        start_owned_services().and_then(|_| validate_running_product_health(expected))
+        start_owned_services().and_then(|_| validate_running_product_health(&expected))
     {
         let _ = stop_owned_services();
         mark_recovery_required(path);
@@ -1188,7 +1209,6 @@ fn fail_before_services(journal: &UpdateJournal, cause: String) -> Result<(), St
     }
     advance_journal(path, &rolling, UpdatePhase::RolledBack)
         .map_err(|_| "pre-update rollback result could not be persisted")?;
-    let _ = journal;
     Err(cause)
 }
 
@@ -2028,7 +2048,6 @@ pub fn apply() -> Result<(), String> {
         return Err("installation changed during release acquisition; retry update".into());
     }
     require_running_owned_services()?;
-    let old_state_identity = read_state_identity(Path::new(crate::distribution::STATE_PATH))?;
     let rollback_root = Path::new(ROLLBACK_DIR);
     ensure_root_private_directory(rollback_root, system_dir)?;
     let transaction_id = uuid::Uuid::new_v4().to_string();
@@ -2052,7 +2071,7 @@ pub fn apply() -> Result<(), String> {
         state_backup_sha256: None,
         manifest_sha256: Some(release.manifest_sha256.clone()),
         signing_key_id: signing_key_id.clone(),
-        old_state_identity: Some(old_state_identity.clone()),
+        old_state_identity: None,
     };
     write_journal(Path::new(UPDATE_JOURNAL_PATH), &journal)
         .map_err(|_| "could not persist update transaction journal")?;
@@ -2065,6 +2084,29 @@ pub fn apply() -> Result<(), String> {
     if let Err(error) = stop_management_service() {
         return fail_before_services(&journal, error);
     }
+    let journal_path = PathBuf::from(UPDATE_JOURNAL_PATH);
+    // Capture identity only after the state writer is stopped: acquisition may
+    // have taken long enough for the live service to accept new mutations.
+    let old_state_identity = match read_state_identity(Path::new(crate::distribution::STATE_PATH)) {
+        Ok(identity) => identity,
+        Err(error) => return fail_before_services(&journal, error),
+    };
+    journal.old_state_identity = Some(old_state_identity.clone());
+    let current_journal = match read_journal(&journal_path) {
+        Ok(current) => current,
+        Err(_) => {
+            return fail_before_services(&journal, "update journal could not be revalidated".into())
+        }
+    };
+    journal = match replace_journal(&journal_path, &current_journal, journal.clone()) {
+        Ok(updated) => updated,
+        Err(_) => {
+            return fail_before_services(
+                &journal,
+                "could not persist quiesced state identity".into(),
+            )
+        }
+    };
     let backup = match create_state_backup(&transaction_id, &transaction_dir, &old_state_identity) {
         Ok(path) => path,
         Err(error) => return fail_before_services(&journal, error),
@@ -2117,7 +2159,6 @@ pub fn apply() -> Result<(), String> {
     new_install.source_release = Some(selection.tag_name.clone());
     new_install.release_manifest_sha256 = Some(release.manifest_sha256.clone());
     new_install.signing_key_id = signing_key_id;
-    let journal_path = PathBuf::from(UPDATE_JOURNAL_PATH);
     let old_binary_for_restore = runtime_old_binary_path(&transaction_id);
     let backup_for_restore = backup.clone();
     let restore_succeeded = std::cell::Cell::new(false);
@@ -2459,8 +2500,11 @@ pub fn recover() -> Result<(), String> {
         );
     }
 
-    let needs_state_restore =
-        recovery_requires_state_restore(journal.phase, current_digest == candidate_digest);
+    let needs_state_restore = recovery_requires_state_restore(
+        journal.phase,
+        current_digest == candidate_digest,
+        journal.state_backup_sha256.is_some(),
+    );
     if needs_state_restore {
         if let Err(error) = validate_state_backup(&journal)
             .and_then(|_| ensure_runtime_old_binary(&journal).map(|_| ()))
@@ -2533,10 +2577,6 @@ pub fn recover() -> Result<(), String> {
         return Err("restored binary permissions could not be safely repaired".into());
     }
 
-    let old_identity = journal
-        .old_state_identity
-        .as_ref()
-        .ok_or("update journal lacks typed pre-update state evidence")?;
     let restored_identity = match read_state_identity(Path::new(crate::distribution::STATE_PATH)) {
         Ok(identity) => identity,
         Err(error) => {
@@ -2546,13 +2586,28 @@ pub fn recover() -> Result<(), String> {
             ));
         }
     };
-    if &restored_identity != old_identity {
-        mark_recovery_required(journal_path);
-        return Err(
-            "restored state identity differs from the pre-update record; services remain stopped"
-                .into(),
-        );
-    }
+    let expected_identity = match journal.old_state_identity.as_ref() {
+        Some(old_identity) => {
+            if &restored_identity != old_identity {
+                mark_recovery_required(journal_path);
+                return Err(
+                    "restored state identity differs from the pre-update record; services remain stopped"
+                        .into(),
+                );
+            }
+            old_identity.clone()
+        }
+        None => {
+            if needs_state_restore {
+                mark_recovery_required(journal_path);
+                return Err(
+                    "restored state lacks typed pre-update evidence; services remain stopped"
+                        .into(),
+                );
+            }
+            restored_identity
+        }
+    };
     let old_install = match load_old_install_metadata(&journal) {
         Ok(metadata) => metadata,
         Err(error) => {
@@ -2570,7 +2625,7 @@ pub fn recover() -> Result<(), String> {
         }
     }
     if let Err(error) =
-        start_owned_services().and_then(|_| validate_running_product_health(old_identity))
+        start_owned_services().and_then(|_| validate_running_product_health(&expected_identity))
     {
         let _ = stop_owned_services();
         mark_recovery_required(journal_path);
@@ -2578,7 +2633,10 @@ pub fn recover() -> Result<(), String> {
             "prior generation was restored but failed recovery health: {error}"
         ));
     }
-    journal = advance_journal(journal_path, &journal, UpdatePhase::RolledBack)
+    let mut completed = journal.clone();
+    completed.old_state_identity = Some(expected_identity);
+    completed.phase = UpdatePhase::RolledBack;
+    journal = replace_journal(journal_path, &journal, completed)
         .map_err(|_| "recovered rollback completion could not be persisted")?;
     let _ = fs::remove_file(runtime_old_binary_path(&journal.transaction_id));
     println!(
@@ -2592,16 +2650,21 @@ pub fn recover() -> Result<(), String> {
 /// old generation. The journal phase is authoritative even when Eggup already
 /// restored the old binary: a candidate may have migrated state before the
 /// updater was killed.
-fn recovery_requires_state_restore(phase: UpdatePhase, candidate_is_installed: bool) -> bool {
-    candidate_is_installed
-        || matches!(
-            phase,
-            UpdatePhase::BinaryCommitted
-                | UpdatePhase::CandidateStarted
-                | UpdatePhase::CandidateHealthy
-                | UpdatePhase::RollingBack
-                | UpdatePhase::RecoveryRequired
-        )
+fn recovery_requires_state_restore(
+    phase: UpdatePhase,
+    candidate_is_installed: bool,
+    has_state_backup: bool,
+) -> bool {
+    if candidate_is_installed {
+        return true;
+    }
+    match phase {
+        UpdatePhase::BinaryCommitted
+        | UpdatePhase::CandidateStarted
+        | UpdatePhase::CandidateHealthy => true,
+        UpdatePhase::RollingBack | UpdatePhase::RecoveryRequired => has_state_backup,
+        _ => false,
+    }
 }
 
 fn validate_transaction_directory(journal: &UpdateJournal) -> Result<(), String> {
@@ -2972,10 +3035,25 @@ mod tests {
             UpdatePhase::BinaryCommitted,
             UpdatePhase::CandidateStarted,
             UpdatePhase::CandidateHealthy,
-            UpdatePhase::RollingBack,
-            UpdatePhase::RecoveryRequired,
         ] {
-            assert!(recovery_requires_state_restore(phase, false), "{phase:?}");
+            assert!(
+                recovery_requires_state_restore(phase, false, true),
+                "{phase:?}"
+            );
+            assert!(
+                recovery_requires_state_restore(phase, false, false),
+                "{phase:?}"
+            );
+        }
+        for phase in [UpdatePhase::RollingBack, UpdatePhase::RecoveryRequired] {
+            assert!(
+                recovery_requires_state_restore(phase, false, true),
+                "{phase:?}"
+            );
+            assert!(
+                !recovery_requires_state_restore(phase, false, false),
+                "{phase:?}"
+            );
         }
         for phase in [
             UpdatePhase::Prepared,
@@ -2984,13 +3062,26 @@ mod tests {
             UpdatePhase::Committed,
             UpdatePhase::RolledBack,
         ] {
-            assert!(!recovery_requires_state_restore(phase, false), "{phase:?}");
+            assert!(
+                !recovery_requires_state_restore(phase, false, true),
+                "{phase:?}"
+            );
+            assert!(
+                !recovery_requires_state_restore(phase, false, false),
+                "{phase:?}"
+            );
         }
         // Eggup can restore the old binary before the outer journal advances;
         // candidate identity still requires restoring state.
         assert!(recovery_requires_state_restore(
             UpdatePhase::ServicesStopped,
+            true,
             true
+        ));
+        assert!(recovery_requires_state_restore(
+            UpdatePhase::Prepared,
+            true,
+            false
         ));
     }
 

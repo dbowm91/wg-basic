@@ -349,7 +349,9 @@ impl OriginPolicy {
             // `__Host-` exists to prevent.
             return Err(OriginConfigError::NotAnAuthority(external.to_owned()));
         }
-        let _ = bind;
+        if !bind.ip().is_loopback() {
+            return Err(OriginConfigError::HttpsClaimWithoutProxy);
+        }
         Ok(Self {
             allowed_hosts: allowed_hosts_for(&canonical, &[]),
             canonical,
@@ -667,6 +669,28 @@ mod tests {
         assert!(
             OriginPolicy::behind_https_proxy(bind(8000), "http://vpn.example.com").is_err(),
             "an external origin over plain HTTP would claim a stable public name insecurely"
+        );
+    }
+
+    #[test]
+    fn a_proxy_deployment_refuses_a_routable_bind() {
+        let routable: SocketAddr = "0.0.0.0:8000".parse().unwrap();
+        assert_eq!(
+            OriginPolicy::behind_https_proxy(routable, "https://vpn.example.com").unwrap_err(),
+            OriginConfigError::HttpsClaimWithoutProxy,
+            "a routable listener cannot claim an https origin without TLS"
+        );
+        // Case-insensitive scheme parsing still reaches the same refusal.
+        assert_eq!(
+            OriginPolicy::behind_https_proxy(routable, "HTTPS://vpn.example.com").unwrap_err(),
+            OriginConfigError::HttpsClaimWithoutProxy
+        );
+        let uppercase = OriginPolicy::behind_https_proxy(bind(8000), "HTTPS://vpn.example.com")
+            .expect("an uppercase https scheme names the same secure origin");
+        assert!(uppercase.is_secure());
+        assert_eq!(
+            uppercase.canonical.as_header_value(),
+            "https://vpn.example.com"
         );
     }
 

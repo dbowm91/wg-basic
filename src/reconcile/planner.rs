@@ -217,7 +217,13 @@ pub(crate) fn plan_execution(
             plan_wireguard(desired, observed, created, psk_cache, &mut mutations)?;
             if desired.dataplane_protocol == DataplaneProtocol::AmneziaWireGuard {
                 if let Some(profile) = &desired.amnezia_profile {
-                    mutations.push(Mutation::ConfigureAmneziaProfile(profile.clone()));
+                    let satisfied = !created
+                        && psk_cache.is_some_and(|cache| {
+                            cache.profile_satisfied(&desired.interface, profile)
+                        });
+                    if !satisfied {
+                        mutations.push(Mutation::ConfigureAmneziaProfile(profile.clone()));
+                    }
                 }
             }
             #[cfg(target_os = "linux")]
@@ -828,6 +834,51 @@ mod tests {
             .unwrap()
             .mutations
             .is_empty());
+    }
+
+    #[test]
+    fn an_applied_amnezia_profile_is_not_replanned_while_the_link_persists() {
+        let mut wanted = desired();
+        wanted.dataplane_protocol = DataplaneProtocol::AmneziaWireGuard;
+        wanted.amnezia_profile = Some(crate::domain::AmneziaInterfaceProfile::recommended());
+        let mut state = observed();
+        state.link_kind = Some(ObservedLinkKind::AmneziaWireGuard);
+        state.admin_up = Some(true);
+        state.addresses = vec!["10.0.0.1/24".parse().unwrap()];
+        state.routes = vec![ObservedRoute {
+            destination: "10.1.0.0/16".parse().unwrap(),
+            gateway: None,
+            output_interface: Some(7),
+        }];
+        let planned = plan_execution(&wanted, &state, None).unwrap();
+        assert!(matches!(
+            planned.mutations.as_slice(),
+            [Mutation::ConfigureAmneziaProfile(profile)]
+                if Some(profile) == wanted.amnezia_profile.as_ref()
+        ));
+
+        let cache = super::super::psk_cache::PresharedKeyApplyCache::default();
+        cache.record_desired_interface(&wanted);
+        let planned = plan_execution(&wanted, &state, Some(&cache)).unwrap();
+        assert!(planned.mutations.is_empty());
+        assert!(super::super::apply::plan_reached(&planned));
+
+        let mut recreated = state.clone();
+        recreated.ifindex = None;
+        recreated.link_kind = None;
+        recreated.admin_up = None;
+        recreated.addresses.clear();
+        recreated.routes.clear();
+        recreated.interface_alias = None;
+        let planned = plan_execution(&wanted, &recreated, Some(&cache)).unwrap();
+        assert!(planned
+            .mutations
+            .iter()
+            .any(|mutation| matches!(mutation, Mutation::CreateAmneziaWireGuardLink { .. })));
+        assert!(planned
+            .mutations
+            .iter()
+            .any(|mutation| matches!(mutation, Mutation::ConfigureAmneziaProfile(_))));
     }
 
     fn owned(desired: &DesiredManagedInterface) -> ObservedManagedInterface {

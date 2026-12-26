@@ -200,7 +200,7 @@ fn read_amnezia_profile(
     connection: &Connection,
     interface_id: &str,
 ) -> Result<crate::domain::AmneziaInterfaceProfile, StateError> {
-    connection
+    let raw = connection
         .query_row(
             "SELECT junk_packet_count, junk_packet_min_size, junk_packet_max_size,
                     init_packet_junk_size, response_packet_junk_size, cookie_reply_packet_junk_size,
@@ -209,19 +209,19 @@ fn read_amnezia_profile(
              FROM interface_amnezia_profiles WHERE interface_id = ?1",
             [interface_id],
             |r| {
-                Ok(crate::domain::AmneziaInterfaceProfile {
-                    junk_packet_count: r.get::<_, i64>(0)? as u16,
-                    junk_packet_min_size: r.get::<_, i64>(1)? as u16,
-                    junk_packet_max_size: r.get::<_, i64>(2)? as u16,
-                    init_packet_junk_size: r.get::<_, i64>(3)? as u16,
-                    response_packet_junk_size: r.get::<_, i64>(4)? as u16,
-                    cookie_reply_packet_junk_size: r.get::<_, i64>(5)? as u16,
-                    transport_packet_junk_size: r.get::<_, i64>(6)? as u16,
-                    init_header: r.get::<_, i64>(7)? as u32,
-                    response_header: r.get::<_, i64>(8)? as u32,
-                    cookie_header: r.get::<_, i64>(9)? as u32,
-                    transport_header: r.get::<_, i64>(10)? as u32,
-                })
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, i64>(10)?,
+                ))
             },
         )
         .map_err(|error| match error {
@@ -229,7 +229,35 @@ fn read_amnezia_profile(
                 StateError::Corrupt("amnezia interface is missing its profile")
             }
             other => StateError::database(other),
-        })
+        })?;
+    let profile = crate::domain::AmneziaInterfaceProfile {
+        junk_packet_count: profile_u16(raw.0, "invalid amnezia junk packet count")?,
+        junk_packet_min_size: profile_u16(raw.1, "invalid amnezia junk packet minimum size")?,
+        junk_packet_max_size: profile_u16(raw.2, "invalid amnezia junk packet maximum size")?,
+        init_packet_junk_size: profile_u16(raw.3, "invalid amnezia init junk size")?,
+        response_packet_junk_size: profile_u16(raw.4, "invalid amnezia response junk size")?,
+        cookie_reply_packet_junk_size: profile_u16(
+            raw.5,
+            "invalid amnezia cookie reply junk size",
+        )?,
+        transport_packet_junk_size: profile_u16(raw.6, "invalid amnezia transport junk size")?,
+        init_header: profile_u32(raw.7, "invalid amnezia init header")?,
+        response_header: profile_u32(raw.8, "invalid amnezia response header")?,
+        cookie_header: profile_u32(raw.9, "invalid amnezia cookie header")?,
+        transport_header: profile_u32(raw.10, "invalid amnezia transport header")?,
+    };
+    profile
+        .validate()
+        .map_err(|_| StateError::Corrupt("invalid amnezia profile"))?;
+    Ok(profile)
+}
+
+fn profile_u16(value: i64, message: &'static str) -> Result<u16, StateError> {
+    u16::try_from(value).map_err(|_| StateError::Corrupt(message))
+}
+
+fn profile_u32(value: i64, message: &'static str) -> Result<u32, StateError> {
+    u32::try_from(value).map_err(|_| StateError::Corrupt(message))
 }
 
 fn assemble_interface(

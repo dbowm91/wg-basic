@@ -721,7 +721,7 @@ fn run_darwin_doctor(
     if let Some(bind) = http_bind {
         use wg_basic::http::ServeConfig;
         let valid = match (canonical_origin.as_deref(), allow_non_loopback) {
-            (Some(origin), false) if origin.starts_with("https://") => {
+            (Some(origin), false) => {
                 ServeConfig::behind_https_proxy(state.clone(), socket.clone(), &bind, origin)
                     .is_ok()
             }
@@ -973,15 +973,13 @@ fn run_linux(command: Option<Command>) -> Result<(), String> {
             if let Some(bind) = http_bind {
                 use wg_basic::http::ServeConfig;
                 let valid = match (canonical_origin.as_deref(), allow_non_loopback) {
-                    (Some(origin), false) if origin.starts_with("https://") => {
-                        ServeConfig::behind_https_proxy(
-                            state.clone(),
-                            socket.clone(),
-                            &bind,
-                            origin,
-                        )
-                        .is_ok()
-                    }
+                    (Some(origin), false) => ServeConfig::behind_https_proxy(
+                        state.clone(),
+                        socket.clone(),
+                        &bind,
+                        origin,
+                    )
+                    .is_ok(),
                     (Some(origin), true) => ServeConfig::acknowledged_off_host(
                         state.clone(),
                         socket.clone(),
@@ -1306,13 +1304,13 @@ fn append_network_plan_checks(
     use wg_basic::doctor::{DoctorCheck, DoctorCheckId as Id, DoctorDisposition as D};
     use wg_basic::protocol::{RequestOperation, ResponseBody};
 
-    let intent = match wg_basic::management::project_diagnostic_intent(
+    let intents = match wg_basic::management::project_diagnostic_intents(
         snapshot.metadata.installation_id,
         snapshot.desired.generation,
         &snapshot.desired.state,
         &snapshot.product,
     ) {
-        Ok(intent) => intent,
+        Ok(intents) => intents,
         Err(_) => {
             checks.push(DoctorCheck::new(
                 Id::NetworkOwnership,
@@ -1324,7 +1322,7 @@ fn append_network_plan_checks(
             return;
         }
     };
-    let Some(intent) = intent else {
+    if intents.is_empty() {
         for (id, name) in [
             (Id::NetworkOwnership, "network ownership"),
             (Id::Rtnetlink, "RTNETLINK"),
@@ -1342,46 +1340,49 @@ fn append_network_plan_checks(
         return;
     };
 
-    let interface = intent.desired_interface.interface.clone();
-    let intended_port = intent
-        .desired_interface
-        .wireguard
-        .as_ref()
-        .map(|wireguard| wireguard.listen_port);
-    match wg_basic::protocol::request(
-        socket,
-        RequestOperation::PlanInstallationNetworkIntent { intent },
-        3,
-    ) {
-        Ok(ResponseBody::InstallationNetworkPlanned(plan)) => {
-            append_plan_outcome(checks, &plan);
-            #[cfg(target_os = "macos")]
-            append_routed_lan_check(checks, &plan);
-            #[cfg(target_os = "macos")]
-            append_gateway_check(checks, &plan);
-            checks.push(DoctorCheck::new(
-                Id::Rtnetlink,
-                D::Pass,
-                "bounded RTNETLINK observation completed through the aggregate plan",
-                "plan-only request observed managed link/address/route state",
-                "none",
-            ));
-            checks.push(DoctorCheck::new(
-                Id::Nftables,
-                D::Pass,
-                "read-only nftables plan completed",
-                "the aggregate planner completed its table observation without applying",
-                "none",
-            ));
-        }
-        Err(error) => {
-            let protocol_error = error
-                .get_ref()
-                .and_then(|source| source.downcast_ref::<wg_basic::protocol::ProtocolError>())
-                .copied();
-            let conflict = protocol_error == Some(wg_basic::protocol::ProtocolError::Conflict);
-            let invalid = protocol_error == Some(wg_basic::protocol::ProtocolError::InvalidInput);
-            checks.push(DoctorCheck::new(
+    for (index, intent) in intents.into_iter().enumerate() {
+        let request_base = 3 + (index as u64) * 2;
+        let interface = intent.desired_interface.interface.clone();
+        let intended_port = intent
+            .desired_interface
+            .wireguard
+            .as_ref()
+            .map(|wireguard| wireguard.listen_port);
+        match wg_basic::protocol::request(
+            socket,
+            RequestOperation::PlanInstallationNetworkIntent { intent },
+            request_base,
+        ) {
+            Ok(ResponseBody::InstallationNetworkPlanned(plan)) => {
+                append_plan_outcome(checks, &plan);
+                #[cfg(target_os = "macos")]
+                append_routed_lan_check(checks, &plan);
+                #[cfg(target_os = "macos")]
+                append_gateway_check(checks, &plan);
+                checks.push(DoctorCheck::new(
+                    Id::Rtnetlink,
+                    D::Pass,
+                    "bounded RTNETLINK observation completed through the aggregate plan",
+                    "plan-only request observed managed link/address/route state",
+                    "none",
+                ));
+                checks.push(DoctorCheck::new(
+                    Id::Nftables,
+                    D::Pass,
+                    "read-only nftables plan completed",
+                    "the aggregate planner completed its table observation without applying",
+                    "none",
+                ));
+            }
+            Err(error) => {
+                let protocol_error = error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<wg_basic::protocol::ProtocolError>())
+                    .copied();
+                let conflict = protocol_error == Some(wg_basic::protocol::ProtocolError::Conflict);
+                let invalid =
+                    protocol_error == Some(wg_basic::protocol::ProtocolError::InvalidInput);
+                checks.push(DoctorCheck::new(
                 Id::NetworkOwnership,
                 if conflict || invalid { D::Fail } else { D::Unknown },
                 if conflict {
@@ -1406,51 +1407,52 @@ fn append_network_plan_checks(
                     "check netd availability and permissions, then rerun doctor"
                 },
             ));
-            for id in [Id::Rtnetlink, Id::Nftables] {
-                checks.push(DoctorCheck::new(
-                    id,
-                    D::Unknown,
-                    "read-only backend probe did not complete",
-                    "aggregate plan request returned no successful plan",
-                    "resolve the network plan issue and rerun doctor",
-                ));
+                for id in [Id::Rtnetlink, Id::Nftables] {
+                    checks.push(DoctorCheck::new(
+                        id,
+                        D::Unknown,
+                        "read-only backend probe did not complete",
+                        "aggregate plan request returned no successful plan",
+                        "resolve the network plan issue and rerun doctor",
+                    ));
+                }
             }
-        }
-        _ => checks.push(DoctorCheck::new(
-            Id::NetworkOwnership,
-            D::Unknown,
-            "netd returned an unexpected plan response",
-            "response did not match the requested aggregate plan operation",
-            "check protocol compatibility and rerun doctor",
-        )),
-    }
-    match wg_basic::protocol::request(
-        socket,
-        RequestOperation::ObserveWireGuardDevice { interface },
-        4,
-    ) {
-        Ok(ResponseBody::WireGuardDevice(device)) => {
-            checks.push(DoctorCheck::new(
-                Id::WireGuard,
-                D::Pass,
-                "WireGuard Generic Netlink observation succeeded",
-                format!(
-                    "managed interface observed; listen port {:?}",
-                    device.listen_port
-                ),
-                "none",
-            ));
-            append_listen_port_check(checks, intended_port, device.listen_port);
-        }
-        _ => {
-            checks.push(DoctorCheck::new(
-                Id::WireGuard,
+            _ => checks.push(DoctorCheck::new(
+                Id::NetworkOwnership,
                 D::Unknown,
-                "WireGuard device observation is unavailable",
-                "the interface is absent or the Generic Netlink probe did not complete",
-                "check netd and kernel WireGuard support; ownership planning remains read-only",
-            ));
-            append_listen_port_check(checks, intended_port, None);
+                "netd returned an unexpected plan response",
+                "response did not match the requested aggregate plan operation",
+                "check protocol compatibility and rerun doctor",
+            )),
+        }
+        match wg_basic::protocol::request(
+            socket,
+            RequestOperation::ObserveWireGuardDevice { interface },
+            request_base + 1,
+        ) {
+            Ok(ResponseBody::WireGuardDevice(device)) => {
+                checks.push(DoctorCheck::new(
+                    Id::WireGuard,
+                    D::Pass,
+                    "WireGuard Generic Netlink observation succeeded",
+                    format!(
+                        "managed interface observed; listen port {:?}",
+                        device.listen_port
+                    ),
+                    "none",
+                ));
+                append_listen_port_check(checks, intended_port, device.listen_port);
+            }
+            _ => {
+                checks.push(DoctorCheck::new(
+                    Id::WireGuard,
+                    D::Unknown,
+                    "WireGuard device observation is unavailable",
+                    "the interface is absent or the Generic Netlink probe did not complete",
+                    "check netd and kernel WireGuard support; ownership planning remains read-only",
+                ));
+                append_listen_port_check(checks, intended_port, None);
+            }
         }
     }
 }
@@ -2223,20 +2225,22 @@ fn serve(
     //   * neither → the default loopback deployment, which is the only shape
     //     that is correct without anyone having to decide anything.
     let config = match (canonical_origin.as_deref(), allow_non_loopback) {
-        (Some(origin), false) if origin.starts_with("https://") => {
+        (Some(origin), false) => {
+            let parsed = wg_basic::http::CanonicalOrigin::parse(origin)
+                .map_err(|error| error.to_string())?;
+            if !parsed.scheme.is_secure() {
+                return Err(format!(
+                    "`{origin}` is not an https origin, and the listener is loopback. Either drop \
+                     --canonical-origin to use the loopback origin, or pass \
+                     --allow-non-loopback to say the bind is routable."
+                ));
+            }
             ServeConfig::behind_https_proxy(state, socket, &http_bind, origin)
                 .map_err(|error| error.to_string())?
         }
         (Some(origin), true) => {
             ServeConfig::acknowledged_off_host(state, socket, &http_bind, origin)
                 .map_err(|error| error.to_string())?
-        }
-        (Some(origin), false) => {
-            return Err(format!(
-                "`{origin}` is not an https origin, and the listener is loopback. Either drop \
-                 --canonical-origin to use the loopback origin, or pass \
-                 --allow-non-loopback to say the bind is routable."
-            ));
         }
         (None, true) => {
             return Err(
@@ -2518,7 +2522,7 @@ fn purge_state(
     dry_run: bool,
 ) -> Result<(), String> {
     use wg_basic::{
-        management::project_diagnostic_intent,
+        management::project_diagnostic_intents,
         protocol::{request, RequestOperation, ResponseBody},
         state::{inspect_readonly, MaintenanceLease, ServiceLease},
     };
@@ -2529,19 +2533,17 @@ fn purge_state(
         return Err("installation ID confirmation does not match this state".to_owned());
     }
     let mut unmet = Vec::new();
-    match snapshot.desired.state.interfaces.first() {
-        Some(interface)
-            if snapshot
-                .product
-                .network_operational_enabled
-                .get(&interface.id)
-                .copied()
-                .unwrap_or(true) =>
-        {
-            unmet.push("network must be disabled")
-        }
-        Some(_) => {}
-        None => unmet.push("a configured server is required"),
+    if snapshot.desired.state.interfaces.is_empty() {
+        unmet.push("a configured server is required");
+    } else if snapshot.desired.state.interfaces.iter().any(|interface| {
+        snapshot
+            .product
+            .network_operational_enabled
+            .get(&interface.id)
+            .copied()
+            .unwrap_or(true)
+    }) {
+        unmet.push("network must be disabled");
     }
     if snapshot.convergence.last_converged_generation != Some(snapshot.desired.generation) {
         unmet.push("the current desired generation must be recorded as converged");
@@ -2553,39 +2555,43 @@ fn purge_state(
         }
         return Err(unmet.join("; "));
     }
-    let intent = project_diagnostic_intent(
+    let intents = project_diagnostic_intents(
         snapshot.metadata.installation_id,
         snapshot.desired.generation,
         &snapshot.desired.state,
         &snapshot.product,
     )
-    .map_err(|_| "disabled desired state could not be projected".to_owned())?
-    .ok_or_else(|| "disabled network intent is unavailable".to_owned())?;
-    let planned = request(
-        &socket,
-        RequestOperation::PlanInstallationNetworkIntent { intent },
-        19,
-    );
-    let plan = match planned {
-        Ok(ResponseBody::InstallationNetworkPlanned(plan)) => plan,
-        Ok(_) | Err(_) => {
-            let unmet = ["netd did not prove owned network resources are absent"];
+    .map_err(|_| "disabled desired state could not be projected".to_owned())?;
+    if intents.is_empty() {
+        return Err("disabled network intent is unavailable".to_owned());
+    }
+    for (index, intent) in intents.into_iter().enumerate() {
+        let planned = request(
+            &socket,
+            RequestOperation::PlanInstallationNetworkIntent { intent },
+            19 + index as u64,
+        );
+        let plan = match planned {
+            Ok(ResponseBody::InstallationNetworkPlanned(plan)) => plan,
+            Ok(_) | Err(_) => {
+                let unmet = ["netd did not prove owned network resources are absent"];
+                if dry_run {
+                    let paths = purge_paths(&state, snapshot.schema_version)?;
+                    print_purge_report(&state, snapshot.metadata.installation_id, &paths, &unmet);
+                }
+                return Err(unmet[0].to_owned());
+            }
+        };
+        if !plan.interface_plan.actions.is_empty() || !plan.firewall_plan.actions.is_empty() {
+            let unmet = ["the fresh netd plan still contains owned network changes"];
             if dry_run {
                 let paths = purge_paths(&state, snapshot.schema_version)?;
                 print_purge_report(&state, snapshot.metadata.installation_id, &paths, &unmet);
             }
-            return Err(unmet[0].to_owned());
+            return Err(
+                "netd plan still contains owned network changes; reconcile and retry".to_owned(),
+            );
         }
-    };
-    if !plan.interface_plan.actions.is_empty() || !plan.firewall_plan.actions.is_empty() {
-        let unmet = ["the fresh netd plan still contains owned network changes"];
-        if dry_run {
-            let paths = purge_paths(&state, snapshot.schema_version)?;
-            print_purge_report(&state, snapshot.metadata.installation_id, &paths, &unmet);
-        }
-        return Err(
-            "netd plan still contains owned network changes; reconcile and retry".to_owned(),
-        );
     }
     let paths = purge_paths(&state, snapshot.schema_version)?;
     print_purge_report(&state, snapshot.metadata.installation_id, &paths, &[]);
@@ -2705,27 +2711,47 @@ fn run_network_action(action: NetworkCommand) -> Result<(), String> {
         NetworkCommand::Status { state } => {
             let snapshot =
                 wg_basic::state::inspect_readonly(&state).map_err(|error| error.to_string())?;
-            let Some(interface) = snapshot.desired.state.interfaces.first() else {
+            if snapshot.desired.state.interfaces.is_empty() {
                 println!("no managed server is configured");
                 return Ok(());
+            }
+            let enabled_states: Vec<bool> = snapshot
+                .desired
+                .state
+                .interfaces
+                .iter()
+                .map(|interface| {
+                    snapshot
+                        .product
+                        .network_operational_enabled
+                        .get(&interface.id)
+                        .copied()
+                        .unwrap_or(true)
+                })
+                .collect();
+            let network = if enabled_states.iter().all(|enabled| *enabled) {
+                "enabled"
+            } else if enabled_states.iter().all(|enabled| !*enabled) {
+                "disabled"
+            } else {
+                "mixed"
             };
-            let enabled = snapshot
-                .product
-                .network_operational_enabled
-                .get(&interface.id)
-                .copied()
-                .unwrap_or(true);
             let lease = match ServiceLease::is_held(&state) {
                 Ok(true) => "active",
                 Ok(false) => "free",
                 Err(_) => "unknown",
             };
+            let names = snapshot
+                .desired
+                .state
+                .interfaces
+                .iter()
+                .map(|interface| interface.name.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
             println!("installation id:    {}", snapshot.metadata.installation_id);
             println!("desired generation: {}", snapshot.desired.generation);
-            println!(
-                "network:            {}",
-                if enabled { "enabled" } else { "disabled" }
-            );
+            println!("network:            {network}");
             println!(
                 "last converged:     {}",
                 snapshot
@@ -2734,7 +2760,7 @@ fn run_network_action(action: NetworkCommand) -> Result<(), String> {
                     .map_or_else(|| "none".to_owned(), |value| value.to_string())
             );
             println!("serve lease:        {lease}");
-            println!("server interface:   {}", interface.name);
+            println!("server interface:   {names}");
             println!("configured clients: {}", snapshot.product.clients.len());
             Ok(())
         }
@@ -2758,18 +2784,19 @@ fn set_network_enabled(state: PathBuf, socket: PathBuf, enabled: bool) -> Result
         .map_err(|error| error.to_string())?;
     let desired = store.load().map_err(|error| error.to_string())?;
     let product = store.load_product().map_err(|error| error.to_string())?;
-    let interface = desired
-        .state
-        .interfaces
-        .first()
-        .ok_or_else(|| "no managed server is configured".to_owned())?;
-    let was_enabled = product
-        .state
-        .network_operational_enabled
-        .get(&interface.id)
-        .copied()
-        .unwrap_or(true);
-    if was_enabled == enabled {
+    if desired.state.interfaces.is_empty() {
+        return Err("no managed server is configured".to_owned());
+    }
+    let was_enabled = desired.state.interfaces.iter().all(|interface| {
+        product
+            .state
+            .network_operational_enabled
+            .get(&interface.id)
+            .copied()
+            .unwrap_or(true)
+            == enabled
+    });
+    if was_enabled {
         println!(
             "network is already {}; no mutation was committed",
             if enabled { "enabled" } else { "disabled" }

@@ -376,15 +376,18 @@ impl<'a> ProductService<'a> {
         let committed =
             self.store
                 .mutate_product(expected_generation, None, |state, product| {
-                    let interface = state
+                    let primary_id = state
                         .interfaces
                         .first()
-                        .ok_or(StateError::Corrupt("server is not configured"))?;
-                    let operational = product
-                        .network_operational_enabled
-                        .get_mut(&interface.id)
-                        .ok_or(StateError::Corrupt("server operational state is missing"))?;
-                    *operational = enabled;
+                        .ok_or(StateError::Corrupt("server is not configured"))?
+                        .id;
+                    for interface in &state.interfaces {
+                        let operational = product
+                            .network_operational_enabled
+                            .get_mut(&interface.id)
+                            .ok_or(StateError::Corrupt("server operational state is missing"))?;
+                        *operational = enabled;
+                    }
                     Ok((
                         state.clone(),
                         ProductAudit::server(
@@ -393,7 +396,7 @@ impl<'a> ProductService<'a> {
                             } else {
                                 AuditAction::NetworkDisable
                             },
-                            interface.id,
+                            primary_id,
                         ),
                     ))
                 })?;
@@ -1242,12 +1245,12 @@ impl<'a> ProductService<'a> {
                 actual: loaded.generation.to_storage() as u64,
             }));
         }
+        let record = loaded
+            .state
+            .clients
+            .get(&command.client_id)
+            .ok_or(ProductError::UnknownClient(command.client_id))?;
         if command.enabled.is_enabled() {
-            let record = loaded
-                .state
-                .clients
-                .get(&command.client_id)
-                .ok_or(ProductError::UnknownClient(command.client_id))?;
             let effective = match command.expires_at {
                 Some(replacement) => replacement,
                 None => record.expires_at,
@@ -1297,11 +1300,17 @@ impl<'a> ProductService<'a> {
         command: ClientDeleteCommand,
     ) -> Result<ProductMutationReceipt, ProductError> {
         let client_id = command.client_id;
+        let loaded = self.store.load_product().map_err(ProductError::State)?;
+        if !loaded.state.clients.contains_key(&client_id) {
+            return Err(ProductError::UnknownClient(client_id));
+        }
         let committed = self.store.mutate_product(
             command.expected_generation,
             Some(command.principal_id),
             |state, product| {
-                product.clients.remove(&client_id);
+                if product.clients.remove(&client_id).is_none() {
+                    return Err(StateError::Corrupt("no such managed client"));
+                }
                 let mut next = state.clone();
                 for interface in &mut next.interfaces {
                     // The peer identifiers have to be captured before the client

@@ -359,10 +359,7 @@ fn merge_peer(
             let bytes = key_bytes(public_key.expose())?;
             let before = config.peers.len();
             config.peers.retain(|peer| peer.public_key != bytes);
-            if config.peers.len() == before {
-                return Err(WireGuardValidationError::PeerNotFound);
-            }
-            Ok(true)
+            Ok(config.peers.len() != before)
         }
         PeerMutation::Add(peer) => {
             let bytes = key_bytes(peer.public_key.expose())?;

@@ -1,18 +1,25 @@
-//! In-memory record of preshared keys already applied to the kernel.
+//! In-memory record of unobservable kernel writes already applied.
 //!
-//! The kernel does not return preshared-key bytes on observe, so steady-state
-//! planning cannot treat an unchanged desired key as satisfied without metadata.
-//! This cache is process-local; after netd restarts one redundant set is acceptable.
+//! The kernel does not return preshared-key bytes on observe and AmneziaWG has
+//! no UAPI profile readback, so steady-state planning cannot treat an unchanged
+//! desired key or profile as satisfied without metadata. This cache is
+//! process-local; after netd restarts one redundant set is acceptable.
 
 use super::model::DesiredManagedInterface;
-use crate::domain::{InterfaceName, PresharedKey, PublicKey};
+use crate::domain::{AmneziaInterfaceProfile, InterfaceName, PresharedKey, PublicKey};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 #[derive(Default)]
 pub(crate) struct PresharedKeyApplyCache {
-    inner: Mutex<HashSet<CacheKey>>,
+    inner: Mutex<CacheState>,
+}
+
+#[derive(Default)]
+struct CacheState {
+    preshared_keys: HashSet<CacheKey>,
+    amnezia_profiles: HashMap<String, AmneziaInterfaceProfile>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -32,19 +39,39 @@ impl PresharedKeyApplyCache {
         let Ok(guard) = self.inner.lock() else {
             return false;
         };
-        guard.contains(&cache_key(interface, public_key, key))
+        guard
+            .preshared_keys
+            .contains(&cache_key(interface, public_key, key))
+    }
+
+    pub(crate) fn profile_satisfied(
+        &self,
+        interface: &InterfaceName,
+        profile: &AmneziaInterfaceProfile,
+    ) -> bool {
+        let Ok(guard) = self.inner.lock() else {
+            return false;
+        };
+        guard.amnezia_profiles.get(interface.as_str()) == Some(profile)
     }
 
     pub(crate) fn record_desired_interface(&self, desired: &DesiredManagedInterface) {
-        let Some(wireguard) = &desired.wireguard else {
+        let Ok(mut guard) = self.inner.lock() else {
             return;
         };
-        let Ok(mut guard) = self.inner.lock() else {
+        if let Some(profile) = &desired.amnezia_profile {
+            guard
+                .amnezia_profiles
+                .insert(desired.interface.as_str().to_owned(), profile.clone());
+        }
+        let Some(wireguard) = &desired.wireguard else {
             return;
         };
         for peer in &wireguard.peers {
             if let Some(key) = &peer.preshared_key {
-                guard.insert(cache_key(&desired.interface, &peer.public_key, key));
+                guard
+                    .preshared_keys
+                    .insert(cache_key(&desired.interface, &peer.public_key, key));
             }
         }
     }
