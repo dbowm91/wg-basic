@@ -761,7 +761,7 @@ fn is_backend_outcome(error: &ManagementError) -> bool {
 }
 
 /// The bounded category an operator sees for a failed enforcement.
-fn degraded_category(error: &ManagementError) -> DegradedCategory {
+pub(crate) fn degraded_category(error: &ManagementError) -> DegradedCategory {
     match error {
         ManagementError::BackendUnavailable => DegradedCategory::BackendUnreachable,
         _ => DegradedCategory::BackendRefused,

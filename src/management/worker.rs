@@ -46,7 +46,7 @@ use super::{
     auth::{AdminStatus, AuthError, AuthService, IssuedSession},
     error::ManagementError,
     health::{BackendProbe, ManagementHealth},
-    runtime::{ManagementRuntime, NetworkPrerequisites},
+    runtime::{degraded_category, ManagementRuntime, NetworkPrerequisites},
 };
 use crate::{
     domain::{DesiredGeneration, PrincipalId},
@@ -341,23 +341,10 @@ impl ProductFailure {
                 Self::StaleGeneration
             }
             ProductError::State(crate::state::StateError::Validation(_)) => Self::Invalid,
+            ProductError::State(crate::state::StateError::AddressPoolUnavailable) => {
+                Self::AddressUnavailable
+            }
             ProductError::State(_) => Self::StateUnavailable,
-        }
-    }
-
-    /// Maps a post-commit reconcile failure onto a bounded category.
-    ///
-    /// A reconcile that cannot even be attempted is a state or projection
-    /// problem, not something the operator caused and not something a retry of
-    /// the same request fixes.
-    pub(crate) fn classify_runtime(error: &ManagementError) -> Self {
-        match error {
-            ManagementError::BackendUnavailable
-            | ManagementError::PartialFailure
-            | ManagementError::Unauthorized
-            | ManagementError::Rejected
-            | ManagementError::Conflict => Self::StateUnavailable,
-            _ => Self::StateUnavailable,
         }
     }
 }
@@ -1265,9 +1252,9 @@ fn audit_page(
 /// nothing changed, while a post-commit failure means the mutation *did* land
 /// and only its enforcement is unconfirmed. Collapsing them would turn a
 /// degraded receipt back into a failed request.
+#[derive(Debug)]
 enum ProductCommandError {
     Product(crate::product::ProductError),
-    Runtime(ManagementError),
 }
 
 impl From<crate::product::ProductError> for ProductCommandError {
@@ -1276,27 +1263,33 @@ impl From<crate::product::ProductError> for ProductCommandError {
     }
 }
 
-impl From<ManagementError> for ProductCommandError {
-    fn from(error: ManagementError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
 fn run_product_mutation<T>(
     runtime: &ManagementRuntime,
     commit: impl FnOnce() -> Result<(T, ProductMutationReceipt), crate::product::ProductError>,
 ) -> Result<(T, ProductMutationReceipt), ProductCommandError> {
     let (value, pending) = commit()?;
-    let receipt = runtime
-        .reconcile_after_commit(pending.generation)
-        .map_err(ProductCommandError::Runtime)?;
+    let receipt = reconcile_receipt(runtime, pending);
     Ok((value, receipt))
+}
+
+/// Reports a committed mutation as degraded when reconciliation cannot be
+/// confirmed: the commit is durable truth, so a later reconcile failure must
+/// not turn the response into a failure.
+fn reconcile_receipt(
+    runtime: &ManagementRuntime,
+    pending: ProductMutationReceipt,
+) -> ProductMutationReceipt {
+    match runtime.reconcile_after_commit(pending.generation) {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            ProductMutationReceipt::degraded(pending.generation, degraded_category(&error))
+        }
+    }
 }
 
 fn product_failure(error: ProductCommandError) -> ProductFailure {
     match error {
         ProductCommandError::Product(error) => ProductFailure::classify(&error),
-        ProductCommandError::Runtime(error) => ProductFailure::classify_runtime(&error),
     }
 }
 
@@ -1506,13 +1499,10 @@ fn serve(
                 WorkerCommand::DeleteClient { command, reply } => {
                     let service = ProductService::new(runtime.store());
                     let _ = reply.send(
-                        (|| -> Result<ProductMutationReceipt, ProductCommandError> {
-                            let pending = service.delete_client(command)?;
-                            runtime
-                                .reconcile_after_commit(pending.generation)
-                                .map_err(ProductCommandError::Runtime)
-                        })()
-                        .map_err(product_failure),
+                        service
+                            .delete_client(command)
+                            .map(|pending| reconcile_receipt(&runtime, pending))
+                            .map_err(|error| product_failure(error.into())),
                     );
                 }
                 WorkerCommand::ClientConfig { client_id, reply } => {
@@ -1946,6 +1936,54 @@ mod tests {
             Err(error) => assert!(error.is_overload(), "{error}"),
         }
         let _ = startup.stop().await;
+    }
+
+    #[test]
+    fn a_post_commit_reconcile_failure_returns_the_committed_value_as_degraded() {
+        let temp = TempDir::new();
+        let store = StateStore::initialize(temp.db()).unwrap();
+        // A present interface with no listen port passes domain validation but
+        // cannot be projected. The post-commit reconcile therefore fails before
+        // it can reach the backend, which is the error path that a refused
+        // response used to turn into a lost commit.
+        store
+            .mutate(crate::domain::INITIAL_DESIRED_GENERATION, |_| {
+                let mut state = minimal_managed_state();
+                state.interfaces[0].listen_port = None;
+                Ok(state)
+            })
+            .unwrap();
+        drop(store);
+        let runtime = ManagementRuntime::open(&temp.db(), absent_socket(&temp)).unwrap();
+        let generation = DesiredGeneration::new(1).unwrap();
+        let (value, receipt) = run_product_mutation(&runtime, || {
+            Ok((7u32, ProductMutationReceipt::pending(generation)))
+        })
+        .expect("a committed value survives a reconcile failure");
+        assert_eq!(value, 7);
+        assert_eq!(receipt.generation, generation);
+        assert_eq!(
+            receipt.enforcement.degraded_category(),
+            Some(crate::product::DegradedCategory::BackendRefused)
+        );
+        assert!(!receipt.is_enforced());
+    }
+
+    #[test]
+    fn pool_exhaustion_is_classified_as_address_unavailable() {
+        let exhausted =
+            crate::product::ProductError::State(crate::state::StateError::AddressPoolUnavailable);
+        assert_eq!(
+            ProductFailure::classify(&exhausted),
+            ProductFailure::AddressUnavailable
+        );
+        let other =
+            crate::product::ProductError::State(crate::state::StateError::Corrupt("broken"));
+        assert_eq!(
+            ProductFailure::classify(&other),
+            ProductFailure::StateUnavailable,
+            "a generic state error must not masquerade as an allocation refusal"
+        );
     }
 
     fn minimal_managed_state() -> crate::domain::DesiredState {

@@ -169,8 +169,9 @@ pub(crate) fn matches_policy(
 
 pub(crate) fn policy_hash(policy: &DesiredNetworkPolicy, interface: &InterfaceName) -> String {
     let mut bytes = format!(
-        "{}|{:?}|{:?}|{:?}|",
+        "{}|{:?}|{:?}|{:?}|{:?}|",
         interface.as_str(),
+        policy.mode,
         policy.ipv4_forwarding,
         policy.ipv6_forwarding,
         policy.nat
@@ -178,6 +179,13 @@ pub(crate) fn policy_hash(policy: &DesiredNetworkPolicy, interface: &InterfaceNa
     .into_bytes();
     bytes.extend_from_slice(policy.egress_interface.as_str().as_bytes());
     for prefix in policy.sorted_prefixes() {
+        bytes.push(b'|');
+        bytes.extend_from_slice(prefix.to_string().as_bytes());
+    }
+    bytes.push(b'#');
+    let mut destinations = policy.destination_prefixes.iter().collect::<Vec<_>>();
+    destinations.sort_by_key(|prefix| prefix.to_string());
+    for prefix in destinations {
         bytes.push(b'|');
         bytes.extend_from_slice(prefix.to_string().as_bytes());
     }
@@ -365,6 +373,29 @@ mod tests {
                 tunnel_ingress: Vec::new(),
             },
         )
+    }
+
+    #[test]
+    fn policy_hash_covers_mode_and_destination_prefixes() {
+        let (interface, policy) = fixture();
+        let baseline = policy_hash(&policy, &interface);
+        assert_eq!(baseline, policy_hash(&policy.clone(), &interface));
+
+        let mut mode_changed = policy.clone();
+        mode_changed.mode = crate::domain::NetworkPolicyMode::RoutedLan;
+        assert_ne!(baseline, policy_hash(&mode_changed, &interface));
+
+        let mut destination = policy.clone();
+        destination.destination_prefixes = vec![
+            "192.168.9.0/24".parse().unwrap(),
+            "192.168.10.0/24".parse().unwrap(),
+        ];
+        let ordered = policy_hash(&destination, &interface);
+        assert_ne!(baseline, ordered);
+        destination.destination_prefixes.reverse();
+        assert_eq!(ordered, policy_hash(&destination, &interface));
+        destination.destination_prefixes = vec!["192.168.11.0/24".parse().unwrap()];
+        assert_ne!(ordered, policy_hash(&destination, &interface));
     }
 
     #[test]

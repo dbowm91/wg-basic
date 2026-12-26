@@ -1029,6 +1029,18 @@ impl<'a> ProductService<'a> {
             Some(PresharedKeyRequest::Clear) | None => None,
         };
         let client_id = command.client_id;
+        let loaded = self.store.load_product().map_err(ProductError::State)?;
+        if !loaded.state.clients.contains_key(&client_id) {
+            return Err(ProductError::UnknownClient(client_id));
+        }
+        if command
+            .requested_address
+            .is_some_and(|address| !address.is_ipv4())
+        {
+            return Err(ProductError::State(StateError::Validation(
+                crate::domain::StateValidationError::ClientPrimaryAddressNotIpv4,
+            )));
+        }
         let committed = self.store.mutate_product(
             command.expected_generation,
             Some(command.principal_id),
@@ -1096,7 +1108,9 @@ impl<'a> ProductService<'a> {
                 // uniqueness violation can never land between them.
                 if let Some(requested) = command.requested_address {
                     let IpAddr::V4(v4) = requested else {
-                        return Err(StateError::Corrupt("IPv6 assignment is out of scope"));
+                        return Err(StateError::Validation(
+                            crate::domain::StateValidationError::ClientPrimaryAddressNotIpv4,
+                        ));
                     };
                     let current = next
                         .interfaces

@@ -4,7 +4,9 @@ use super::psk_cache::PresharedKeyApplyCache;
 use super::{Mutation, ObservedLinkKind, ObservedManagedInterface, ObservedRoute, ReconcileError};
 use crate::domain::InterfaceName;
 use crate::domain::OwnerTag;
-use crate::wireguard::backend::{apply_patches_with_handle, observe_device_with_handle};
+use crate::wireguard::backend::{
+    apply_patches_with_handle, apply_patches_with_handle_indexed, observe_device_with_handle,
+};
 use crate::wireguard::WireGuardDevicePatch;
 use futures_util::TryStreamExt;
 use ipnet::IpNet;
@@ -379,11 +381,10 @@ impl LinuxNetlinkSession {
                         _ => None,
                     })
                     .collect::<Vec<_>>();
-                if let Err(error) = self.apply_wireguard_batch(backend, interface, &batch).await {
-                    return Err(MutationBatchError {
-                        index: start,
-                        error,
-                    });
+                if let Err((offset, error)) =
+                    self.apply_wireguard_batch(backend, interface, &batch).await
+                {
+                    return Err(batch_error(start, offset, error));
                 }
                 continue;
             }
@@ -401,11 +402,11 @@ impl LinuxNetlinkSession {
         backend: &LinuxNetworkBackend,
         interface: &InterfaceName,
         patches: &[WireGuardDevicePatch],
-    ) -> Result<(), ReconcileError> {
-        let handle = self.wireguard()?;
-        apply_patches_with_handle(interface, patches, handle)
+    ) -> Result<(), (usize, ReconcileError)> {
+        let handle = self.wireguard().map_err(|error| (0, error))?;
+        apply_patches_with_handle_indexed(interface, patches, handle)
             .await
-            .map_err(ReconcileError::WireGuard)?;
+            .map_err(|(offset, error)| (offset, ReconcileError::WireGuard(error)))?;
         let _ = backend;
         Ok(())
     }
@@ -433,7 +434,7 @@ impl LinuxNetlinkSession {
                     .await
                     .map_err(|_| ReconcileError::BackendFailure)?;
 
-                set_owner_tag(handle, interface, &owner_tag).await?;
+                tag_created_link(handle, interface, &owner_tag).await?;
             }
             Mutation::CreateAmneziaWireGuardLink { owner_tag } => {
                 let message = LinkMessageBuilder::<LinkAmnezia>::new_with_info_kind(
@@ -448,18 +449,14 @@ impl LinuxNetlinkSession {
                     .await
                     .map_err(|_| ReconcileError::BackendFailure)?;
 
-                set_owner_tag(handle, interface, &owner_tag).await?;
+                tag_created_link(handle, interface, &owner_tag).await?;
             }
             Mutation::ConfigureAmneziaProfile(profile) => {
                 crate::wireguard::amnezia_uapi::apply_interface_profile(
                     interface.as_str(),
                     &profile,
                 )
-                .map_err(|_| {
-                    ReconcileError::WireGuard(
-                        crate::wireguard::WireGuardValidationError::KernelRejected,
-                    )
-                })?;
+                .map_err(amnezia_uapi_error)?;
             }
             Mutation::DeleteLink => {
                 let index = lookup_link_index(handle, interface).await?;
@@ -731,6 +728,35 @@ fn route_table(message: &RouteMessage) -> u32 {
         .unwrap_or(u32::from(message.header.table))
 }
 
+/// Tags a link that was just created, removing it if the tag cannot be set so
+/// an untagged owned link cannot be left behind.
+async fn tag_created_link(
+    handle: &Handle,
+    interface: &InterfaceName,
+    owner_tag: &OwnerTag,
+) -> Result<(), ReconcileError> {
+    if let Err(error) = set_owner_tag(handle, interface, owner_tag).await {
+        if let Ok(index) = lookup_link_index(handle, interface).await {
+            let _ = handle.link().del(index).execute().await;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Maps an Amnezia UAPI failure onto the backend error vocabulary without
+/// collapsing transport and response failures into kernel rejection.
+fn amnezia_uapi_error(error: crate::wireguard::amnezia_uapi::AmneziaUapiError) -> ReconcileError {
+    use crate::wireguard::amnezia_uapi::AmneziaUapiError;
+    use crate::wireguard::WireGuardValidationError;
+    ReconcileError::WireGuard(match error {
+        AmneziaUapiError::Rejected => WireGuardValidationError::KernelRejected,
+        AmneziaUapiError::Unavailable | AmneziaUapiError::InvalidResponse => {
+            WireGuardValidationError::BackendFailure
+        }
+    })
+}
+
 async fn set_owner_tag(
     handle: &Handle,
     interface: &InterfaceName,
@@ -749,6 +775,14 @@ async fn set_owner_tag(
     Ok(())
 }
 
+/// Maps a batched-wireguard failure offset onto its slot in the full plan.
+fn batch_error(start: usize, offset: usize, error: ReconcileError) -> MutationBatchError {
+    MutationBatchError {
+        index: start + offset,
+        error,
+    }
+}
+
 fn route_message(route: &ObservedRoute, ifindex: u32) -> Result<RouteMessage, ReconcileError> {
     let network = route.destination.network();
     let builder = RouteMessageBuilder::<IpAddr>::new()
@@ -765,4 +799,34 @@ fn route_message(route: &ObservedRoute, ifindex: u32) -> Result<RouteMessage, Re
         builder
     };
     Ok(builder.build())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wireguard::amnezia_uapi::AmneziaUapiError;
+    use crate::wireguard::WireGuardValidationError;
+
+    #[test]
+    fn amnezia_uapi_failures_keep_their_category() {
+        assert_eq!(
+            amnezia_uapi_error(AmneziaUapiError::Rejected),
+            ReconcileError::WireGuard(WireGuardValidationError::KernelRejected)
+        );
+        for error in [
+            AmneziaUapiError::Unavailable,
+            AmneziaUapiError::InvalidResponse,
+        ] {
+            assert_eq!(
+                amnezia_uapi_error(error),
+                ReconcileError::WireGuard(WireGuardValidationError::BackendFailure)
+            );
+        }
+    }
+
+    #[test]
+    fn a_batched_failure_offset_maps_to_the_batch_mutation_index() {
+        let failure = batch_error(2, 1, ReconcileError::BackendFailure);
+        assert_eq!(failure.index, 3);
+    }
 }

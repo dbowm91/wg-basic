@@ -230,6 +230,7 @@ pub(crate) fn plan_execution(
             plan_link_mtu(desired, observed, &mut mutations);
             plan_addresses(desired, observed, &mut mutations)?;
             plan_routes(desired, observed, &mut mutations)?;
+            let mut forced_up_for_routes = false;
             if mutations
                 .iter()
                 .any(|mutation| matches!(mutation, Mutation::AddRoute(_)))
@@ -240,6 +241,7 @@ pub(crate) fn plan_execution(
                     .position(|mutation| matches!(mutation, Mutation::AddRoute(_)))
                     .unwrap_or(mutations.len());
                 mutations.insert(route_index, Mutation::SetLinkUp(true));
+                forced_up_for_routes = true;
             }
             if let Some(admin_up) = desired.admin_up {
                 let already_scheduled = mutations.iter().any(
@@ -251,6 +253,19 @@ pub(crate) fn plan_execution(
                 {
                     mutations.push(Mutation::SetLinkUp(admin_up));
                 }
+            }
+            // Routes need the link up while they are installed, but the desired
+            // administrative state still wins after them. This sits outside the
+            // `(admin_up || !created)` guard so a link created down with routes
+            // is brought back down too.
+            if forced_up_for_routes
+                && desired.admin_up == Some(false)
+                && mutations.iter().rev().find_map(|mutation| match mutation {
+                    Mutation::SetLinkUp(state) => Some(*state),
+                    _ => None,
+                }) == Some(true)
+            {
+                mutations.push(Mutation::SetLinkUp(false));
             }
         }
     }
@@ -612,6 +627,56 @@ mod tests {
                 MutationKind::AddRoute,
             ]
         );
+    }
+
+    #[test]
+    fn a_route_forced_up_link_is_returned_down_when_admin_up_is_false() {
+        let mut wanted = desired();
+        wanted.admin_up = Some(false);
+        let plan = plan_execution(&wanted, &observed(), None).unwrap();
+        assert!(matches!(
+            plan.mutations.as_slice(),
+            [
+                Mutation::AddAddress(_),
+                Mutation::SetLinkUp(true),
+                Mutation::AddRoute(_),
+                Mutation::SetLinkUp(false),
+            ]
+        ));
+    }
+
+    #[test]
+    fn a_created_link_that_must_stay_down_is_brought_down_after_routes() {
+        let mut wanted = desired();
+        wanted.admin_up = Some(false);
+        let mut state = observed();
+        state.ifindex = None;
+        state.link_kind = None;
+        state.admin_up = None;
+        let plan = plan_execution(&wanted, &state, None).unwrap();
+        assert!(matches!(
+            plan.mutations.as_slice(),
+            [
+                Mutation::CreateWireGuardLink { .. },
+                Mutation::AddAddress(_),
+                Mutation::SetLinkUp(true),
+                Mutation::AddRoute(_),
+                Mutation::SetLinkUp(false),
+            ]
+        ));
+    }
+
+    #[test]
+    fn admin_up_true_keeps_a_route_forced_link_up() {
+        let plan = plan_execution(&desired(), &observed(), None).unwrap();
+        assert!(matches!(
+            plan.mutations.as_slice(),
+            [
+                Mutation::AddAddress(_),
+                Mutation::SetLinkUp(true),
+                Mutation::AddRoute(_),
+            ]
+        ));
     }
 
     #[test]

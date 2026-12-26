@@ -23,9 +23,35 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
     let mut created_user = false;
     let mut created_serve = false;
     let mut created_netd = false;
+    let mut restart_serve = false;
+    let mut restart_netd = false;
     let password = random_password();
     let result: Result<(), String> = (|| {
-        if !wg_basic_win32_sys::service_exists(windows::SERVE_SERVICE).unwrap_or(false) {
+        // A running service holds its executable open, so replacing files
+        // underneath it fails or leaves a mismatched binary and DLL. Stop what
+        // is about to be replaced first; remember it so a failed attempt can
+        // put the host back the way it found it.
+        let serve_registered = wg_basic_win32_sys::service_exists(windows::SERVE_SERVICE)
+            .map_err(|error| format!("querying serve service: {error}"))?;
+        let netd_registered = wg_basic_win32_sys::service_exists(windows::NETD_SERVICE)
+            .map_err(|error| format!("querying netd service: {error}"))?;
+        if serve_registered
+            && wg_basic_win32_sys::service_running(windows::SERVE_SERVICE)
+                .map_err(|error| format!("querying serve service state: {error}"))?
+        {
+            restart_serve = true;
+            wg_basic_win32_sys::stop_service(windows::SERVE_SERVICE)
+                .map_err(|error| format!("stopping serve service: {error}"))?;
+        }
+        if netd_registered
+            && wg_basic_win32_sys::service_running(windows::NETD_SERVICE)
+                .map_err(|error| format!("querying netd service state: {error}"))?
+        {
+            restart_netd = true;
+            wg_basic_win32_sys::stop_service(windows::NETD_SERVICE)
+                .map_err(|error| format!("stopping netd service: {error}"))?;
+        }
+        if !serve_registered {
             wg_basic_win32_sys::create_local_user(windows::SERVE_ACCOUNT, &password)
                 .map_err(|error| error.to_string())?;
             created_user = true;
@@ -40,7 +66,7 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
             .map_err(|error| error.to_string())?;
         wg_basic_win32_sys::restrict_to_sid(Path::new(STATE_DIR), &serve_sid)
             .map_err(|error| error.to_string())?;
-        if !wg_basic_win32_sys::service_exists(windows::NETD_SERVICE).unwrap_or(false) {
+        if !netd_registered {
             wg_basic_win32_sys::install_service(&wg_basic_win32_sys::ServiceSpec {
                 name: windows::NETD_SERVICE,
                 display: "wg-basic netd",
@@ -55,7 +81,7 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
             .map_err(|error| error.to_string())?;
             created_netd = true;
         }
-        if !wg_basic_win32_sys::service_exists(windows::SERVE_SERVICE).unwrap_or(false) {
+        if !serve_registered {
             wg_basic_win32_sys::install_service(&wg_basic_win32_sys::ServiceSpec {
                 name: windows::SERVE_SERVICE,
                 display: "wg-basic",
@@ -70,6 +96,13 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
             .map_err(|error| error.to_string())?;
             created_serve = true;
         }
+        // The privileged daemon must be listening before serve starts, or the
+        // management role reports the backend unavailable on its first
+        // startup reconcile.
+        wg_basic_win32_sys::start_service(windows::NETD_SERVICE)
+            .map_err(|error| format!("starting netd service: {error}"))?;
+        wg_basic_win32_sys::start_service(windows::SERVE_SERVICE)
+            .map_err(|error| format!("starting serve service: {error}"))?;
         Ok(())
     })();
     if result.is_err() {
@@ -81,6 +114,15 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
         }
         if created_user {
             let _ = wg_basic_win32_sys::delete_local_user(windows::SERVE_ACCOUNT);
+        }
+        // Best effort: a failed attempt must not silently leave a service it
+        // stopped stopped. netd starts first for the same ordering reason as
+        // a successful install.
+        if restart_netd {
+            let _ = wg_basic_win32_sys::start_service(windows::NETD_SERVICE);
+        }
+        if restart_serve {
+            let _ = wg_basic_win32_sys::start_service(windows::SERVE_SERVICE);
         }
     }
     result?;
@@ -106,6 +148,13 @@ pub fn uninstall() -> Result<(), String> {
         .map_err(|error| format!("stopping serve service: {error}"))?;
     wg_basic_win32_sys::stop_service(windows::NETD_SERVICE)
         .map_err(|error| format!("stopping netd service: {error}"))?;
+    // Owned firewall and NAT objects are recorded in netd's receipt, not in
+    // the state database. Tear them down while the receipt and runtime
+    // directory still exist, before registrations are deleted; a failure here
+    // keeps the registrations so a retry can finish the cleanup.
+    crate::firewall::FirewallService::new()
+        .teardown_recorded()
+        .map_err(|error| format!("tearing down gateway objects: {error}"))?;
     wg_basic_win32_sys::delete_service(windows::SERVE_SERVICE)
         .map_err(|error| format!("deleting serve service: {error}"))?;
     wg_basic_win32_sys::delete_service(windows::NETD_SERVICE)

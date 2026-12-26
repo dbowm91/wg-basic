@@ -62,4 +62,4 @@ pub use service_darwin::FirewallService;
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub use service_other::FirewallService;
 #[cfg(target_os = "windows")]
-pub use service_windows::FirewallService;
+pub use service_windows::{FirewallService, GatewayTeardown};

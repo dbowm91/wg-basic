@@ -393,8 +393,11 @@ fn wait_at_update_fixture_restore_gate(target: &Path) -> Result<(), StateError> 
 ///
 /// The previous contents are moved aside rather than deleted, so a restore that
 /// turns out to be wrong is still recoverable. The retained name is
-/// deterministic so operators can find it without reading a log.
+/// deterministic so operators can find it without reading a log. A failure
+/// after the previous target was moved aside restores it, so a failed restore
+/// never leaves the live database missing or half-replaced.
 fn replace_target(staging: &Path, target: &Path) -> Result<Option<PathBuf>, StateError> {
+    let parent = parent_of(target)?;
     let previous = match fs::symlink_metadata(target) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
             let retained = retained_previous_path(target);
@@ -410,14 +413,25 @@ fn replace_target(staging: &Path, target: &Path) -> Result<Option<PathBuf>, Stat
             // SQLite sidecars belong to the database they were written for:
             // they must move with the retained copy, never stay beside the
             // restored one.
+            let mut moved_sidecars = Vec::new();
             for suffix in ["-wal", "-shm"] {
-                move_if_present(
+                match move_if_present(
                     &sidecar_path(target, suffix),
                     &sidecar_path(&retained, suffix),
                     "previous target could not be retained",
-                )?;
+                ) {
+                    Ok(true) => moved_sidecars.push(suffix),
+                    Ok(false) => {}
+                    Err(error) => {
+                        restore_retained_sidecars_and_target(target, &retained, &moved_sidecars);
+                        return Err(error);
+                    }
+                }
             }
-            sync_directory(&parent_of(target)?)?;
+            if let Err(error) = sync_directory(&parent) {
+                restore_retained_sidecars_and_target(target, &retained, &moved_sidecars);
+                return Err(error);
+            }
             Some(retained)
         }
         Ok(_) => return Err(StateError::Corrupt("existing target is not a regular file")),
@@ -440,7 +454,7 @@ fn replace_target(staging: &Path, target: &Path) -> Result<Option<PathBuf>, Stat
     // Move the staged database's sidecars into place before the main file
     // appears, so SQLite can never open the restored database without the WAL
     // that belongs to it.
-    let mut moved_staging_sidecars = Vec::new();
+    let mut moved_staging_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
     for suffix in ["-wal", "-shm"] {
         let from = sidecar_path(staging, suffix);
         let to = sidecar_path(target, suffix);
@@ -451,20 +465,92 @@ fn replace_target(staging: &Path, target: &Path) -> Result<Option<PathBuf>, Stat
         ) {
             Ok(true) => moved_staging_sidecars.push((from, to)),
             Ok(false) => {}
-            Err(error) => return Err(error),
+            Err(error) => {
+                restore_previous_target(
+                    staging,
+                    target,
+                    previous.as_deref(),
+                    &moved_staging_sidecars,
+                    false,
+                );
+                return Err(error);
+            }
         }
     }
     if fs::rename(staging, target).is_err() {
-        for (from, to) in moved_staging_sidecars {
-            let _ = fs::rename(&to, &from);
-        }
+        restore_previous_target(
+            staging,
+            target,
+            previous.as_deref(),
+            &moved_staging_sidecars,
+            false,
+        );
         return Err(StateError::Corrupt(
             "restored database could not be installed",
         ));
     }
     // The directory entry, not just the file contents, must be durable.
-    sync_directory(&parent_of(target)?)?;
+    if let Err(error) = sync_directory(&parent) {
+        restore_previous_target(
+            staging,
+            target,
+            previous.as_deref(),
+            &moved_staging_sidecars,
+            true,
+        );
+        return Err(error);
+    }
     Ok(previous)
+}
+
+/// Puts the target and its already-moved sidecars back beside the original name.
+fn restore_retained_sidecars_and_target(target: &Path, retained: &Path, moved: &[&str]) {
+    for suffix in moved.iter().rev() {
+        let _ = fs::rename(sidecar_path(retained, suffix), sidecar_path(target, suffix));
+    }
+    let _ = fs::rename(retained, target);
+    if let Ok(parent) = parent_of(target) {
+        let _ = sync_directory(&parent);
+    }
+}
+
+/// Undoes a partial target replacement after the previous target was retained.
+///
+/// Restores the retained database and its sidecars (or the absent-target
+/// state), returns the staged database to its staging path, and restores any
+/// staged sidecars that were already moved beside the target. Rollback is best
+/// effort: the original failure is what the caller reports.
+fn restore_previous_target(
+    staging: &Path,
+    target: &Path,
+    previous: Option<&Path>,
+    moved_staging_sidecars: &[(PathBuf, PathBuf)],
+    installed: bool,
+) {
+    if installed {
+        // Put the staged database back so the caller's staging cleanup finds
+        // and removes it.
+        let _ = fs::rename(target, staging);
+    }
+    for (from, to) in moved_staging_sidecars.iter().rev() {
+        let _ = fs::rename(to, from);
+    }
+    if let Some(retained) = previous {
+        let _ = fs::remove_file(target);
+        for suffix in ["-wal", "-shm"] {
+            let _ = fs::remove_file(sidecar_path(target, suffix));
+            let _ = fs::rename(sidecar_path(retained, suffix), sidecar_path(target, suffix));
+        }
+        let _ = fs::rename(retained, target);
+    } else {
+        let _ = fs::remove_file(target);
+        for suffix in ["-wal", "-shm"] {
+            let _ = fs::remove_file(sidecar_path(target, suffix));
+        }
+    }
+    if let Ok(parent) = parent_of(target) {
+        let _ = sync_directory(&parent);
+    }
 }
 
 fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
@@ -956,6 +1042,103 @@ mod tests {
             schema::supported_version()
         );
         drop(restored);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_install_restores_the_retained_target_and_sidecars() {
+        let root = std::env::temp_dir().join(format!(
+            "wg-basic-restore-rollback-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&root).unwrap();
+        crate::state::privacy::restrict_directory(&root).unwrap();
+        let target = root.join("state.db");
+        let staging = root.join("staging.db");
+        let retained = retained_previous_path(&target);
+        fs::write(&target, b"old database").unwrap();
+        fs::write(sidecar_path(&target, "-wal"), b"old wal").unwrap();
+        fs::write(sidecar_path(&target, "-shm"), b"old shm").unwrap();
+        fs::write(&staging, b"new database").unwrap();
+        fs::write(sidecar_path(&staging, "-wal"), b"new wal").unwrap();
+        fs::write(sidecar_path(&staging, "-shm"), b"new shm").unwrap();
+
+        // Model the partial install: the old target is retained, the staged
+        // database is installed, and one staged sidecar is already beside it.
+        fs::rename(&target, &retained).unwrap();
+        fs::rename(
+            sidecar_path(&target, "-wal"),
+            sidecar_path(&retained, "-wal"),
+        )
+        .unwrap();
+        fs::rename(
+            sidecar_path(&target, "-shm"),
+            sidecar_path(&retained, "-shm"),
+        )
+        .unwrap();
+        fs::rename(&staging, &target).unwrap();
+        let moved = vec![(
+            sidecar_path(&staging, "-wal"),
+            sidecar_path(&target, "-wal"),
+        )];
+        fs::rename(
+            sidecar_path(&staging, "-wal"),
+            sidecar_path(&target, "-wal"),
+        )
+        .unwrap();
+
+        restore_previous_target(&staging, &target, Some(&retained), &moved, true);
+
+        assert_eq!(fs::read(&target).unwrap(), b"old database");
+        assert_eq!(fs::read(sidecar_path(&target, "-wal")).unwrap(), b"old wal");
+        assert_eq!(fs::read(sidecar_path(&target, "-shm")).unwrap(), b"old shm");
+        assert!(!retained.exists());
+        assert!(!sidecar_path(&retained, "-wal").exists());
+        assert_eq!(fs::read(&staging).unwrap(), b"new database");
+        assert_eq!(
+            fs::read(sidecar_path(&staging, "-wal")).unwrap(),
+            b"new wal"
+        );
+        assert_eq!(
+            fs::read(sidecar_path(&staging, "-shm")).unwrap(),
+            b"new shm"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_install_into_an_absent_target_removes_partial_files() {
+        let root = std::env::temp_dir().join(format!(
+            "wg-basic-restore-rollback-absent-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&root).unwrap();
+        crate::state::privacy::restrict_directory(&root).unwrap();
+        let target = root.join("state.db");
+        let staging = root.join("staging.db");
+        fs::write(&staging, b"new database").unwrap();
+        fs::write(sidecar_path(&staging, "-wal"), b"new wal").unwrap();
+
+        fs::rename(&staging, &target).unwrap();
+        let moved = vec![(
+            sidecar_path(&staging, "-wal"),
+            sidecar_path(&target, "-wal"),
+        )];
+        fs::rename(
+            sidecar_path(&staging, "-wal"),
+            sidecar_path(&target, "-wal"),
+        )
+        .unwrap();
+
+        restore_previous_target(&staging, &target, None, &moved, true);
+
+        assert!(!target.exists());
+        assert!(!sidecar_path(&target, "-wal").exists());
+        assert_eq!(fs::read(&staging).unwrap(), b"new database");
+        assert_eq!(
+            fs::read(sidecar_path(&staging, "-wal")).unwrap(),
+            b"new wal"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

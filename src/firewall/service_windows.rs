@@ -28,6 +28,12 @@ struct GatewayReceipt {
     nat_name: Option<String>,
     #[serde(default)]
     filter_name: Option<String>,
+    /// The UDP port the recorded filter was installed for.
+    ///
+    /// Receipts written before this field existed lack it, so performance of
+    /// a rollback can only fall back to the port embedded in the filter name.
+    #[serde(default)]
+    filter_port: Option<u16>,
     previous_enabled: bool,
     changed_by_us: bool,
 }
@@ -40,8 +46,20 @@ struct GatewayChanges {
     replaced_nat: Option<(String, String)>,
     deleted_nats: Vec<(String, String)>,
     installed_filter: Option<String>,
-    removed_filter: Option<(String, u16)>,
+    /// The old filter's name and the port to restore it on, when known.
+    removed_filter: Option<(String, Option<u16>)>,
     same_filter_attempted: bool,
+}
+
+/// The outcome of tearing down the recorded gateway objects.
+///
+/// The receipt does not record a WireGuard interface, so this outcome is
+/// interface-less: an apply teardown adds the interface it reports for, and
+/// an uninstall that has none discards it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GatewayTeardown {
+    pub status: ApplyStatus,
+    pub forwarding_changed: bool,
 }
 
 impl FirewallService {
@@ -107,10 +125,9 @@ impl FirewallService {
         interface: &InterfaceName,
         policy: &DesiredNetworkPolicy,
     ) -> Result<FirewallApplyReceipt, FirewallError> {
-        let prior_receipt_bytes = std::fs::read(receipt_path()).ok();
-        let prior_receipt = prior_receipt_bytes
-            .as_deref()
-            .and_then(|bytes| serde_json::from_slice::<GatewayReceipt>(bytes).ok());
+        let prior = read_receipt()?;
+        let prior_receipt_bytes = prior.as_ref().map(|(bytes, _)| bytes.clone());
+        let prior_receipt = prior.map(|(_, receipt)| receipt);
         let owned_nat = windows::owned_nat_name(installation_id);
         let masquerade = policy.nat == NatMode::Masquerade;
         let prefix = if masquerade {
@@ -154,6 +171,9 @@ impl FirewallService {
         let prior_nat = prior_receipt
             .as_ref()
             .and_then(|receipt| receipt.nat_name.clone());
+        let old_filter_port = prior_filter
+            .as_deref()
+            .and_then(|old| prior_filter_port(prior_receipt.as_ref(), old));
         let mut changes = GatewayChanges::default();
         let outcome = (|| -> Result<(), FirewallError> {
             if let Some(value) = forwarding.set_to {
@@ -208,8 +228,7 @@ impl FirewallService {
                     wg_basic_win32_sys::install_filter(&new_filter, new_port)
                         .map_err(|_| FirewallError::BackendFailure)?;
                     changes.installed_filter = Some(new_filter.clone());
-                    let old_port = parse_filter_port(old).unwrap_or(new_port);
-                    changes.removed_filter = Some((old.to_owned(), old_port));
+                    changes.removed_filter = Some((old.to_owned(), old_filter_port));
                     wg_basic_win32_sys::delete_filter(old)
                         .map_err(|_| FirewallError::BackendFailure)?;
                 }
@@ -227,6 +246,7 @@ impl FirewallService {
             write_receipt(&GatewayReceipt {
                 nat_name: masquerade.then(|| owned_nat.clone()),
                 filter_name: Some(new_filter.clone()),
+                filter_port: Some(new_port),
                 previous_enabled: forwarding.record.previous_enabled,
                 changed_by_us: forwarding.record.changed_by_us,
             })
@@ -255,9 +275,18 @@ impl FirewallService {
         })
     }
 
-    fn teardown(&self, interface: &InterfaceName) -> Result<FirewallApplyReceipt, FirewallError> {
-        let Some(receipt) = read_receipt() else {
-            return Ok(unchanged(interface));
+    /// Tears down the gateway objects recorded in the durable receipt.
+    ///
+    /// The receipt does not store a WireGuard interface, so the outcome is
+    /// interface-less. `apply` adds the interface it reports for; uninstall
+    /// uses this directly after stopping the services so the owned filter,
+    /// NetNAT, and forwarding changes are removed before registrations go.
+    pub fn teardown_recorded(&self) -> Result<GatewayTeardown, FirewallError> {
+        let Some((_, receipt)) = read_receipt()? else {
+            return Ok(GatewayTeardown {
+                status: ApplyStatus::NoChange,
+                forwarding_changed: false,
+            });
         };
         if let Some(filter) = &receipt.filter_name {
             wg_basic_win32_sys::delete_filter(filter).map_err(|_| FirewallError::BackendFailure)?;
@@ -287,15 +316,18 @@ impl FirewallService {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err(FirewallError::BackendFailure),
         }
-        Ok(FirewallApplyReceipt {
-            wireguard_interface: interface.clone(),
+        Ok(GatewayTeardown {
             status: ApplyStatus::Applied,
-            actions: Vec::new(),
             forwarding_changed,
-            table_changed: false,
-            failure: None,
-            warnings: Vec::new(),
         })
+    }
+
+    fn teardown(&self, interface: &InterfaceName) -> Result<FirewallApplyReceipt, FirewallError> {
+        let outcome = self.teardown_recorded()?;
+        let mut receipt = unchanged(interface);
+        receipt.status = outcome.status;
+        receipt.forwarding_changed = outcome.forwarding_changed;
+        Ok(receipt)
     }
 }
 
@@ -311,7 +343,7 @@ fn rollback(
     if let Some(installed) = &changes.installed_filter {
         let _ = wg_basic_win32_sys::delete_filter(installed);
     }
-    if let Some((old, old_port)) = &changes.removed_filter {
+    if let Some((old, Some(old_port))) = &changes.removed_filter {
         let _ = wg_basic_win32_sys::install_filter(old, *old_port);
     }
     if changes.same_filter_attempted {
@@ -329,13 +361,12 @@ fn rollback(
     if let Some(previous) = changes.forwarding_before {
         let _ = wg_basic_win32_sys::set_ipv4_forwarding(previous);
     }
-    let path = receipt_path();
     match prior_receipt_bytes {
         Some(bytes) => {
-            let _ = std::fs::write(&path, bytes);
+            let _ = write_receipt_bytes(bytes);
         }
         None => {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(receipt_path());
         }
     }
 }
@@ -396,26 +427,79 @@ fn parse_filter_port(name: &str) -> Option<u16> {
     name.rsplit_once("-udp-")?.1.parse().ok()
 }
 
+/// The port to restore a replaced filter on when a later step rolls back.
+///
+/// A receipt written before `filter_port` existed may still carry a name that
+/// names its port. When neither source yields one, rollback must not guess
+/// the replacement filter's port: that would recreate the old name on the
+/// wrong port and misreport what was restored.
+fn prior_filter_port(receipt: Option<&GatewayReceipt>, filter_name: &str) -> Option<u16> {
+    receipt
+        .and_then(|receipt| receipt.filter_port)
+        .or_else(|| parse_filter_port(filter_name))
+}
+
 fn receipt_path() -> std::path::PathBuf {
     Path::new(windows::RUNTIME_DIR).join("gateway.json")
 }
 
-fn read_receipt() -> Option<GatewayReceipt> {
-    let bytes = std::fs::read(receipt_path()).ok()?;
-    serde_json::from_slice(&bytes).ok()
+/// Reads and parses the durable gateway receipt.
+///
+/// Only `NotFound` means no receipt. A read or parse failure is a failure:
+/// treating a corrupt receipt as absent would drop the record of owned filter,
+/// NetNAT, and forwarding changes, letting a later apply or uninstall leave
+/// them behind.
+fn read_receipt() -> Result<Option<(Vec<u8>, GatewayReceipt)>, FirewallError> {
+    let bytes = match std::fs::read(receipt_path()) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(FirewallError::BackendFailure),
+    };
+    let receipt = parse_receipt(&bytes)?;
+    Ok(Some((bytes, receipt)))
+}
+
+fn parse_receipt(bytes: &[u8]) -> Result<GatewayReceipt, FirewallError> {
+    serde_json::from_slice(bytes).map_err(|_| FirewallError::BackendFailure)
 }
 
 fn write_receipt(receipt: &GatewayReceipt) -> Result<(), FirewallError> {
+    let bytes = serde_json::to_vec(receipt).map_err(|_| FirewallError::BackendFailure)?;
+    write_receipt_bytes(&bytes)
+}
+
+/// Writes the receipt atomically.
+///
+/// The replacement must be all-or-nothing: a crash or failed sync that leaves
+/// a truncated receipt would turn the durable record of owned objects into an
+/// unreadable one, and `read_receipt` treats that as a failure. The temporary
+/// file is created owner-only in the same directory, so the replacement stays
+/// on one volume and no wider-readable copy ever holds the receipt's name.
+fn write_receipt_bytes(bytes: &[u8]) -> Result<(), FirewallError> {
     let directory = Path::new(windows::RUNTIME_DIR);
     std::fs::create_dir_all(directory).map_err(|_| FirewallError::BackendFailure)?;
     let _ = wg_basic_win32_sys::restrict_to_current_user(directory);
     let path = receipt_path();
-    std::fs::write(
-        &path,
-        serde_json::to_vec(receipt).map_err(|_| FirewallError::BackendFailure)?,
-    )
-    .map_err(|_| FirewallError::BackendFailure)?;
-    wg_basic_win32_sys::restrict_to_current_user(&path)
+    let temporary = directory.join("gateway.json.tmp");
+    match std::fs::remove_file(&temporary) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(FirewallError::BackendFailure),
+    }
+    let written = (|| -> Result<(), FirewallError> {
+        let mut file = wg_basic_win32_sys::create_private_file(&temporary)
+            .map_err(|_| FirewallError::BackendFailure)?;
+        use std::io::Write as _;
+        file.write_all(bytes)
+            .map_err(|_| FirewallError::BackendFailure)?;
+        file.sync_all().map_err(|_| FirewallError::BackendFailure)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return written;
+    }
+    wg_basic_win32_sys::replace_file(&temporary, &path)
         .map_err(|_| FirewallError::BackendFailure)?;
     Ok(())
 }
@@ -432,6 +516,7 @@ mod tests {
         .expect("legacy receipt");
         assert_eq!(legacy.nat_name.as_deref(), Some("wg-basic-abc"));
         assert_eq!(legacy.filter_name, None);
+        assert_eq!(legacy.filter_port, None);
         assert!(!legacy.previous_enabled);
         assert!(legacy.changed_by_us);
 
@@ -441,7 +526,14 @@ mod tests {
         .expect("current receipt");
         assert_eq!(current.nat_name, None);
         assert_eq!(current.filter_name, None);
+        assert_eq!(current.filter_port, None);
         assert!(current.previous_enabled);
+
+        let recorded: GatewayReceipt = serde_json::from_str(
+            r#"{"filter_name":"wg-basic-abc-udp-51820","filter_port":51820,"previous_enabled":true,"changed_by_us":false}"#,
+        )
+        .expect("receipt with a recorded port");
+        assert_eq!(recorded.filter_port, Some(51820));
     }
 
     #[test]
@@ -449,5 +541,45 @@ mod tests {
         assert_eq!(parse_filter_port("wg-basic-abc-udp-51820"), Some(51820));
         assert_eq!(parse_filter_port("wg-basic-abc"), None);
         assert_eq!(parse_filter_port("wg-basic-abc-udp-"), None);
+    }
+
+    #[test]
+    fn rollback_restores_only_a_recorded_or_parseable_filter_port() {
+        let recorded = GatewayReceipt {
+            nat_name: None,
+            filter_name: Some("wg-basic-abc".into()),
+            filter_port: Some(51821),
+            previous_enabled: false,
+            changed_by_us: false,
+        };
+        assert_eq!(
+            prior_filter_port(Some(&recorded), "wg-basic-abc-udp-51820"),
+            Some(51821),
+            "the receipt's recorded port wins over the name"
+        );
+        let legacy = GatewayReceipt {
+            filter_port: None,
+            ..recorded
+        };
+        assert_eq!(
+            prior_filter_port(Some(&legacy), "wg-basic-abc-udp-51820"),
+            Some(51820),
+            "a legacy receipt's filter name still names its port"
+        );
+        assert_eq!(
+            prior_filter_port(Some(&legacy), "wg-basic-abc"),
+            None,
+            "an unparseable name with no recorded port is not guessed"
+        );
+        assert_eq!(prior_filter_port(None, "wg-basic-abc"), None);
+    }
+
+    #[test]
+    fn a_corrupt_receipt_is_a_failure_not_an_absent_receipt() {
+        assert!(matches!(
+            parse_receipt(b"{"),
+            Err(FirewallError::BackendFailure)
+        ));
+        assert!(parse_receipt(br#"{"previous_enabled":false,"changed_by_us":false}"#).is_ok());
     }
 }

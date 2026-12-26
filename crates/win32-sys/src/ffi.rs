@@ -14,6 +14,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiCallClassInstaller, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
     SetupDiGetClassDevsW, SetupDiGetDevicePropertyW, SetupDiSetClassInstallParamsW, DIF_REMOVE,
@@ -22,10 +25,12 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows_sys::Win32::Devices::Properties::{DEVPROPKEY, DEVPROP_TYPE_STRING};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_NOT_FOUND, ERROR_NO_MORE_ITEMS,
-    ERROR_OBJECT_ALREADY_EXISTS, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, FALSE, HANDLE,
-    INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_MORE_DATA, ERROR_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_OBJECT_ALREADY_EXISTS,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SEM_TIMEOUT, ERROR_SERVICE_ALREADY_RUNNING,
+    ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_SPECIFIC_ERROR, FALSE, HANDLE, INVALID_HANDLE_VALUE,
+    TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     CreateIpForwardEntry2, CreateUnicastIpAddressEntry, DeleteIpForwardEntry2,
@@ -48,16 +53,17 @@ use windows_sys::Win32::Security::{
     SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileAttributesW, LockFileEx, CREATE_NEW, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK,
-    LOCKFILE_FAIL_IMMEDIATELY, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateFileW, GetFileAttributesW, LockFileEx, MoveFileExW, CREATE_NEW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, INVALID_FILE_ATTRIBUTES,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
@@ -65,17 +71,30 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    OpenSCManagerW, OpenServiceW, QueryServiceStatus, StartServiceW, SC_ACTION, SC_ACTION_RESTART,
-    SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS,
-    SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
-    SERVICE_FAILURE_ACTIONSW, SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STOPPED,
-    SERVICE_WIN32_OWN_PROCESS,
+    OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW,
+    SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW, SC_ACTION, SC_ACTION_RESTART,
+    SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_SHUTDOWN,
+    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS,
+    SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+    SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows_sys::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOEXW};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
+
+/// How long an SCM state transition is waited for.
+const SERVICE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often an SCM state poll is repeated while waiting.
+const SERVICE_WAIT_INTERVAL: Duration = Duration::from_millis(100);
+/// How long a client waits for a busy pipe instance to become available.
+const PIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long one wait for a busy pipe instance lasts before the connect is
+/// retried; the total is still bounded by PIPE_CONNECT_TIMEOUT.
+const PIPE_CONNECT_SLICE: Duration = Duration::from_millis(250);
 
 const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x00080000;
 const FILE_FLAG_OVERLAPPED: u32 = 0x40000000;
@@ -438,32 +457,82 @@ unsafe fn token_is_high(token: HANDLE) -> Result<bool, SysError> {
 
 pub fn connect_pipe(name: &str) -> io::Result<File> {
     let name_w = wide(name);
+    let deadline = Instant::now() + PIPE_CONNECT_TIMEOUT;
     unsafe {
-        let handle = CreateFileW(
-            name_w.as_ptr(),
-            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-            0,
-            ptr::null(),
-            OPEN_EXISTING,
-            0,
-            std::ptr::null_mut(),
-        );
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::from_raw_os_error(GetLastError() as i32));
+        loop {
+            let handle = CreateFileW(
+                name_w.as_ptr(),
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                0,
+                ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            if handle != INVALID_HANDLE_VALUE {
+                return Ok(File::from_raw_handle(handle as RawHandle));
+            }
+            let code = GetLastError();
+            if code != ERROR_PIPE_BUSY {
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+            let slice = remaining.min(PIPE_CONNECT_SLICE);
+            // Zero would select the pipe's default timeout instead of this
+            // bounded slice, so a sub-millisecond remainder still asks for 1 ms.
+            let wait_ms = slice.as_millis().max(1) as u32;
+            if WaitNamedPipeW(name_w.as_ptr(), wait_ms) == FALSE {
+                let wait_code = GetLastError();
+                if wait_code != ERROR_SEM_TIMEOUT && wait_code != ERROR_FILE_NOT_FOUND {
+                    return Err(io::Error::from_raw_os_error(wait_code as i32));
+                }
+            }
         }
-        Ok(File::from_raw_handle(handle as RawHandle))
     }
 }
 
+/// Whether a pipe instance exists, without opening a client handle.
+///
+/// Opening a client would consume the listener's only instance, and a probe
+/// must not take the listener away from a real client.
 pub fn pipe_exists(name: &str) -> Result<bool, SysError> {
-    match connect_pipe(name) {
-        Ok(file) => {
-            drop(file);
-            Ok(true)
+    let name_w = wide(name);
+    unsafe {
+        if WaitNamedPipeW(name_w.as_ptr(), 0) == TRUE {
+            return Ok(true);
         }
-        Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => Ok(false),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Ok(true),
+        let code = GetLastError();
+        if code == ERROR_FILE_NOT_FOUND {
+            return Ok(false);
+        }
+        if code == ERROR_SEM_TIMEOUT || code == ERROR_PIPE_BUSY {
+            // The pipe exists but no instance is free right now.
+            return Ok(true);
+        }
+        Err(SysError::os("WaitNamedPipeW", code))
+    }
+}
+
+/// Atomically replaces one path with another on the same volume.
+///
+/// `MOVEFILE_WRITE_THROUGH` makes the rename durable before returning, so a
+/// crash during a receipt write cannot leave a half-written replacement.
+pub fn replace_file(source: &str, destination: &str) -> Result<(), SysError> {
+    let source_w = wide(source);
+    let destination_w = wide(destination);
+    unsafe {
+        if MoveFileExW(
+            source_w.as_ptr(),
+            destination_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        ) == FALSE
+        {
+            return Err(SysError::last("MoveFileExW"));
+        }
+        Ok(())
     }
 }
 
@@ -867,6 +936,10 @@ pub fn create_adapter(name: &str, guid: &[u8; 16]) -> Result<(AdapterHandle, u64
         }
         let mut luid = 0u64;
         (api.luid)(handle, &mut luid);
+        if luid == 0 {
+            (api.close)(handle);
+            return Err(SysError::invalid("adapter LUID"));
+        }
         Ok((handle, luid))
     }
 }
@@ -881,6 +954,10 @@ pub fn open_adapter(name: &str) -> Result<(AdapterHandle, u64, [u8; 16]), SysErr
         }
         let mut luid = 0u64;
         (api.luid)(handle, &mut luid);
+        if luid == 0 {
+            (api.close)(handle);
+            return Err(SysError::invalid("adapter LUID"));
+        }
         let guid = interface_guid(luid).unwrap_or([0u8; 16]);
         Ok((handle, luid, guid))
     }
@@ -1615,11 +1692,15 @@ pub fn install_service(spec: &ServiceSpec) -> Result<(), SysError> {
             SERVICE_CONFIG_FAILURE_ACTIONS,
             &failure as *const _ as *const _,
         );
+        if configured == FALSE {
+            let code = GetLastError();
+            DeleteService(service);
+            CloseServiceHandle(service);
+            CloseServiceHandle(manager);
+            return Err(SysError::os("ChangeServiceConfig2W", code));
+        }
         CloseServiceHandle(service);
         CloseServiceHandle(manager);
-        if configured == FALSE {
-            return Err(SysError::last("ChangeServiceConfig2W"));
-        }
         Ok(())
     }
 }
@@ -1656,41 +1737,40 @@ fn service_missing(error: &SysError) -> bool {
 }
 
 pub fn start_service(name: &str) -> Result<(), SysError> {
-    with_service(name, |service| unsafe {
-        if StartServiceW(service, 0, ptr::null()) == FALSE {
-            let code = GetLastError();
-            if code == 1056 {
-                return Ok(());
-            }
-            return Err(SysError::os("StartServiceW", code));
-        }
-        Ok(())
-    })
+    with_service(name, |service| start_and_wait(service, "service start"))
 }
 
+/// Starts one SCM service and waits for it to report running.
+///
+/// The WinNAT driver is started without the product's service-name
+/// validation, so its caller goes through this same helper rather than a
+/// second wait implementation.
 fn ensure_running(name: &str) -> Result<(), SysError> {
+    with_service(name, |service| start_and_wait(service, "service start"))
+}
+
+fn start_and_wait(service: SC_HANDLE, operation: &'static str) -> Result<(), SysError> {
+    let started = unsafe { StartServiceW(service, 0, ptr::null()) };
+    if started == FALSE {
+        let code = unsafe { GetLastError() };
+        if code != ERROR_SERVICE_ALREADY_RUNNING {
+            return Err(SysError::os("StartServiceW", code));
+        }
+    }
+    wait_for_state(service, SERVICE_RUNNING, operation)
+}
+
+/// Whether the named service exists in any state other than stopped.
+///
+/// A service that is stopping still holds its executable open, so only
+/// `SERVICE_STOPPED` counts as not running.
+pub fn service_running(name: &str) -> Result<bool, SysError> {
     with_service(name, |service| unsafe {
-        if StartServiceW(service, 0, ptr::null()) == FALSE {
-            let code = GetLastError();
-            // ERROR_SERVICE_ALREADY_RUNNING
-            if code != 1056 {
-                return Err(SysError::os("StartServiceW", code));
-            }
+        let mut status = std::mem::zeroed::<SERVICE_STATUS>();
+        if QueryServiceStatus(service, &mut status) == FALSE {
+            return Err(SysError::last("QueryServiceStatus"));
         }
-        for _ in 0..50 {
-            let mut status = std::mem::zeroed::<SERVICE_STATUS>();
-            if QueryServiceStatus(service, &mut status) == FALSE {
-                return Err(SysError::last("QueryServiceStatus"));
-            }
-            if status.dwCurrentState == SERVICE_RUNNING {
-                return Ok(());
-            }
-            if status.dwCurrentState == SERVICE_STOPPED {
-                return Err(SysError::os("service stopped", status.dwWin32ExitCode));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        Err(SysError::os("service start", WAIT_TIMEOUT))
+        Ok(status.dwCurrentState != SERVICE_STOPPED)
     })
 }
 
@@ -1699,27 +1779,44 @@ pub fn stop_service(name: &str) -> Result<(), SysError> {
         let mut status = std::mem::zeroed::<SERVICE_STATUS>();
         if ControlService(service, SERVICE_CONTROL_STOP, &mut status) == FALSE {
             let code = GetLastError();
-            // ERROR_SERVICE_NOT_ACTIVE
-            if code == 1062 {
+            if code == ERROR_SERVICE_NOT_ACTIVE {
                 return Ok(());
             }
             return Err(SysError::os("ControlService", code));
         }
-        for _ in 0..50 {
-            let mut observed = std::mem::zeroed::<SERVICE_STATUS>();
-            if QueryServiceStatus(service, &mut observed) == FALSE {
-                return Err(SysError::last("QueryServiceStatus"));
-            }
-            if observed.dwCurrentState == SERVICE_STOPPED {
-                return Ok(());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        Err(SysError::os("service stop", WAIT_TIMEOUT))
+        wait_for_state(service, SERVICE_STOPPED, "service stop")
     });
     match result {
         Err(error) if service_missing(&error) => Ok(()),
         other => other,
+    }
+}
+
+/// Waits for one service to reach `desired` within the shared start/stop bound.
+///
+/// A service that reaches `SERVICE_STOPPED` while a start is awaited has
+/// failed to start; the exit code is reported instead of timing out.
+fn wait_for_state(
+    service: SC_HANDLE,
+    desired: u32,
+    operation: &'static str,
+) -> Result<(), SysError> {
+    let deadline = Instant::now() + SERVICE_WAIT_TIMEOUT;
+    loop {
+        let mut status = std::mem::zeroed::<SERVICE_STATUS>();
+        if unsafe { QueryServiceStatus(service, &mut status) } == FALSE {
+            return Err(SysError::last("QueryServiceStatus"));
+        }
+        if status.dwCurrentState == desired {
+            return Ok(());
+        }
+        if desired == SERVICE_RUNNING && status.dwCurrentState == SERVICE_STOPPED {
+            return Err(SysError::os(operation, status.dwWin32ExitCode));
+        }
+        if Instant::now() >= deadline {
+            return Err(SysError::os(operation, WAIT_TIMEOUT));
+        }
+        std::thread::sleep(SERVICE_WAIT_INTERVAL);
     }
 }
 
@@ -1744,6 +1841,235 @@ fn with_service<T>(
         CloseServiceHandle(manager);
         result
     }
+}
+/// Staged role for the SCM service-main callback.
+///
+/// `LPSERVICE_MAIN_FUNCTIONW` carries no user context, so the role closure
+/// lives in a process-global slot that the callback takes exactly once. A
+/// process hosts one service role.
+type ServiceWork = Box<dyn FnOnce(ServiceControl) -> Result<(), String> + Send>;
+
+struct StagedService {
+    work: ServiceWork,
+}
+
+static SERVICE_STAGED: std::sync::Mutex<Option<StagedService>> = std::sync::Mutex::new(None);
+static SERVICE_RESULT: std::sync::Mutex<Option<Result<(), String>>> = std::sync::Mutex::new(None);
+static SERVICE_NAME_WIDE: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+static SERVICE_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static SERVICE_CURRENT_STATE: AtomicU32 = AtomicU32::new(SERVICE_STOPPED);
+static SERVICE_STOP: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
+fn service_stop_flag() -> Arc<AtomicBool> {
+    Arc::clone(SERVICE_STOP.get_or_init(|| Arc::new(AtomicBool::new(false))))
+}
+
+/// Control surface for a role hosted by the Windows Service Control Manager.
+///
+/// The SCM control handler (or the console handler in interactive mode) sets
+/// the stop flag; the role polls it. `is_service` distinguishes a process
+/// started by the SCM from the console fallback.
+#[derive(Clone)]
+pub struct ServiceControl {
+    service: bool,
+    stop: Arc<AtomicBool>,
+}
+
+impl ServiceControl {
+    /// The flag this role polls to learn that shutdown was requested.
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
+    /// True when the process was started by the SCM.
+    pub fn is_service(&self) -> bool {
+        self.service
+    }
+
+    /// Reports the role as running with stop and shutdown accepted.
+    ///
+    /// Must be called only after the role is ready to serve. Reporting is best
+    /// effort: the listener is already bound, and tearing it down because the
+    /// status write failed would turn a healthy start into a crash loop.
+    pub fn mark_running(&self) {
+        if self.service {
+            let _ = report_service_status(
+                SERVICE_RUNNING,
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+                0,
+                0,
+                0,
+            );
+        }
+    }
+}
+
+fn report_service_status(
+    state: u32,
+    controls_accepted: u32,
+    win32_exit_code: u32,
+    checkpoint: u32,
+    wait_hint: u32,
+) -> Result<(), SysError> {
+    let raw = SERVICE_HANDLE.load(Ordering::Acquire);
+    if raw == 0 {
+        return Err(SysError::invalid("service status handle"));
+    }
+    SERVICE_CURRENT_STATE.store(state, Ordering::Release);
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: controls_accepted,
+        dwWin32ExitCode: win32_exit_code,
+        dwServiceSpecificExitCode: if win32_exit_code == ERROR_SERVICE_SPECIFIC_ERROR {
+            1
+        } else {
+            0
+        },
+        dwCheckPoint: checkpoint,
+        dwWaitHint: wait_hint,
+    };
+    if unsafe { SetServiceStatus(raw as SERVICE_STATUS_HANDLE, &status) } == FALSE {
+        return Err(SysError::last("SetServiceStatus"));
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn service_control_handler(
+    control: u32,
+    _event_type: u32,
+    _event_data: *mut std::ffi::c_void,
+    _context: *mut std::ffi::c_void,
+) -> u32 {
+    match control {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            service_stop_flag().store(true, Ordering::Release);
+            let _ = report_service_status(SERVICE_STOP_PENDING, 0, 0, 1, 5000);
+            0
+        }
+        SERVICE_CONTROL_INTERROGATE => {
+            let state = SERVICE_CURRENT_STATE.load(Ordering::Acquire);
+            let controls = if state == SERVICE_RUNNING {
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+            } else {
+                0
+            };
+            let _ = report_service_status(state, controls, 0, 0, 0);
+            0
+        }
+        _ => 0,
+    }
+}
+
+fn service_main_work() -> Result<(), String> {
+    let handle = {
+        let name = SERVICE_NAME_WIDE
+            .lock()
+            .map_err(|_| "service name lock poisoned".to_owned())?;
+        let handle = unsafe {
+            RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(service_control_handler), ptr::null())
+        };
+        if handle.is_null() {
+            return Err(SysError::last("RegisterServiceCtrlHandlerExW").to_string());
+        }
+        handle
+    };
+    SERVICE_HANDLE.store(handle as usize, Ordering::Release);
+    let _ = report_service_status(SERVICE_START_PENDING, 0, 0, 1, 3000);
+    let work = match SERVICE_STAGED.lock() {
+        Ok(mut slot) => slot.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    };
+    let outcome = match work {
+        Some(staged) => (staged.work)(ServiceControl {
+            service: true,
+            stop: service_stop_flag(),
+        }),
+        None => Err("service work was not staged".to_owned()),
+    };
+    match &outcome {
+        Ok(()) => {
+            let _ = report_service_status(SERVICE_STOPPED, 0, 0, 0, 0);
+        }
+        Err(_) => {
+            let _ = report_service_status(SERVICE_STOPPED, 0, ERROR_SERVICE_SPECIFIC_ERROR, 0, 0);
+        }
+    }
+    SERVICE_HANDLE.store(0, Ordering::Release);
+    outcome
+}
+
+unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core::PWSTR) {
+    let outcome = service_main_work();
+    match SERVICE_RESULT.lock() {
+        Ok(mut slot) => *slot = Some(outcome),
+        Err(poisoned) => *poisoned.into_inner() = Some(outcome),
+    }
+}
+
+/// Runs one role under the SCM, or in the console when no controller attaches.
+///
+/// The role closure is staged before dispatch because the service-main
+/// callback receives no user context. When the process was not started by the
+/// SCM, `StartServiceCtrlDispatcherW` fails with
+/// `ERROR_FAILED_SERVICE_CONTROLLER_CONNECT`; the closure is taken back and
+/// run interactively with a non-service control whose stop flag only the
+/// role's own console handler sets.
+pub fn run_service_or_interactive(
+    name: &str,
+    work: impl FnOnce(ServiceControl) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    match SERVICE_STAGED.lock() {
+        Ok(mut slot) => {
+            *slot = Some(StagedService {
+                work: Box::new(work),
+            })
+        }
+        Err(poisoned) => {
+            *poisoned.into_inner() = Some(StagedService {
+                work: Box::new(work),
+            })
+        }
+    }
+    match SERVICE_NAME_WIDE.lock() {
+        Ok(mut buffer) => *buffer = wide(name),
+        Err(poisoned) => *poisoned.into_inner() = wide(name),
+    }
+    let mut table_name = wide(name);
+    let table = [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: table_name.as_mut_ptr(),
+            lpServiceProc: Some(service_main),
+        },
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: ptr::null_mut(),
+            lpServiceProc: None,
+        },
+    ];
+    let dispatched = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+    if dispatched == FALSE {
+        let code = unsafe { GetLastError() };
+        let staged = match SERVICE_STAGED.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if code == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT {
+            let Some(staged) = staged else {
+                return Err("the service dispatcher took the role without running it".to_owned());
+            };
+            return (staged.work)(ServiceControl {
+                service: false,
+                stop: Arc::new(AtomicBool::new(false)),
+            });
+        }
+        return Err(SysError::os("StartServiceCtrlDispatcherW", code).to_string());
+    }
+    let result = match SERVICE_RESULT.lock() {
+        Ok(mut slot) => slot.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    };
+    result
+        .unwrap_or_else(|| Err("the service dispatcher returned without a role result".to_owned()))
 }
 
 pub fn create_local_user(name: &str, password: &str) -> Result<(), SysError> {
@@ -1846,7 +2172,7 @@ mod nat {
     pub fn create(name: &str, prefix: &str) -> Result<(), SysError> {
         // New-NetNat starts the Windows NAT Driver, then creates the instance
         // through the MI client. MSFT_NetNat has no extrinsic WMI method.
-        let _ = super::ensure_running("WinNat");
+        super::ensure_running("WinNat")?;
         mi_create(name, prefix)
     }
 
@@ -2268,7 +2594,7 @@ mod nat {
     pub fn install_filter(name: &str, listen_port: u16) -> Result<(), SysError> {
         let connection = connect()?;
         delete_filter_on(&connection, name)?;
-        let _out: MethodOutput = connection
+        let output: MethodOutput = connection
             .exec_class_method::<MSFT_NetFirewallRule, _, _>(
                 "Create",
                 FilterCreate {
@@ -2280,6 +2606,16 @@ mod nat {
                 },
             )
             .map_err(|error| explain("MSFT_NetFirewallRule.Create", error))?;
+        // A WMI method reports failure in its output object as a non-zero
+        // ReturnValue; exec_class_method itself succeeds whenever the call
+        // completed. An ignored ReturnValue means a filter that was never
+        // created is recorded as installed.
+        if output.ReturnValue != 0 {
+            return Err(SysError::os(
+                "MSFT_NetFirewallRule.Create",
+                output.ReturnValue,
+            ));
+        }
         Ok(())
     }
 

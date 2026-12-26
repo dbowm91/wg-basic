@@ -98,6 +98,35 @@ impl DesiredInterface {
             if !keys.insert(peer.public_key.expose()) {
                 return Err(StateValidationError::DuplicatePeerKey);
             }
+            if peer.persistent_keepalive_seconds == Some(0) {
+                return Err(StateValidationError::PeerKeepaliveZero);
+            }
+            if peer.endpoint.is_some_and(|endpoint| endpoint.port() == 0) {
+                return Err(StateValidationError::PeerEndpointPortZero);
+            }
+            if peer.allowed_ips.len() > 256 {
+                return Err(StateValidationError::PeerTooManyAllowedIps);
+            }
+            for (index, prefix) in peer.allowed_ips.iter().enumerate() {
+                if peer.allowed_ips[index + 1..]
+                    .iter()
+                    .any(|other| prefix.network() == other.network())
+                {
+                    return Err(StateValidationError::DuplicatePeerAllowedIp);
+                }
+            }
+        }
+        for (index, peer) in self.peers.iter().enumerate() {
+            for other in &self.peers[index + 1..] {
+                if peer.allowed_ips.iter().any(|prefix| {
+                    other
+                        .allowed_ips
+                        .iter()
+                        .any(|other| prefixes_overlap(prefix.network(), other.network()))
+                }) {
+                    return Err(StateValidationError::ConflictingPeerAllowedIps);
+                }
+            }
         }
         let peer_ids = self
             .peers
@@ -274,6 +303,16 @@ pub enum StateValidationError {
     AdminUpNotAllowedForAbsentLink,
     #[error("peer public key appears more than once")]
     DuplicatePeerKey,
+    #[error("peer keepalive must be between 1 and 65535 when set")]
+    PeerKeepaliveZero,
+    #[error("peer endpoint port must be nonzero when set")]
+    PeerEndpointPortZero,
+    #[error("peer allowed IPs exceed the 256-prefix bound")]
+    PeerTooManyAllowedIps,
+    #[error("peer allowed IPs contain a duplicate network")]
+    DuplicatePeerAllowedIp,
+    #[error("peer allowed IPs overlap another peer's allowed IPs")]
+    ConflictingPeerAllowedIps,
     #[error("client address {0} is assigned more than once")]
     DuplicateClientAddress(IpAddr),
     #[error("client address {0} is outside the managed tunnel prefixes")]
@@ -729,6 +768,65 @@ mod tests {
             outside.validate(),
             Err(StateValidationError::ClientAddressOutsideTunnel(_))
         ));
+    }
+
+    #[test]
+    fn peer_fields_are_validated_before_persisting() {
+        let desired = interface();
+        assert!(desired.validate().is_ok());
+
+        let mut keepalive = desired.clone();
+        keepalive.peers[0].persistent_keepalive_seconds = Some(0);
+        assert_eq!(
+            keepalive.validate(),
+            Err(StateValidationError::PeerKeepaliveZero)
+        );
+
+        let mut endpoint = desired.clone();
+        endpoint.peers[0].endpoint = Some("192.0.2.1:0".parse().unwrap());
+        assert_eq!(
+            endpoint.validate(),
+            Err(StateValidationError::PeerEndpointPortZero)
+        );
+
+        let mut too_many = desired.clone();
+        too_many.peers[0].allowed_ips = (0..257)
+            .map(|index| {
+                NetworkPrefix::new(
+                    format!("10.9.{}.{}/32", index / 256, index % 256)
+                        .parse()
+                        .unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            too_many.validate(),
+            Err(StateValidationError::PeerTooManyAllowedIps)
+        );
+
+        let mut duplicate = desired.clone();
+        let first_allowed = duplicate.peers[0].allowed_ips[0].clone();
+        duplicate.peers[0].allowed_ips.push(first_allowed);
+        assert_eq!(
+            duplicate.validate(),
+            Err(StateValidationError::DuplicatePeerAllowedIp)
+        );
+
+        let mut overlap = desired.clone();
+        overlap.peers.push(DesiredPeer {
+            id: PeerId::new(),
+            public_key: PublicKey::new("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into())
+                .unwrap(),
+            private_key: None,
+            preshared_key: None,
+            allowed_ips: vec![NetworkPrefix::new("10.8.0.0/24".parse().unwrap())],
+            persistent_keepalive_seconds: None,
+            endpoint: None,
+        });
+        assert_eq!(
+            overlap.validate(),
+            Err(StateValidationError::ConflictingPeerAllowedIps)
+        );
     }
 
     #[test]

@@ -9,8 +9,6 @@ use std::{
 };
 use zeroize::Zeroize;
 
-const MAX_OBSERVED_PEERS: usize = 4096;
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WireGuardBackend;
 
@@ -50,58 +48,87 @@ impl WireGuardBackend {
     }
 }
 
-/// Applies one or more device patches in a single kernel `set` when possible.
+/// Validates every patch before any kernel write, naming the failing offset.
+fn validate_patches(
+    patches: &[WireGuardDevicePatch],
+) -> Result<(), (usize, WireGuardValidationError)> {
+    for (index, patch) in patches.iter().enumerate() {
+        validate_device_patch(patch).map_err(|error| (index, error))?;
+    }
+    Ok(())
+}
+
+/// Applies one or more device patches in order, reporting the failing patch's
+/// offset when one fails.
+///
+/// Every patch is validated before the first kernel write, so invalid input
+/// still applies nothing. A valid batch is applied one patch at a time: each
+/// `set` is built against the simulated state left by the previous patches, so
+/// a partial failure reports exactly which patch the kernel refused.
 ///
 /// The caller supplies an already-connected handle. One pre-mutation device dump
 /// is performed for the whole batch.
+pub(crate) async fn apply_patches_with_handle_indexed(
+    interface: &InterfaceName,
+    patches: &[WireGuardDevicePatch],
+    handle: &mut WireguardHandle,
+) -> Result<ApplyDisposition, (usize, WireGuardValidationError)> {
+    if patches.is_empty() {
+        return Ok(ApplyDisposition::NoChange);
+    }
+    validate_patches(patches)?;
+    let mut observed = get_device(handle, interface)
+        .await
+        .map_err(|error| (0, error))?;
+    let mut simulated = observed.clone();
+    let mut applied_any = false;
+    for (index, patch) in patches.iter().enumerate() {
+        let mut no_change = false;
+        let partial = match build_patch(interface, patch, &simulated, &mut no_change) {
+            Ok(partial) => partial,
+            Err(error) => {
+                zeroize_kernel_secrets(&mut observed);
+                zeroize_kernel_secrets(&mut simulated);
+                return Err((index, error));
+            }
+        };
+        let changed = partial.private_key.is_some()
+            || partial.listen_port.is_some()
+            || partial.peers.is_some()
+            || !no_change;
+        if !changed {
+            continue;
+        }
+        if let Some(peers) = &partial.peers {
+            for peer in peers {
+                merge_simulated_peer(&mut simulated, peer);
+            }
+        }
+        if let Err(error) = handle.set(partial).await {
+            zeroize_kernel_secrets(&mut observed);
+            zeroize_kernel_secrets(&mut simulated);
+            return Err((index, classify_netlink_error(error)));
+        }
+        applied_any = true;
+    }
+    zeroize_kernel_secrets(&mut observed);
+    zeroize_kernel_secrets(&mut simulated);
+    Ok(if applied_any {
+        ApplyDisposition::Applied
+    } else {
+        ApplyDisposition::NoChange
+    })
+}
+
+/// Applies one or more device patches, collapsing a failure to its category.
 pub(crate) async fn apply_patches_with_handle(
     interface: &InterfaceName,
     patches: &[WireGuardDevicePatch],
     handle: &mut WireguardHandle,
 ) -> Result<ApplyDisposition, WireGuardValidationError> {
-    if patches.is_empty() {
-        return Ok(ApplyDisposition::NoChange);
-    }
-    for patch in patches {
-        validate_device_patch(patch)?;
-    }
-    let mut observed = get_device(handle, interface).await?;
-    let mut config = WireguardParsed::default();
-    config.iface_name = Some(interface.as_str().to_owned());
-    let mut batch_no_change = true;
-    let mut simulated = observed.clone();
-    for patch in patches {
-        let mut no_change = false;
-        let partial = build_patch(interface, patch, &simulated, &mut no_change)?;
-        if let Some(private_key) = partial.private_key {
-            config.private_key = Some(private_key);
-            batch_no_change = false;
-        }
-        if let Some(listen_port) = partial.listen_port {
-            config.listen_port = Some(listen_port);
-            batch_no_change = false;
-        }
-        if let Some(peers) = partial.peers {
-            for peer in &peers {
-                merge_simulated_peer(&mut simulated, peer);
-                batch_no_change = false;
-            }
-            let entry = config.peers.get_or_insert_with(Vec::new);
-            entry.extend(peers);
-        } else if !no_change {
-            batch_no_change = false;
-        }
-    }
-    if batch_no_change {
-        zeroize_kernel_secrets(&mut observed);
-        return Ok(ApplyDisposition::NoChange);
-    }
-    if let Err(error) = handle.set(config).await {
-        zeroize_kernel_secrets(&mut observed);
-        return Err(classify_netlink_error(error));
-    }
-    zeroize_kernel_secrets(&mut observed);
-    Ok(ApplyDisposition::Applied)
+    apply_patches_with_handle_indexed(interface, patches, handle)
+        .await
+        .map_err(|(_, error)| error)
 }
 
 fn backend_runtime() -> Result<tokio::runtime::Runtime, WireGuardValidationError> {
@@ -208,7 +235,7 @@ fn convert_observed(
             preshared_key_configured,
         });
     }
-    Ok(ObservedWireGuardDevice {
+    let device = ObservedWireGuardDevice {
         interface,
         public_key: parsed
             .public_key
@@ -216,7 +243,9 @@ fn convert_observed(
             .and_then(|key| PublicKey::new(key.clone()).ok()),
         listen_port: parsed.listen_port,
         peers: observed_peers,
-    })
+    };
+    validate_observed_bounds(&device)?;
+    Ok(device)
 }
 
 fn build_patch(
@@ -451,6 +480,61 @@ mod tests {
         assert!(!observed.peers[0].preshared_key_configured);
         assert!(display.contains("10"));
         assert_eq!(observed.peers[0].rx_bytes, Some(10));
+    }
+
+    #[test]
+    fn malformed_batch_validation_reports_the_failing_patch_offset() {
+        let valid = WireGuardDevicePatch {
+            private_key: FieldUpdate::Keep,
+            listen_port: FieldUpdate::Set(51820),
+            peer: None,
+        };
+        let invalid = WireGuardDevicePatch {
+            private_key: FieldUpdate::Keep,
+            listen_port: FieldUpdate::Set(0),
+            peer: None,
+        };
+        assert_eq!(
+            validate_patches(&[valid.clone(), invalid]),
+            Err((1, WireGuardValidationError::InvalidListenPort))
+        );
+        assert!(validate_patches(std::slice::from_ref(&valid)).is_ok());
+    }
+
+    #[test]
+    fn an_observed_device_over_the_allowed_ip_bound_fails_closed() {
+        fn make_peer(base: u8, count: usize) -> WireguardPeerParsed {
+            let mut peer = WireguardPeerParsed::default();
+            peer.public_key = Some("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into());
+            peer.allowed_ips = Some(
+                (0..count)
+                    .map(|index| nl_wireguard::WireguardIpAddress {
+                        ip_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                            10,
+                            base,
+                            (index / 256) as u8,
+                            (index % 256) as u8,
+                        )),
+                        prefix_length: 32,
+                        flags: None,
+                    })
+                    .collect(),
+            );
+            peer
+        }
+        let mut peers = (0..256)
+            .map(|base| make_peer(base as u8, 256))
+            .collect::<Vec<_>>();
+        let mut parsed = WireguardParsed::default();
+        parsed.peers = Some(peers.clone());
+        assert!(convert_observed("wg0".parse().unwrap(), &parsed).is_ok());
+
+        peers.push(make_peer(255, 1));
+        parsed.peers = Some(peers);
+        assert!(matches!(
+            convert_observed("wg0".parse().unwrap(), &parsed),
+            Err(WireGuardValidationError::BackendFailure)
+        ));
     }
 
     #[test]

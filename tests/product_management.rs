@@ -806,6 +806,37 @@ fn invalid_ipv6_client_route_is_rejected_without_advancing_generation() {
 }
 
 #[test]
+fn an_ipv6_primary_requested_address_is_refused_as_validation_before_mutation() {
+    let Setup { store, .. } = setup(|_| {});
+    let service = service(&store);
+    let client = create(&service, "ipv4-primary");
+    let generation = store.current_generation().unwrap();
+    let before_events = store.audit_events(100).unwrap().len();
+    let result = service.update_client(ClientUpdateCommand {
+        principal_id: admin(&service),
+        expected_generation: generation,
+        client_id: client.client_id,
+        requested_address: Some(IpAddr::V6("fd00::5".parse().unwrap())),
+        ..Default::default()
+    });
+    assert!(
+        matches!(
+            result,
+            Err(ProductError::State(StateError::Validation(
+                wg_basic::domain::StateValidationError::ClientPrimaryAddressNotIpv4
+            )))
+        ),
+        "a primary address must be IPv4, and the refusal is validation rather than corruption"
+    );
+    assert_eq!(store.current_generation().unwrap(), generation);
+    assert_eq!(
+        store.audit_events(100).unwrap().len(),
+        before_events,
+        "a refused address validation must not append audit evidence"
+    );
+}
+
+#[test]
 fn ipv6_route_policy_requires_and_uses_explicit_ipv6_client_assignment() {
     let Setup { scratch, store, .. } = setup(|command| {
         command.ipv6_tunnel_prefix = Some(NetworkPrefix::new("fd77::/64".parse().unwrap()));
@@ -1356,6 +1387,16 @@ fn mutations_of_a_nonexistent_client_leave_generation_and_audit_untouched() {
     assert!(
         matches!(deleted, Err(ProductError::UnknownClient(id)) if id == unknown),
         "deleting an unknown client must be refused"
+    );
+    let updated = service.update_client(ClientUpdateCommand {
+        principal_id: admin(&service),
+        expected_generation: before_generation,
+        client_id: unknown,
+        ..Default::default()
+    });
+    assert!(
+        matches!(updated, Err(ProductError::UnknownClient(id)) if id == unknown),
+        "updating an unknown client must report absence before touching the transaction"
     );
     assert_eq!(store.current_generation().unwrap(), before_generation);
     assert_eq!(

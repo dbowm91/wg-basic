@@ -79,7 +79,7 @@ x25519-dalek = { version = "3.0", features = ["getrandom", "static_secrets", "ze
 zeroize = "1.8"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.30", features = ["fs", "socket", "user"] }
+nix = { version = "0.30", features = ["fs", "signal", "socket", "user"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nl-wireguard = "0.3.0"

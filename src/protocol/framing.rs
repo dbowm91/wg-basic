@@ -1,6 +1,6 @@
 use std::io::{self, Read, Write};
 
-pub const MAX_FRAME_SIZE: usize = 64 * 1024;
+pub const MAX_FRAME_SIZE: usize = 32 * 1024 * 1024;
 
 pub fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut header = [0_u8; 4];

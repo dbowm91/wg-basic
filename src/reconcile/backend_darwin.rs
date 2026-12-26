@@ -29,7 +29,8 @@ use crate::reconcile::model::{
 };
 use crate::reconcile::planner::Mutation;
 use crate::wireguard::darwin_backend::{
-    prove_ownership, spawn_managed_tunnel, HelperIdentity, ManagedRuntime, OwnerClaim,
+    classify_device_observation, observe_utun_interfaces, prove_ownership, recorded_helper_matches,
+    spawn_managed_tunnel, DeviceObservation, HelperIdentity, ManagedRuntime, OwnerClaim,
     OwnershipOutcome, RegistryError, RuntimeRegistry, SupervisedHelper,
 };
 use crate::wireguard::WireGuardBackend;
@@ -45,6 +46,12 @@ const MAX_OBSERVED_ROUTES: usize = 256;
 
 /// How long the backend waits for a deleted helper's device to disappear.
 const DEVICE_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long a signalled helper is given to exit before it is killed.
+const HELPER_STOP_GRACE: Duration = Duration::from_millis(500);
+
+/// How often the recorded helper is re-checked during the grace period.
+const HELPER_STOP_POLL: Duration = Duration::from_millis(25);
 
 /// How often the helper monitor checks whether a supervised helper is alive.
 const HELPER_MONITOR_INTERVAL: Duration = Duration::from_secs(1);
@@ -524,10 +531,13 @@ impl DarwinNetworkBackend {
     /// Resolves the receipt that claims the owner tag.
     ///
     /// A live claim refuses the create: two devices must never carry the same
-    /// durable proof. A stale claim is dropped instead of refused: it names a
-    /// helper that is gone, so the tunnel may be recreated over it. Refusing
-    /// a stale claim would leave the installation unable to bring its tunnel
-    /// back at all.
+    /// durable proof. A stale claim is cleared rather than refused: it no
+    /// longer proves ownership, so the tunnel must be able to be recreated
+    /// over it. Clearing is immediate only when the claimed device is already
+    /// gone; a device still present is released by stopping a supervised or
+    /// receipt-matched helper and waiting boundedly for teardown, and a
+    /// timeout fails closed with the receipt kept. Refusing every stale claim
+    /// would leave the installation unable to bring its tunnel back at all.
     fn resolve_owner_claim(&self, owner_tag: &OwnerTag) -> Result<(), ReconcileError> {
         let registry = self.registry()?;
         match registry.claim(owner_tag) {
@@ -545,30 +555,34 @@ impl DarwinNetworkBackend {
                 let stale = runtime
                     .interface_name()
                     .ok_or(ReconcileError::BackendFailure)?;
-                // A stale claim still names a helper and a kernel device. Stop
-                // the supervised helper first and drop the receipt only after
-                // the device is observed gone: removing the receipt while the
-                // device still exists would lose the only proof that it is
-                // ours. A present device with no supervised helper (for example
-                // after netd restarted) can never disappear on its own, so
-                // waiting for teardown would block reconciliation; drop the
-                // unproven receipt and forget the runtime instead.
-                let stopped = self.stop_supervised(stale.as_str())?;
-                if device_present && stopped {
-                    self.wait_for_teardown(registry, &stale, &runtime.utun_name)
-                } else {
+                if !device_present {
+                    // The device the receipt claimed is already gone, so the
+                    // receipt is only a claim about nothing. Drop it.
                     registry
                         .remove(&stale)
                         .map_err(|_| ReconcileError::BackendFailure)?;
                     self.forget(stale.as_str());
-                    Ok(())
+                    return Ok(());
                 }
+                // A stale claim can still name a live device. The supervised
+                // helper, or the helper recorded in the receipt after a netd
+                // restart, is what releases it: stop that helper and wait
+                // boundedly for the kernel device to disappear before
+                // dropping the only proof that the device is ours. A device
+                // that outlives the wait fails closed with the receipt kept;
+                // dropping it would let the next apply create a second tunnel
+                // beside it.
+                let supervised = self.stop_supervised(stale.as_str())?;
+                if !supervised {
+                    stop_helper_by_receipt(&runtime)?;
+                }
+                self.wait_for_teardown(registry, &stale, &runtime.utun_name)
             }
         }
     }
 
-    /// Waits boundedly for a stopped helper's kernel device to disappear,
-    /// then drops the ownership receipt and retained desired state.
+    /// Waits boundedly for a kernel device to disappear, then drops the
+    /// ownership receipt and retained desired state.
     ///
     /// An unreadable inventory is not an absent device: keep waiting rather
     /// than concluding that the device is gone and dropping a receipt for a
@@ -581,7 +595,7 @@ impl DarwinNetworkBackend {
     ) -> Result<(), ReconcileError> {
         let deadline = std::time::Instant::now() + DEVICE_TEARDOWN_TIMEOUT;
         while std::time::Instant::now() < deadline {
-            if let Ok(names) = crate::wireguard::darwin_backend::observe_utun_interfaces() {
+            if let Ok(names) = observe_utun_interfaces() {
                 if !names.iter().any(|name| name == utun_name) {
                     registry
                         .remove(interface)
@@ -602,17 +616,40 @@ impl DarwinNetworkBackend {
         let runtime = registry
             .get(interface)
             .ok_or(ReconcileError::BackendFailure)?;
-        if !prove_ownership(&runtime, true).is_proven() {
-            // Nothing of ours is left to destroy. Drop the stale claim so the
-            // next observation starts clean.
+        let device_present =
+            match classify_device_observation(observe_utun_interfaces(), &runtime.utun_name) {
+                DeviceObservation::Present => true,
+                DeviceObservation::Absent => false,
+                DeviceObservation::Unreadable => return Err(ReconcileError::BackendFailure),
+            };
+        if !device_present {
+            // The kernel device is already gone. No helper can still back it,
+            // so the receipt is a claim about nothing and can be dropped.
             registry
                 .remove(interface)
                 .map_err(|_| ReconcileError::BackendFailure)?;
             self.forget(interface.as_str());
             return Ok(());
         }
-        self.stop_supervised(interface.as_str())?;
-        self.wait_for_teardown(registry, interface, &runtime.utun_name)
+        let proven = prove_ownership(&runtime, true).is_proven();
+        let supervised = self.stop_supervised(interface.as_str())?;
+        let stopped_by_receipt = if supervised {
+            false
+        } else {
+            stop_helper_by_receipt(&runtime)?
+        };
+        if proven || supervised || stopped_by_receipt {
+            self.wait_for_teardown(registry, interface, &runtime.utun_name)
+        } else {
+            // Nothing of ours is left that could release the device or prove
+            // it ours. Drop the stale claim so the next observation starts
+            // clean.
+            registry
+                .remove(interface)
+                .map_err(|_| ReconcileError::BackendFailure)?;
+            self.forget(interface.as_str());
+            Ok(())
+        }
     }
 
     /// Forgets the retained desired state of one logical interface.
@@ -623,6 +660,43 @@ impl DarwinNetworkBackend {
             retained.remove(interface);
         }
     }
+}
+
+/// Stops a helper recorded in a receipt when it still runs the recorded
+/// executable.
+///
+/// Returns whether a matching helper was signalled. Pid reuse is why the
+/// executable is compared before any signal is sent: signalling a reused pid
+/// would hit an unrelated process, and pid zero would signal the whole
+/// process group.
+fn stop_helper_by_receipt(runtime: &ManagedRuntime) -> Result<bool, ReconcileError> {
+    if !recorded_helper_matches(runtime) {
+        return Ok(false);
+    }
+    let raw = i32::try_from(runtime.helper_pid).map_err(|_| ReconcileError::BackendFailure)?;
+    if raw <= 0 {
+        return Ok(false);
+    }
+    let pid = nix::unistd::Pid::from_raw(raw);
+    match nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM) {
+        Ok(()) => {}
+        Err(nix::errno::Errno::ESRCH) => return Ok(false),
+        Err(_) => return Err(ReconcileError::BackendFailure),
+    }
+    let deadline = std::time::Instant::now() + HELPER_STOP_GRACE;
+    while std::time::Instant::now() < deadline {
+        if !recorded_helper_matches(runtime) {
+            return Ok(true);
+        }
+        std::thread::sleep(HELPER_STOP_POLL);
+    }
+    if recorded_helper_matches(runtime) {
+        match nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL) {
+            Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+            Err(_) => return Err(ReconcileError::BackendFailure),
+        }
+    }
+    Ok(true)
 }
 
 impl ReconcileBackend for DarwinNetworkBackend {

@@ -14,7 +14,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 
-pub use ffi::{OsFacts, SysError};
+pub use ffi::{OsFacts, ServiceControl, SysError};
 
 /// Canonical SID string, for example `S-1-5-21-...`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -157,6 +157,15 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
     let path =
         path_string(path).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     ffi::create_private_file(&path)
+}
+
+/// Atomically replaces `destination` with `source` on the same volume.
+///
+/// Both paths are host paths the caller derived, never protocol input.
+pub fn replace_file(source: &Path, destination: &Path) -> Result<(), SysError> {
+    let source = path_string(source)?;
+    let destination = path_string(destination)?;
+    ffi::replace_file(&source, &destination)
 }
 
 fn path_string(path: &Path) -> Result<String, SysError> {
@@ -454,39 +463,60 @@ pub struct ServiceSpec {
     pub account: Option<(String, String)>,
 }
 
-pub fn install_service(spec: &ServiceSpec) -> Result<(), SysError> {
-    if spec.name != "wg-basic" && spec.name != "wg-basic-netd" {
-        return Err(SysError::invalid("service name"));
+fn owned_service_name(name: &str) -> Result<(), SysError> {
+    if name == "wg-basic" || name == "wg-basic-netd" {
+        Ok(())
+    } else {
+        Err(SysError::invalid("service name"))
     }
+}
+
+pub fn install_service(spec: &ServiceSpec) -> Result<(), SysError> {
+    owned_service_name(spec.name)?;
     ffi::install_service(spec)
 }
 
 pub fn service_exists(name: &str) -> Result<bool, SysError> {
-    if name != "wg-basic" && name != "wg-basic-netd" {
-        return Err(SysError::invalid("service name"));
-    }
+    owned_service_name(name)?;
     ffi::service_exists(name)
 }
 
+/// Whether the named service is in any state other than stopped.
+///
+/// A service that is stopping still holds its executable open, so only
+/// `SERVICE_STOPPED` counts as not running.
+pub fn service_running(name: &str) -> Result<bool, SysError> {
+    owned_service_name(name)?;
+    ffi::service_running(name)
+}
+
 pub fn delete_service(name: &str) -> Result<(), SysError> {
-    if name != "wg-basic" && name != "wg-basic-netd" {
-        return Err(SysError::invalid("service name"));
-    }
+    owned_service_name(name)?;
     ffi::delete_service(name)
 }
 
+/// Starts the named service and waits for it to report running.
 pub fn start_service(name: &str) -> Result<(), SysError> {
-    if name != "wg-basic" && name != "wg-basic-netd" {
-        return Err(SysError::invalid("service name"));
-    }
+    owned_service_name(name)?;
     ffi::start_service(name)
 }
 
+/// Stops the named service and waits for it to report stopped.
 pub fn stop_service(name: &str) -> Result<(), SysError> {
-    if name != "wg-basic" && name != "wg-basic-netd" {
-        return Err(SysError::invalid("service name"));
-    }
+    owned_service_name(name)?;
     ffi::stop_service(name)
+}
+
+/// Runs one product role under the SCM, or in the console fallback.
+///
+/// `name` must be one of this product's two service names; a foreign name is
+/// refused before the dispatcher is called.
+pub fn run_service_or_interactive(
+    name: &str,
+    work: impl FnOnce(ServiceControl) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    owned_service_name(name).map_err(|error| error.to_string())?;
+    ffi::run_service_or_interactive(name, work)
 }
 
 /// Creates a local user that is not added to Administrators.
@@ -506,4 +536,18 @@ pub fn delete_local_user(name: &str) -> Result<(), SysError> {
 
 pub fn account_in_administrators(account: &str) -> Result<bool, SysError> {
     ffi::account_in_administrators(account)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreign_service_names_are_refused_before_the_scm_is_called() {
+        let error = run_service_or_interactive("wg-basic-other", |_| Ok(()))
+            .expect_err("a name outside the product's services is refused");
+        assert!(error.contains("service name"), "{error}");
+        let error = service_running("WinNat").expect_err("a foreign service name is refused");
+        assert!(error.to_string().contains("service name"), "{error}");
+    }
 }

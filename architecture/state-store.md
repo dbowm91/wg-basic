@@ -184,13 +184,13 @@ Projection errors are state validation errors and must be raised before any priv
 
 ## Convergence evidence
 
-The store also records what happened when a generation was applied. Three methods are conditioned on the generation they describe:
+The store also records what happened when a generation was applied:
 
-- `record_attempt_start(generation)` marks that an apply began;
+- `record_attempt_start(generation)` records that an apply began;
 - `record_attempt_result(generation, disposition)` records how it ended;
 - `record_converged_if_current(generation)` advances `last_converged_generation` **only if the store still holds that generation**.
 
-The third is the important one. An apply can still be in flight when a newer generation commits. If its receipt advanced convergence unconditionally, an older generation would claim convergence on behalf of a newer one. Instead the generation is re-checked inside the same write transaction; when the store has moved on, the receipt is kept with the outcome `superseded` and convergence is left alone.
+The first two methods store the generation they are given without re-checking it; the single reconciliation worker calls them serially, so an attempt's start and result cannot interleave with a newer generation's convergence update. Only `record_converged_if_current` is conditioned on the current generation. An apply can still be in flight when a newer generation commits. If its receipt advanced convergence unconditionally, an older generation would claim convergence on behalf of a newer one. Instead the generation is re-checked inside the same write transaction; when the store has moved on, the receipt is kept with the outcome `superseded` and convergence is left alone.
 
 Outcomes are stored as **categories**, never messages. A reconcile error string can carry kernel detail, so persisting it would risk accumulating sensitive text in the database. The categories are `converged`, `partial_failure`, `verification_failed`, `failed_before_mutation`, `superseded`, `state_conflict`, `backend_unavailable`, `unauthorized`, and `rejected`.
 

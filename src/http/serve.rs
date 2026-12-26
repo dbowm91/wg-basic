@@ -421,12 +421,24 @@ pub fn run_blocking(
     config: ServeConfig,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<ServeReport, ServeError> {
+    run_blocking_publishing(config, shutdown, |_| {})
+}
+
+/// Starts the service and publishes the startup snapshot when it serves.
+///
+/// The blocking analog of [`run_publishing`] for a process entry point whose
+/// supervisor reports readiness once the listener is bound.
+pub fn run_blocking_publishing(
+    config: ServeConfig,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    serving: impl FnOnce(&ServeReport),
+) -> Result<ServeReport, ServeError> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("wg-basic-serve")
         .build()
         .map_err(|_| ServeError::RuntimeUnavailable)?
-        .block_on(run(config, shutdown))
+        .block_on(run_publishing(config, shutdown, serving))
 }
 
 #[cfg(test)]

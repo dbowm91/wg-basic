@@ -54,6 +54,8 @@ jobs:
             go version
           else
             curl -fsSL -o "$RUNNER_TEMP/go${go_version}.darwin-arm64.tar.gz" "https://go.dev/dl/go${go_version}.darwin-arm64.tar.gz"
+            go_archive_sha256=$(python3 -c "import json;print(json.load(open('helper/wireguard-go.provenance.json'))['toolchain']['go_archive_sha256'])")
+            echo "${go_archive_sha256}  $RUNNER_TEMP/go${go_version}.darwin-arm64.tar.gz" | shasum -a 256 -c -
             mkdir -p "$RUNNER_TEMP/gotools"
             tar -xzf "$RUNNER_TEMP/go${go_version}.darwin-arm64.tar.gz" -C "$RUNNER_TEMP/gotools"
             echo "$RUNNER_TEMP/gotools/go/bin" >> "$GITHUB_PATH"

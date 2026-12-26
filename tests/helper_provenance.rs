@@ -195,6 +195,36 @@ fn the_builder_records_the_provenance_evidence() {
 }
 
 #[test]
+fn the_declaration_pins_the_go_archive_checksum_and_the_workflow_verifies_it() {
+    let digest = declaration_value("go_archive_sha256");
+    assert_eq!(
+        digest.len(),
+        64,
+        "the Go archive digest must be a full SHA-256"
+    );
+    assert!(
+        digest
+            .chars()
+            .all(|character| character.is_ascii_digit() || ('a'..='f').contains(&character)),
+        "the Go archive digest must be lowercase hexadecimal, got {digest}"
+    );
+    assert!(
+        WORKFLOW.contains("go_archive_sha256"),
+        "the qualification workflow must read the declared Go archive checksum"
+    );
+    let verification = WORKFLOW
+        .find("shasum -a 256 -c -")
+        .expect("the qualification workflow must verify the downloaded Go archive");
+    let extraction = WORKFLOW
+        .find("tar -xzf \"$RUNNER_TEMP/go${go_version}.darwin-arm64.tar.gz\"")
+        .expect("the qualification workflow must extract the Go archive");
+    assert!(
+        verification < extraction,
+        "the Go archive checksum must be verified before the archive is extracted"
+    );
+}
+
+#[test]
 fn the_workflow_builds_the_helper_through_the_one_builder() {
     assert!(
         WORKFLOW.contains("build-wireguard-go-helper.py"),

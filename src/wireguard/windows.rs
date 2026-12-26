@@ -305,14 +305,16 @@ fn device_from(
             preshared_key_configured: peer.preshared_key.is_some(),
         });
     }
-    Ok(ObservedWireGuardDevice {
+    let device = ObservedWireGuardDevice {
         interface: interface.clone(),
         public_key: config
             .public_key
             .and_then(|key| crate::domain::PublicKey::new(STANDARD.encode(key)).ok()),
         listen_port: (config.listen_port != 0).then_some(config.listen_port),
         peers,
-    })
+    };
+    super::validate_observed_bounds(&device)?;
+    Ok(device)
 }
 
 fn handshake_unix(filetime: u64) -> Option<Duration> {

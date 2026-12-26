@@ -147,7 +147,8 @@ pub enum OwnerClaim {
     ///
     /// `device_present` distinguishes a device that still exists (but lacks
     /// provable ownership) from one that is already gone: only a present device
-    /// still needs a stopped helper's teardown to be awaited.
+    /// still needs a helper stop and bounded teardown wait before the receipt
+    /// can be dropped.
     Stale {
         runtime: ManagedRuntime,
         device_present: bool,
@@ -453,6 +454,22 @@ fn same_file(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Whether a recorded helper pid still names the recorded executable.
+///
+/// A pid is reused by the kernel, so the pid alone is never evidence that the
+/// process is ours: signalling a reused pid would hit an unrelated process.
+/// Pid zero is rejected explicitly because `kill(0, ...)` signals the whole
+/// process group and `process_executable_path(0)` names no process.
+pub fn recorded_helper_matches(runtime: &ManagedRuntime) -> bool {
+    if runtime.helper_pid == 0 {
+        return false;
+    }
+    let Some(executable) = wg_basic_darwin_sys::process_executable_path(runtime.helper_pid) else {
+        return false;
+    };
+    same_file(&executable, Path::new(&runtime.helper_path))
+}
+
 /// Proves that a recorded tunnel still exists and is still ours.
 ///
 /// The proof is joint: the recorded helper pid must still be alive *and* still
@@ -464,11 +481,7 @@ pub fn prove_ownership(runtime: &ManagedRuntime, device_present: bool) -> Owners
     if !device_present {
         return OwnershipOutcome::InterfaceAbsent;
     }
-    let executable = match wg_basic_darwin_sys::process_executable_path(runtime.helper_pid) {
-        Some(path) => path,
-        None => return OwnershipOutcome::HelperMismatch,
-    };
-    if !same_file(&executable, Path::new(&runtime.helper_path)) {
+    if !recorded_helper_matches(runtime) {
         return OwnershipOutcome::HelperMismatch;
     }
     if super::darwin::verify_helper_sha256(Path::new(&runtime.helper_path), &runtime.helper_sha256)
@@ -937,12 +950,14 @@ pub fn parse_uapi_device(
     if let Some(peer) = current.take() {
         peers.push(peer.build());
     }
-    Ok(ObservedWireGuardDevice {
+    let device = ObservedWireGuardDevice {
         interface: interface.clone(),
         public_key,
         listen_port,
         peers,
-    })
+    };
+    super::validate_observed_bounds(&device).map_err(|_| HelperError::UapiMalformed)?;
+    Ok(device)
 }
 
 /// One peer's observation while the dump is being parsed.
@@ -1180,6 +1195,16 @@ mod tests {
             "an unresolvable path names nothing"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_receipt_without_a_helper_pid_never_matches() {
+        let runtime = receipt_runtime(InstallationId::new(), InterfaceId::new(), "wg-zero");
+        assert_eq!(runtime.helper_pid, 0);
+        assert!(
+            !recorded_helper_matches(&runtime),
+            "pid zero names no process and would signal the process group"
+        );
     }
 
     #[test]

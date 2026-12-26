@@ -355,7 +355,7 @@ impl AggregateCoordinator {
             .apply(&intent.desired_interface)
             .map_err(ApplyRejection::Interface)?;
 
-        if interface.status != ApplyStatus::Applied && interface.status != ApplyStatus::NoChange {
+        if !interface.status.converged() {
             // The interface layer did not verify, so no firewall policy is
             // installed for a link that is not in the desired state.
             emit_failed_action(&interface);
@@ -391,9 +391,7 @@ impl AggregateCoordinator {
             }
         };
 
-        let failed_layer = if firewall.status != crate::reconcile::ApplyStatus::Applied
-            && firewall.status != crate::reconcile::ApplyStatus::NoChange
-        {
+        let failed_layer = if !firewall.status.converged() {
             Some(AggregateLayer::Firewall)
         } else {
             None
@@ -430,9 +428,7 @@ impl AggregateCoordinator {
             }
         };
 
-        if firewall.status != crate::reconcile::ApplyStatus::Applied
-            && firewall.status != crate::reconcile::ApplyStatus::NoChange
-        {
+        if !firewall.status.converged() {
             // The interface is deliberately left intact.
             return Err(ApplyRejection::FirewallLayerIncomplete {
                 firewall: Box::new(firewall),
@@ -444,9 +440,7 @@ impl AggregateCoordinator {
             .apply(&intent.desired_interface)
             .map_err(ApplyRejection::Interface)?;
 
-        let failed_layer = if interface.status != ApplyStatus::Applied
-            && interface.status != ApplyStatus::NoChange
-        {
+        let failed_layer = if !interface.status.converged() {
             Some(AggregateLayer::Interface)
         } else {
             None
@@ -835,6 +829,38 @@ mod tests {
                 highest: 9
             })
         ));
+    }
+
+    #[test]
+    fn an_already_converged_layer_status_is_accepted_as_convergence() {
+        // A layer can observe the kernel already in the desired state before
+        // mutating anything. That is convergence, not the NoChange a layer
+        // reports when it had nothing to reconcile.
+        let interface = ApplyReceipt {
+            interface: "wg0".parse().unwrap(),
+            status: ApplyStatus::AlreadyConverged,
+            planned_actions: Vec::new(),
+            completed_actions: 0,
+            failed_action: None,
+            failure: None,
+            observed_after: None,
+        };
+        let firewall = FirewallApplyReceipt {
+            wireguard_interface: "wg0".parse().unwrap(),
+            status: crate::reconcile::ApplyStatus::AlreadyConverged,
+            actions: Vec::new(),
+            forwarding_changed: false,
+            table_changed: false,
+            failure: None,
+            warnings: Vec::new(),
+        };
+        assert!(interface.status.converged());
+        assert!(firewall.status.converged());
+        assert_eq!(
+            InstallationNetworkReceipt::overall(&interface, &firewall, None),
+            AggregateStatus::Applied,
+            "an already-converged layer must not be reported as needing nothing"
+        );
     }
 
     #[test]

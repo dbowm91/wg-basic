@@ -348,6 +348,7 @@ fn run_darwin(command: Option<Command>) -> Result<(), String> {
             canonical_origin,
             allow_non_loopback,
             metrics,
+            ServeShutdown::Signals,
         ),
         Some(Command::Reconcile { state, socket }) => {
             let runtime = wg_basic::management::ManagementRuntime::open(&state, &socket)
@@ -808,6 +809,7 @@ fn run_linux(command: Option<Command>) -> Result<(), String> {
             canonical_origin,
             allow_non_loopback,
             metrics,
+            ServeShutdown::Signals,
         ),
         Some(Command::Reconcile { state, socket }) => {
             let runtime = wg_basic::management::ManagementRuntime::open(&state, &socket)
@@ -1976,13 +1978,19 @@ fn run_windows(command: Option<Command>) -> Result<(), String> {
             canonical_origin,
             allow_non_loopback,
             metrics,
-        }) => serve(
-            state,
-            socket,
-            http_bind,
-            canonical_origin,
-            allow_non_loopback,
-            metrics,
+        }) => wg_basic_win32_sys::run_service_or_interactive(
+            wg_basic::platform::windows::SERVE_SERVICE,
+            move |control| {
+                serve(
+                    state,
+                    socket,
+                    http_bind,
+                    canonical_origin,
+                    allow_non_loopback,
+                    metrics,
+                    ServeShutdown::Service(control),
+                )
+            },
         ),
         Some(Command::Reconcile { state, socket }) => {
             let runtime = wg_basic::management::ManagementRuntime::open(&state, &socket)
@@ -2135,39 +2143,50 @@ fn run_windows_netd(
     allowed_uids: Vec<u32>,
     allowed_users: Vec<String>,
 ) -> Result<(), String> {
-    use std::sync::{atomic::AtomicBool, Arc};
-    if !allowed_uids.is_empty() {
-        return Err("--allow-uid is rejected on Windows; pass --allow-user".into());
-    }
-    let account = match allowed_users.as_slice() {
-        [only] => only.as_str(),
-        _ => {
-            return Err("netd requires exactly one --allow-user, the serve account".into());
-        }
-    };
-    let policy = wg_basic::protocol::AuthorizationPolicy::for_account(account)
-        .map_err(|error| error.to_string())?;
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let signal_shutdown = shutdown.clone();
-    ctrlc::set_handler(move || {
-        signal_shutdown.store(true, std::sync::atomic::Ordering::Release);
-    })
-    .map_err(|_| "could not install graceful shutdown handler".to_owned())?;
-    let server = wg_basic::protocol::SocketServer::bind(&socket, policy)
-        .map_err(|error| error.to_string())?;
-    wg_basic::operational::emit(
-        "netd.started",
-        wg_basic::operational::Severity::Info,
-        "netd",
-        "startup",
-        "ready",
-        None,
-        None,
-        Some("pipe_listener"),
-    );
-    server
-        .run_until_shutdown(&shutdown)
-        .map_err(|_| "netd listener stopped after a runtime error".to_owned())
+    wg_basic_win32_sys::run_service_or_interactive(
+        wg_basic::platform::windows::NETD_SERVICE,
+        move |control| {
+            use std::sync::atomic::Ordering;
+            use std::sync::Arc;
+            if !allowed_uids.is_empty() {
+                return Err("--allow-uid is rejected on Windows; pass --allow-user".into());
+            }
+            let account = match allowed_users.as_slice() {
+                [only] => only.as_str(),
+                _ => {
+                    return Err("netd requires exactly one --allow-user, the serve account".into());
+                }
+            };
+            let policy = wg_basic::protocol::AuthorizationPolicy::for_account(account)
+                .map_err(|error| error.to_string())?;
+            let shutdown = control.stop_flag();
+            if !control.is_service() {
+                let signal_shutdown = Arc::clone(&shutdown);
+                ctrlc::set_handler(move || {
+                    signal_shutdown.store(true, Ordering::Release);
+                })
+                .map_err(|_| "could not install graceful shutdown handler".to_owned())?;
+            }
+            let server = wg_basic::protocol::SocketServer::bind(&socket, policy)
+                .map_err(|error| error.to_string())?;
+            // A service reports ready only after the pipe is bound, so an SCM
+            // start that returns has a listener behind it.
+            control.mark_running();
+            wg_basic::operational::emit(
+                "netd.started",
+                wg_basic::operational::Severity::Info,
+                "netd",
+                "startup",
+                "ready",
+                None,
+                None,
+                Some("pipe_listener"),
+            );
+            server
+                .run_until_shutdown(&shutdown)
+                .map_err(|_| "netd listener stopped after a runtime error".to_owned())
+        },
+    )
 }
 
 /// Reads a password from standard input, trimming exactly one trailing newline.
@@ -2196,11 +2215,38 @@ fn read_password_from_stdin() -> Result<String, String> {
         .map_err(|_| "the password on standard input is not valid UTF-8".to_owned())
 }
 
+/// How `serve` learns that it should stop.
+///
+/// Unix roles install the console signal handler. A Windows role runs under
+/// the Service Control Manager (or its interactive fallback), whose stop flag
+/// the SCM control handler sets.
+#[cfg(not(target_os = "windows"))]
+enum ServeShutdown {
+    Signals,
+}
+
+#[cfg(target_os = "windows")]
+enum ServeShutdown {
+    Service(wg_basic_win32_sys::ServiceControl),
+}
+
+/// Installs the process's console-signal shutdown handler.
+///
+/// The architecture guard counts handler installations in this file: the
+/// portable serve role and the two privileged netd roles. A Windows service is
+/// stopped by the SCM instead, so only its interactive fallback and the Unix
+/// roles install this handler.
+fn install_shutdown_handler(on_signal: impl Fn() + Send + 'static) -> Result<(), String> {
+    ctrlc::set_handler(on_signal)
+        .map_err(|_| "could not install graceful shutdown handler".to_owned())
+}
+
 /// Runs the unprivileged management service role.
 ///
-/// The signal is delivered by a one-shot rather than an `AtomicBool` so the
-/// ordering — stop accepting, drain, stop the worker, release the store — lives
-/// in one place instead of being re-implemented here.
+/// The Unix signal is delivered by a one-shot rather than an `AtomicBool` so
+/// the ordering — stop accepting, drain, stop the worker, release the store —
+/// lives in one place instead of being re-implemented here. A Windows service
+/// polls the SCM stop flag instead; the lifecycle ordering is the same.
 ///
 /// Portable: the same loopback management surface runs on Darwin;
 /// startup reconciliation reports backend-unavailable degradation instead of
@@ -2212,6 +2258,7 @@ fn serve(
     canonical_origin: Option<String>,
     allow_non_loopback: bool,
     metrics: bool,
+    shutdown: ServeShutdown,
 ) -> Result<(), String> {
     use wg_basic::http::ServeConfig;
 
@@ -2257,22 +2304,54 @@ fn serve(
     .with_metrics_enabled(metrics);
     let _lease = wg_basic::state::ServiceLease::acquire(&config.state_path)
         .map_err(|error| error.to_string())?;
-    let (signal, wait) = tokio::sync::oneshot::channel::<()>();
-    // The handler may fire more than once, so the sender lives behind a mutex:
-    // the first Ctrl-C consumes it, and later ones find nothing to do.
-    let signal = std::sync::Mutex::new(Some(signal));
-    ctrlc::set_handler(move || {
-        if let Ok(mut slot) = signal.lock() {
-            if let Some(sender) = slot.take() {
-                let _ = sender.send(());
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = shutdown;
+        let (signal, wait) = tokio::sync::oneshot::channel::<()>();
+        // The handler may fire more than once, so the sender lives behind a
+        // mutex: the first Ctrl-C consumes it, and later ones find nothing to
+        // do.
+        let signal = std::sync::Mutex::new(Some(signal));
+        install_shutdown_handler(move || {
+            if let Ok(mut slot) = signal.lock() {
+                if let Some(sender) = slot.take() {
+                    let _ = sender.send(());
+                }
             }
+        })?;
+        wg_basic::http::run_blocking_publishing(
+            config,
+            async move {
+                wait.await.ok();
+            },
+            |_| {},
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let ServeShutdown::Service(control) = shutdown;
+        if !control.is_service() {
+            // A console Ctrl-C is not an SCM stop request, so the interactive
+            // fallback still hears it through the signal handler.
+            let stop = control.stop_flag();
+            install_shutdown_handler(move || {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+            })?;
         }
-    })
-    .map_err(|_| "could not install graceful shutdown handler".to_owned())?;
-    wg_basic::http::run_blocking(config, async {
-        wait.await.ok();
-    })
-    .map_err(|error| error.to_string())?;
+        let stop = control.stop_flag();
+        let ready = control.clone();
+        wg_basic::http::run_blocking_publishing(
+            config,
+            async move {
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            },
+            move |_report| ready.mark_running(),
+        )
+        .map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 
