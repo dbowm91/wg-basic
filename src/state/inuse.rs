@@ -11,20 +11,23 @@
 //! service.
 
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     path::{Component, Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
 
-fn open_databases() -> &'static Mutex<HashSet<PathBuf>> {
-    static OPEN: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    OPEN.get_or_init(|| Mutex::new(HashSet::new()))
+fn open_databases() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static OPEN: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+    OPEN.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Records that this process holds `path` open.
+///
+/// The count matters: a nested open of the same database must not let the inner
+/// handle's drop erase the outer handle's registration.
 pub(crate) fn register(path: &Path) {
     if let Ok(mut open) = open_databases().lock() {
-        open.insert(canonical_key(path));
+        *open.entry(canonical_key(path)).or_insert(0) += 1;
     }
 }
 
@@ -32,7 +35,12 @@ pub(crate) fn register(path: &Path) {
 pub(crate) fn unregister(path: &Path) {
     let key = canonical_key(path);
     if let Ok(mut open) = open_databases().lock() {
-        open.remove(&key);
+        if let Some(count) = open.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&key);
+            }
+        }
     }
 }
 
@@ -44,7 +52,7 @@ pub(crate) fn is_open_in_this_process(path: &Path) -> bool {
     let key = canonical_key(path);
     open_databases()
         .lock()
-        .map(|open| open.contains(&key))
+        .map(|open| open.get(&key).is_some_and(|count| *count > 0))
         .unwrap_or(true)
 }
 
@@ -114,6 +122,20 @@ mod tests {
         assert!(is_open_in_this_process(Path::new(
             "/tmp/wgb-registry-sub/../wgb-registry-a.db"
         )));
+        unregister(path);
+        assert!(!is_open_in_this_process(path));
+    }
+
+    #[test]
+    fn nested_registration_survives_inner_unregister() {
+        let path = Path::new("/tmp/wgb-registry-nested.db");
+        register(path);
+        register(path);
+        unregister(path);
+        assert!(
+            is_open_in_this_process(path),
+            "the outer handle still holds the database open"
+        );
         unregister(path);
         assert!(!is_open_in_this_process(path));
     }

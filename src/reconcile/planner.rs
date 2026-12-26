@@ -20,7 +20,7 @@ use crate::{
 use ipnet::IpNet;
 use std::net::{IpAddr, Ipv4Addr};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Mutation {
     CreateWireGuardLink { owner_tag: OwnerTag },
     CreateAmneziaWireGuardLink { owner_tag: OwnerTag },
@@ -837,6 +837,30 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_unconfirmable_write_is_not_converged_but_other_leftovers_are() {
+        let wanted = desired();
+        let unconfirmable = Mutation::ConfigureAmneziaProfile(
+            crate::domain::AmneziaInterfaceProfile::recommended(),
+        );
+        let plan = super::execution_plan(&wanted, vec![unconfirmable.clone()]);
+        assert!(super::super::apply::plan_reached(&plan, None));
+        assert!(!super::super::apply::plan_reached(
+            &plan,
+            Some(&unconfirmable)
+        ));
+        let other = Mutation::SetLinkUp(true);
+        assert!(super::super::apply::plan_reached(&plan, Some(&other)));
+
+        let confirmable = super::execution_plan(&wanted, vec![Mutation::SetLinkUp(true)]);
+        let failed = Mutation::SetLinkUp(true);
+        assert!(!super::super::apply::plan_reached(&confirmable, None));
+        assert!(!super::super::apply::plan_reached(
+            &confirmable,
+            Some(&failed)
+        ));
+    }
+
+    #[test]
     fn an_applied_amnezia_profile_is_not_replanned_while_the_link_persists() {
         let mut wanted = desired();
         wanted.dataplane_protocol = DataplaneProtocol::AmneziaWireGuard;
@@ -861,7 +885,7 @@ mod tests {
         cache.record_desired_interface(&wanted);
         let planned = plan_execution(&wanted, &state, Some(&cache)).unwrap();
         assert!(planned.mutations.is_empty());
-        assert!(super::super::apply::plan_reached(&planned));
+        assert!(super::super::apply::plan_reached(&planned, None));
 
         let mut recreated = state.clone();
         recreated.ifindex = None;

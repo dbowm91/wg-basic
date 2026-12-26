@@ -102,14 +102,29 @@ pub fn status() -> Result<InstallStatus, String> {
 }
 
 pub fn uninstall() -> Result<(), String> {
-    let _ = wg_basic_win32_sys::stop_service(windows::SERVE_SERVICE);
-    let _ = wg_basic_win32_sys::stop_service(windows::NETD_SERVICE);
-    let _ = wg_basic_win32_sys::delete_service(windows::SERVE_SERVICE);
-    let _ = wg_basic_win32_sys::delete_service(windows::NETD_SERVICE);
-    let _ = wg_basic_win32_sys::delete_local_user(windows::SERVE_ACCOUNT);
-    let _ = std::fs::remove_dir_all(BIN_DIR);
-    let _ = std::fs::remove_dir_all(RUNTIME_DIR);
+    wg_basic_win32_sys::stop_service(windows::SERVE_SERVICE)
+        .map_err(|error| format!("stopping serve service: {error}"))?;
+    wg_basic_win32_sys::stop_service(windows::NETD_SERVICE)
+        .map_err(|error| format!("stopping netd service: {error}"))?;
+    wg_basic_win32_sys::delete_service(windows::SERVE_SERVICE)
+        .map_err(|error| format!("deleting serve service: {error}"))?;
+    wg_basic_win32_sys::delete_service(windows::NETD_SERVICE)
+        .map_err(|error| format!("deleting netd service: {error}"))?;
+    // Local-user deletion is idempotent: absent is success.
+    wg_basic_win32_sys::delete_local_user(windows::SERVE_ACCOUNT)
+        .map_err(|error| format!("deleting serve account: {error}"))?;
+    remove_dir_if_present(BIN_DIR).map_err(|error| format!("removing {BIN_DIR}: {error}"))?;
+    remove_dir_if_present(RUNTIME_DIR)
+        .map_err(|error| format!("removing {RUNTIME_DIR}: {error}"))?;
     Ok(())
+}
+
+fn remove_dir_if_present(path: &str) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn refuse_wrong_sku() -> Result<(), String> {

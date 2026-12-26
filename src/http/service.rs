@@ -432,8 +432,10 @@ impl ManagementService {
                 // Both checks run before anything is revoked. A logout without a
                 // CSRF token is an attacker's request, and revoking on it would
                 // turn a cross-site request into a working denial of service.
-                let Some(session) = self.api.authenticate(head).await else {
-                    return refusal(RequestRejection::NotAuthenticated);
+                let session = match self.api.authenticate(head).await {
+                    Ok(Some(session)) => session,
+                    Ok(None) => return refusal(RequestRejection::NotAuthenticated),
+                    Err(error) => return response_for_worker_error(error),
                 };
                 if let Err(rejection) = guard.check_csrf(head, &session) {
                     return refusal(rejection);
@@ -449,14 +451,18 @@ impl ManagementService {
                 }
             }
             Route::Session => {
-                let Some(session) = self.api.authenticate(head).await else {
-                    return refusal(RequestRejection::NotAuthenticated);
+                let session = match self.api.authenticate(head).await {
+                    Ok(Some(session)) => session,
+                    Ok(None) => return refusal(RequestRejection::NotAuthenticated),
+                    Err(error) => return response_for_worker_error(error),
                 };
                 self.api.session(&session)
             }
             Route::ApiHealth => {
-                if self.api.authenticate(head).await.is_none() {
-                    return refusal(RequestRejection::NotAuthenticated);
+                match self.api.authenticate(head).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return refusal(RequestRejection::NotAuthenticated),
+                    Err(error) => return response_for_worker_error(error),
                 }
                 match self.api.health().await {
                     Ok(response) => response,
@@ -464,8 +470,10 @@ impl ManagementService {
                 }
             }
             Route::ClientTelemetry => {
-                if self.api.authenticate(head).await.is_none() {
-                    return refusal(RequestRejection::NotAuthenticated);
+                match self.api.authenticate(head).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return refusal(RequestRejection::NotAuthenticated),
+                    Err(error) => return response_for_worker_error(error),
                 }
                 match self.api.worker().client_telemetry().await {
                     Ok(snapshot) => json_response(eggserve_primitives::StatusCode::OK, &snapshot),
@@ -473,8 +481,10 @@ impl ManagementService {
                 }
             }
             Route::NetworkPrerequisites => {
-                if self.api.authenticate(head).await.is_none() {
-                    return refusal(RequestRejection::NotAuthenticated);
+                match self.api.authenticate(head).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return refusal(RequestRejection::NotAuthenticated),
+                    Err(error) => return response_for_worker_error(error),
                 }
                 match self.api.worker().network_prerequisites().await {
                     Ok(snapshot) => json_response(eggserve_primitives::StatusCode::OK, &snapshot),
@@ -482,8 +492,10 @@ impl ManagementService {
                 }
             }
             Route::Audit(cursor) => {
-                if self.api.authenticate(head).await.is_none() {
-                    return refusal(RequestRejection::NotAuthenticated);
+                match self.api.authenticate(head).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return refusal(RequestRejection::NotAuthenticated),
+                    Err(error) => return response_for_worker_error(error),
                 }
                 match self.api.worker().audit_page(cursor).await {
                     Ok(page) => json_response(eggserve_primitives::StatusCode::OK, &page),
@@ -491,8 +503,10 @@ impl ManagementService {
                 }
             }
             Route::Product(route, id) => {
-                let Some(session) = self.api.authenticate(head).await else {
-                    return refusal(RequestRejection::NotAuthenticated);
+                let session = match self.api.authenticate(head).await {
+                    Ok(Some(session)) => session,
+                    Ok(None) => return refusal(RequestRejection::NotAuthenticated),
+                    Err(error) => return response_for_worker_error(error),
                 };
                 if matches!(head.method().as_str(), "POST" | "PATCH" | "DELETE") {
                     if let Err(rejection) = guard.check_csrf(head, &session) {
@@ -511,8 +525,10 @@ impl ManagementService {
                 None => response::not_found(),
             },
             Route::EnrollmentRevoke(id) => {
-                let Some(session) = self.api.authenticate(head).await else {
-                    return refusal(RequestRejection::NotAuthenticated);
+                let session = match self.api.authenticate(head).await {
+                    Ok(Some(session)) => session,
+                    Ok(None) => return refusal(RequestRejection::NotAuthenticated),
+                    Err(error) => return response_for_worker_error(error),
                 };
                 if let Err(rejection) = guard.check_csrf(head, &session) {
                     return refusal(rejection);

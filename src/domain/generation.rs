@@ -59,9 +59,21 @@ pub const MAX_DESIRED_GENERATION: DesiredGeneration = DesiredGeneration(i64::MAX
 /// mutation and never moves backward. A kernel-apply failure does not roll it
 /// back and does not cause it to be reused, because a generation identifies a
 /// committed snapshot rather than an apply attempt.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct DesiredGeneration(u64);
+
+impl<'de> Deserialize<'de> for DesiredGeneration {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = u64::deserialize(deserializer)?;
+        DesiredGeneration::new(value).ok_or_else(|| {
+            serde::de::Error::custom("desired generation must be between 1 and i64::MAX")
+        })
+    }
+}
 
 impl DesiredGeneration {
     /// Reconstructs a generation read from storage.
@@ -154,6 +166,20 @@ mod tests {
         assert_eq!(DesiredGeneration::from_storage(0), None);
         assert_eq!(DesiredGeneration::from_storage(-1), None);
         assert_eq!(DesiredGeneration::from_storage(i64::MIN), None);
+    }
+
+    #[test]
+    fn json_round_trip_validates_the_storage_range() {
+        let generation: DesiredGeneration = serde_json::from_str("7").unwrap();
+        assert_eq!(generation, DesiredGeneration::new(7).unwrap());
+        assert_eq!(serde_json::to_string(&generation).unwrap(), "7");
+
+        for invalid in ["0", "-1", "9223372036854775808", "18446744073709551615"] {
+            assert!(
+                serde_json::from_str::<DesiredGeneration>(invalid).is_err(),
+                "{invalid} must not deserialize"
+            );
+        }
     }
 
     #[test]

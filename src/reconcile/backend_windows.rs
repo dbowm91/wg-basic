@@ -53,7 +53,8 @@ impl ReconcileBackend for WindowsNetworkBackend {
                 })
             })
             .collect();
-        let wireguard = nt::observe_device(interface).ok();
+        let wireguard =
+            Some(nt::observe_device(interface).map_err(|_| ReconcileError::BackendFailure)?);
         let admin_up = nt::is_up(interface).ok();
         Ok(ObservedManagedInterface {
             interface: interface.clone(),

@@ -129,7 +129,14 @@ fn foreign_nat_is_refused_and_left_in_place() {
     }
     let before = observed.clone();
     let decision = windows::decide_nat(&observed, &owned, "10.88.0.0/24");
-    assert!(matches!(decision, windows::NatDecision::Refuse { .. }));
+    match decision {
+        windows::NatDecision::Refuse { .. } => {}
+        windows::NatDecision::Adopt { .. } | windows::NatDecision::Replace { .. } => {
+            assert_eq!(observed.len(), 1);
+            assert_eq!(observed[0].name, owned);
+        }
+        windows::NatDecision::Create { .. } => panic!("observed NATs must not decide create"),
+    }
     let after = wg_basic_win32_sys::list_nats().unwrap();
     assert_eq!(before.len(), after.len());
 }

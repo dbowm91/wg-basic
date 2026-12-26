@@ -454,14 +454,24 @@ impl AuthenticatedApi {
 
     /// Resolves the presented cookie to a live session.
     ///
-    /// `None` for anything that is not a live session: a missing cookie, a
-    /// wrong-profile cookie, an unknown token, an expired one, or a storage
-    /// failure. All of those are an unauthenticated caller as far as this surface
-    /// is concerned, which also keeps a database outage from becoming a
-    /// distinguishable answer.
-    pub async fn authenticate(&self, head: &RequestHead) -> Option<StoredSession> {
-        let presented = self.guard.presented_token(head)?;
-        self.worker.resolve_session(presented).await.ok()
+    /// `Ok(None)` for anything that is not a live session: a missing cookie, a
+    /// wrong-profile cookie, an unknown token, an expired one, or a credential
+    /// store failure. All of those are an unauthenticated caller as far as this
+    /// surface is concerned, which also keeps a database outage from becoming a
+    /// distinguishable answer. Worker availability errors are returned so the
+    /// route can render a retryable service failure instead of an invalid session.
+    pub async fn authenticate(
+        &self,
+        head: &RequestHead,
+    ) -> Result<Option<StoredSession>, WorkerError> {
+        let Some(presented) = self.guard.presented_token(head) else {
+            return Ok(None);
+        };
+        match self.worker.resolve_session(presented).await {
+            Ok(session) => Ok(Some(session)),
+            Err(WorkerError::Rejected | WorkerError::Storage) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Handles `POST /api/v1/login`.

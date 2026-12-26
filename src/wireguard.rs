@@ -147,7 +147,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "update", content = "value", rename_all = "snake_case")]
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum FieldUpdate<T> {
     Keep,
     Clear,
@@ -160,7 +160,7 @@ impl<T> Default for FieldUpdate<T> {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireGuardDevicePatch {
     #[serde(default)]
@@ -179,7 +179,7 @@ impl WireGuardDevicePatch {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "action", content = "peer", rename_all = "snake_case")]
 pub enum PeerMutation {
     Add(DesiredWireGuardPeer),
@@ -187,7 +187,7 @@ pub enum PeerMutation {
     Remove { public_key: PublicKey },
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DesiredWireGuardPeer {
     pub public_key: PublicKey,
@@ -197,7 +197,7 @@ pub struct DesiredWireGuardPeer {
     pub endpoint: Option<SocketAddr>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireGuardPeerPatch {
     pub public_key: PublicKey,

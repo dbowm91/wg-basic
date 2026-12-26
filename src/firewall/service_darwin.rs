@@ -337,11 +337,20 @@ impl FirewallService {
         let anchor = pf::anchor_name(installation_id);
         let expected = device.and_then(|device| render_gateway_rules(policy, device).ok());
         let observation = pfctl::observe(&anchor).ok();
+        // A gateway without masquerade is forward-only: the parent only has to
+        // attach the filter anchor, and requiring a NAT attachment would report
+        // a healthy forward-only gateway as missing a prerequisite.
+        let required = if policy.nat == NatMode::Masquerade {
+            pf::RequiredAttachments::FILTER_AND_NAT
+        } else {
+            pf::RequiredAttachments::FILTER_ONLY
+        };
         gateway_verdict(
             forwarding_ok,
             &anchor,
             observation.as_ref(),
             expected.as_ref(),
+            required,
         )
     }
 
@@ -573,6 +582,7 @@ fn gateway_verdict(
     anchor: &str,
     observation: Option<&pfctl::PfObservation>,
     expected: Option<&pf::PfRuleSet>,
+    required: pf::RequiredAttachments,
 ) -> GatewayVerdict {
     if !forwarding_ok {
         return GatewayVerdict::ForwardingDisabled;
@@ -585,14 +595,14 @@ fn gateway_verdict(
     let Some(observation) = observation else {
         return GatewayVerdict::ApplyRefused;
     };
-    // The administrator's parent has to invoke the managed anchor in the
-    // filter table and in the NAT table, independently. A parent that invokes
-    // only one of them never satisfies the requirement for both.
+    // The administrator's parent has to invoke the managed anchor in every
+    // table the policy's rules use. A masquerading gateway needs both the
+    // filter and NAT tables; a forward-only gateway needs only the filter.
     if !pf::attachment_verified(
         &observation.parent_filter,
         &observation.parent_nat,
         anchor,
-        pf::RequiredAttachments::FILTER_AND_NAT,
+        required,
     ) {
         return GatewayVerdict::AttachmentMissing;
     }
@@ -914,17 +924,35 @@ mod tests {
         // an administrator who has not enabled it cannot have attached the
         // parent either.
         assert_eq!(
-            gateway_verdict(false, anchor, Some(&attached), Some(&expected)),
+            gateway_verdict(
+                false,
+                anchor,
+                Some(&attached),
+                Some(&expected),
+                pf::RequiredAttachments::FILTER_AND_NAT,
+            ),
             GatewayVerdict::ForwardingDisabled
         );
         // Without a managed tunnel there is no device to bind the rules to.
         assert_eq!(
-            gateway_verdict(true, anchor, Some(&attached), None),
+            gateway_verdict(
+                true,
+                anchor,
+                Some(&attached),
+                None,
+                pf::RequiredAttachments::FILTER_AND_NAT,
+            ),
             GatewayVerdict::TunnelUnavailable
         );
         // A packet filter that cannot be read cannot be proven.
         assert_eq!(
-            gateway_verdict(true, anchor, None, Some(&expected)),
+            gateway_verdict(
+                true,
+                anchor,
+                None,
+                Some(&expected),
+                pf::RequiredAttachments::FILTER_AND_NAT,
+            ),
             GatewayVerdict::ApplyRefused
         );
 
@@ -937,14 +965,26 @@ mod tests {
             anchor_nat: None,
         };
         assert_eq!(
-            gateway_verdict(true, anchor, Some(&filter_only), Some(&expected)),
+            gateway_verdict(
+                true,
+                anchor,
+                Some(&filter_only),
+                Some(&expected),
+                pf::RequiredAttachments::FILTER_AND_NAT,
+            ),
             GatewayVerdict::AttachmentMissing
         );
 
         // An anchor with nothing in it is an anchor the product has yet to
         // install into, not drift.
         assert_eq!(
-            gateway_verdict(true, anchor, Some(&attached), Some(&expected)),
+            gateway_verdict(
+                true,
+                anchor,
+                Some(&attached),
+                Some(&expected),
+                pf::RequiredAttachments::FILTER_AND_NAT,
+            ),
             GatewayVerdict::Ready
         );
 
@@ -959,7 +999,13 @@ mod tests {
             anchor_nat: None,
         };
         assert_eq!(
-            gateway_verdict(true, anchor, Some(&filter_drifted), Some(&expected)),
+            gateway_verdict(
+                true,
+                anchor,
+                Some(&filter_drifted),
+                Some(&expected),
+                pf::RequiredAttachments::FILTER_AND_NAT,
+            ),
             GatewayVerdict::FilterDrift
         );
         let nat_drifted = pfctl::PfObservation {
@@ -971,7 +1017,55 @@ mod tests {
             ),
         };
         assert_eq!(
-            gateway_verdict(true, anchor, Some(&nat_drifted), Some(&expected)),
+            gateway_verdict(
+                true,
+                anchor,
+                Some(&nat_drifted),
+                Some(&expected),
+                pf::RequiredAttachments::FILTER_AND_NAT,
+            ),
+            GatewayVerdict::NatDrift
+        );
+    }
+
+    #[test]
+    fn a_forward_only_gateway_does_not_require_parent_nat_attachment() {
+        let anchor = "wg-basic-v1-1c0ffee";
+        let mut policy = gateway_policy();
+        policy.nat = super::super::policy::NatMode::Disabled;
+        let expected = render_gateway_rules(&policy, "utun7").expect("token-safe fixture");
+        let filter_only = pfctl::PfObservation {
+            parent_filter: format!("anchor \"com.apple/*\" all\nanchor \"{anchor}\" all\n"),
+            parent_nat: "nat-anchor \"com.apple/*\" all\n".to_owned(),
+            anchor_filter: None,
+            anchor_nat: None,
+        };
+        assert_eq!(
+            gateway_verdict(
+                true,
+                anchor,
+                Some(&filter_only),
+                Some(&expected),
+                pf::RequiredAttachments::FILTER_ONLY,
+            ),
+            GatewayVerdict::Ready
+        );
+        let stale_nat = pfctl::PfObservation {
+            parent_filter: filter_only.parent_filter.clone(),
+            parent_nat: filter_only.parent_nat.clone(),
+            anchor_filter: None,
+            anchor_nat: Some(
+                "nat on en0 inet from 10.88.0.0/24 to any -> (en0) round-robin\n".to_owned(),
+            ),
+        };
+        assert_eq!(
+            gateway_verdict(
+                true,
+                anchor,
+                Some(&stale_nat),
+                Some(&expected),
+                pf::RequiredAttachments::FILTER_ONLY,
+            ),
             GatewayVerdict::NatDrift
         );
     }

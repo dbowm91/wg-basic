@@ -300,6 +300,16 @@ impl Drop for Adapter {
     }
 }
 
+/// Removes an existing adapter through SetupAPI by its adapter name.
+///
+/// An adopted adapter (opened with `Adapter::open` when this process did not
+/// create it) is not removed by closing its handle, so teardown removes the
+/// device instance explicitly. An absent adapter is success.
+pub fn remove_adapter(name: &str) -> Result<(), SysError> {
+    validate_adapter_name(name)?;
+    ffi::remove_adapter(name)
+}
+
 fn validate_adapter_name(name: &str) -> Result<(), SysError> {
     if name.is_empty()
         || name.len() > 40

@@ -579,7 +579,8 @@ fn darwin_system_install(
 /// Darwin `system status`: the owned layout and the launchd registration.
 #[cfg(target_os = "macos")]
 fn darwin_system_status() -> Result<(), String> {
-    let status = wg_basic::launchd_install::status(std::path::Path::new("/"));
+    let status = wg_basic::launchd_install::status(std::path::Path::new("/"))
+        .map_err(|error| error.to_string())?;
     println!(
         "layout_verified={} netd_registered={} serve_registered={} version={} target={}",
         status.layout.layout_verified,

@@ -144,7 +144,14 @@ pub enum OwnerClaim {
     /// already carrying this owner tag.
     Live,
     /// A receipt claims it, but the live host does not prove it.
-    Stale(ManagedRuntime),
+    ///
+    /// `device_present` distinguishes a device that still exists (but lacks
+    /// provable ownership) from one that is already gone: only a present device
+    /// still needs a stopped helper's teardown to be awaited.
+    Stale {
+        runtime: ManagedRuntime,
+        device_present: bool,
+    },
     /// A receipt claims it and the host's device inventory could not be
     /// read, so the claim is neither proven nor disproven. It is not stale
     /// either, and a stale claim is dropped: dropping a receipt because of a
@@ -203,10 +210,16 @@ impl RuntimeRegistry {
                 if prove_ownership(&runtime, true).is_proven() {
                     OwnerClaim::Live
                 } else {
-                    OwnerClaim::Stale(runtime)
+                    OwnerClaim::Stale {
+                        runtime,
+                        device_present: true,
+                    }
                 }
             }
-            DeviceObservation::Absent => OwnerClaim::Stale(runtime),
+            DeviceObservation::Absent => OwnerClaim::Stale {
+                runtime,
+                device_present: false,
+            },
             // The inventory could not be read. The claim is not proven, and it
             // is not disproven either, so it is not stale and it is not
             // dropped: the caller refuses to act and retries.

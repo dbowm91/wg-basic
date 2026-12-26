@@ -72,8 +72,18 @@ pub(crate) struct MutationBatchError {
 /// the AmneziaWG profile has no UAPI readback. A leftover preshared-key clear
 /// is not accepted, because presence of a key is observable and a clear that
 /// is still planned did not stick; nor is any observable kernel resource.
-pub(crate) fn plan_reached(plan: &super::planner::ExecutionPlan) -> bool {
-    plan.mutations.iter().all(is_unconfirmable_write)
+///
+/// `failed` is the mutation that just failed, when this check runs on a failure
+/// path. A leftover unconfirmable write only proves convergence if it is not
+/// that failed mutation: otherwise the failed write would be reported as
+/// converged merely because observation cannot see it.
+pub(crate) fn plan_reached(
+    plan: &super::planner::ExecutionPlan,
+    failed: Option<&Mutation>,
+) -> bool {
+    plan.mutations
+        .iter()
+        .all(|mutation| failed != Some(mutation) && is_unconfirmable_write(mutation))
 }
 
 fn is_unconfirmable_write(mutation: &Mutation) -> bool {
@@ -126,14 +136,16 @@ pub(crate) fn apply_with_backend_and_cache(
     }
     let planned_actions = plan.summary.actions;
     let mutation_count = planned_actions.len();
+    let planned_mutations = plan.mutations.clone();
     if let Err(MutationBatchError { index, error }) =
         backend.apply_mutations(&desired.interface, plan.mutations)
     {
         let completed_actions = index;
+        let failed = planned_mutations.get(index);
         let observed_after = backend.observe(&desired.interface, &desired.owner_tag).ok();
         let raced_to_desired = observed_after.as_ref().is_some_and(|observed| {
             plan_execution(desired, observed, psk_cache)
-                .is_ok_and(|remaining| plan_reached(&remaining))
+                .is_ok_and(|remaining| plan_reached(&remaining, failed))
         });
         return Ok(ApplyReceipt {
             interface: desired.interface.clone(),
@@ -167,7 +179,7 @@ pub(crate) fn apply_with_backend_and_cache(
         }
     };
     let converged = plan_execution(desired, &observed_after, psk_cache)
-        .is_ok_and(|remaining| plan_reached(&remaining));
+        .is_ok_and(|remaining| plan_reached(&remaining, None));
     if converged {
         if let Some(cache) = psk_cache {
             cache.record_desired_interface(desired);

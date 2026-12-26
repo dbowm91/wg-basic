@@ -280,6 +280,9 @@ pub fn restore(
             // A failed restore must leave the original database untouched. The
             // staging artifact belongs to this operation alone.
             let _ = fs::remove_file(&staging);
+            for suffix in ["-wal", "-shm"] {
+                let _ = fs::remove_file(sidecar_path(&staging, suffix));
+            }
             return Err(error);
         }
     };
@@ -395,14 +398,38 @@ fn replace_target(staging: &Path, target: &Path) -> Result<Option<PathBuf>, Stat
     let previous = match fs::symlink_metadata(target) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
             let retained = retained_previous_path(target);
-            let _ = fs::remove_file(&retained);
+            remove_file_if_present(&retained, "previous target could not be retained")?;
+            for suffix in ["-wal", "-shm"] {
+                remove_file_if_present(
+                    &sidecar_path(&retained, suffix),
+                    "previous target could not be retained",
+                )?;
+            }
             fs::rename(target, &retained)
                 .map_err(|_| StateError::Corrupt("previous target could not be retained"))?;
+            // SQLite sidecars belong to the database they were written for:
+            // they must move with the retained copy, never stay beside the
+            // restored one.
+            for suffix in ["-wal", "-shm"] {
+                move_if_present(
+                    &sidecar_path(target, suffix),
+                    &sidecar_path(&retained, suffix),
+                    "previous target could not be retained",
+                )?;
+            }
             sync_directory(&parent_of(target)?)?;
             Some(retained)
         }
         Ok(_) => return Err(StateError::Corrupt("existing target is not a regular file")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            for suffix in ["-wal", "-shm"] {
+                remove_file_if_present(
+                    &sidecar_path(target, suffix),
+                    "stale target sidecar could not be removed",
+                )?;
+            }
+            None
+        }
         Err(_) => {
             return Err(StateError::Corrupt(
                 "existing target could not be inspected",
@@ -410,11 +437,59 @@ fn replace_target(staging: &Path, target: &Path) -> Result<Option<PathBuf>, Stat
         }
     };
 
-    fs::rename(staging, target)
-        .map_err(|_| StateError::Corrupt("restored database could not be installed"))?;
+    // Move the staged database's sidecars into place before the main file
+    // appears, so SQLite can never open the restored database without the WAL
+    // that belongs to it.
+    let mut moved_staging_sidecars = Vec::new();
+    for suffix in ["-wal", "-shm"] {
+        let from = sidecar_path(staging, suffix);
+        let to = sidecar_path(target, suffix);
+        match move_if_present(
+            &from,
+            &to,
+            "restored database sidecar could not be installed",
+        ) {
+            Ok(true) => moved_staging_sidecars.push((from, to)),
+            Ok(false) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if fs::rename(staging, target).is_err() {
+        for (from, to) in moved_staging_sidecars {
+            let _ = fs::rename(&to, &from);
+        }
+        return Err(StateError::Corrupt(
+            "restored database could not be installed",
+        ));
+    }
     // The directory entry, not just the file contents, must be durable.
     sync_directory(&parent_of(target)?)?;
     Ok(previous)
+}
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut sidecar = path.as_os_str().to_os_string();
+    sidecar.push(suffix);
+    PathBuf::from(sidecar)
+}
+
+fn remove_file_if_present(path: &Path, message: &'static str) -> Result<(), StateError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(StateError::Corrupt(message)),
+    }
+}
+
+fn move_if_present(from: &Path, to: &Path, message: &'static str) -> Result<bool, StateError> {
+    match fs::symlink_metadata(from) {
+        Ok(_) => {
+            fs::rename(from, to).map_err(|_| StateError::Corrupt(message))?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(StateError::Corrupt(message)),
+    }
 }
 
 /// Validates a restore candidate before anything is copied or replaced.
@@ -459,9 +534,7 @@ fn verify_candidate(candidate: &Path) -> Result<(), StateError> {
     }
 
     for suffix in ["-wal", "-shm"] {
-        let mut sidecar = candidate.as_os_str().to_os_string();
-        sidecar.push(suffix);
-        if fs::symlink_metadata(PathBuf::from(sidecar)).is_ok() {
+        if fs::symlink_metadata(sidecar_path(candidate, suffix)).is_ok() {
             return Err(StateError::Busy);
         }
     }
@@ -795,6 +868,58 @@ mod tests {
         );
         assert_eq!(fs::read(&destination).unwrap(), b"existing");
         assert_eq!(fs::read(&temporary).unwrap(), b"replacement");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replacing_a_target_moves_its_sidecars_with_it_and_installs_staged_ones() {
+        let root =
+            std::env::temp_dir().join(format!("wg-basic-restore-sidecar-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        crate::state::privacy::restrict_directory(&root).unwrap();
+        let target = root.join("state.db");
+        let staging = root.join("staging.db");
+        fs::write(&target, b"old database").unwrap();
+        fs::write(sidecar_path(&target, "-wal"), b"old wal").unwrap();
+        fs::write(sidecar_path(&target, "-shm"), b"old shm").unwrap();
+        fs::write(&staging, b"new database").unwrap();
+        fs::write(sidecar_path(&staging, "-wal"), b"new wal").unwrap();
+        fs::write(sidecar_path(&staging, "-shm"), b"new shm").unwrap();
+
+        let retained = replace_target(&staging, &target).unwrap().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new database");
+        assert_eq!(fs::read(sidecar_path(&target, "-wal")).unwrap(), b"new wal");
+        assert_eq!(fs::read(sidecar_path(&target, "-shm")).unwrap(), b"new shm");
+        assert!(!sidecar_path(&staging, "-wal").exists());
+        assert!(!sidecar_path(&staging, "-shm").exists());
+        assert_eq!(fs::read(&retained).unwrap(), b"old database");
+        assert_eq!(
+            fs::read(sidecar_path(&retained, "-wal")).unwrap(),
+            b"old wal"
+        );
+        assert_eq!(
+            fs::read(sidecar_path(&retained, "-shm")).unwrap(),
+            b"old shm"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replacing_a_missing_target_removes_stale_sidecars() {
+        let root =
+            std::env::temp_dir().join(format!("wg-basic-restore-stale-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        crate::state::privacy::restrict_directory(&root).unwrap();
+        let target = root.join("state.db");
+        let staging = root.join("staging.db");
+        fs::write(sidecar_path(&target, "-wal"), b"stale wal").unwrap();
+        fs::write(sidecar_path(&target, "-shm"), b"stale shm").unwrap();
+        fs::write(&staging, b"new database").unwrap();
+
+        assert!(replace_target(&staging, &target).unwrap().is_none());
+        assert_eq!(fs::read(&target).unwrap(), b"new database");
+        assert!(!sidecar_path(&target, "-wal").exists());
+        assert!(!sidecar_path(&target, "-shm").exists());
         fs::remove_dir_all(root).unwrap();
     }
 

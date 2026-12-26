@@ -111,18 +111,45 @@ pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
 }
 
+fn disposition_rank(value: DoctorDisposition) -> u8 {
+    match value {
+        DoctorDisposition::Pass => 0,
+        DoctorDisposition::Warn => 1,
+        DoctorDisposition::Unknown => 2,
+        DoctorDisposition::Fail => 3,
+    }
+}
+
 impl DoctorReport {
+    /// Builds a report, merging repeated check ids.
+    ///
+    /// Several probes run once per interface and therefore share an id. The
+    /// report must keep the worst disposition among them (a later failure cannot
+    /// hide behind an earlier pass), while preserving first-seen order and the
+    /// union of required filter rules so no operator instruction is lost.
     pub fn new(checks: Vec<DoctorCheck>) -> Self {
-        let overall = checks
+        let mut merged: Vec<DoctorCheck> = Vec::with_capacity(checks.len());
+        for check in checks {
+            if let Some(existing) = merged.iter_mut().find(|existing| existing.id == check.id) {
+                for rule in check.required_filter_rules {
+                    if !existing.required_filter_rules.contains(&rule) {
+                        existing.required_filter_rules.push(rule);
+                    }
+                }
+                if disposition_rank(check.disposition) > disposition_rank(existing.disposition) {
+                    existing.disposition = check.disposition;
+                    existing.summary = check.summary;
+                    existing.evidence = check.evidence;
+                    existing.remediation = check.remediation;
+                }
+            } else {
+                merged.push(check);
+            }
+        }
+        let overall = merged
             .iter()
             .fold(DoctorDisposition::Pass, |current, check| {
-                let rank = |value| match value {
-                    DoctorDisposition::Pass => 0,
-                    DoctorDisposition::Warn => 1,
-                    DoctorDisposition::Unknown => 2,
-                    DoctorDisposition::Fail => 3,
-                };
-                if rank(check.disposition) > rank(current) {
+                if disposition_rank(check.disposition) > disposition_rank(current) {
                     check.disposition
                 } else {
                     current
@@ -131,7 +158,7 @@ impl DoctorReport {
         Self {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             overall,
-            checks,
+            checks: merged,
         }
     }
 
@@ -194,6 +221,59 @@ mod tests {
             "restore a verified backup",
         )]);
         assert_eq!(report.exit_code(), 2);
+    }
+
+    #[test]
+    fn duplicate_check_ids_merge_to_the_worst_disposition() {
+        let report = DoctorReport::new(vec![
+            DoctorCheck::new(
+                DoctorCheckId::WireGuard,
+                DoctorDisposition::Pass,
+                "interface a is healthy",
+                "evidence a",
+                "none",
+            ),
+            DoctorCheck::new(
+                DoctorCheckId::WireGuard,
+                DoctorDisposition::Fail,
+                "interface b failed",
+                "evidence b",
+                "repair b",
+            ),
+        ]);
+        assert_eq!(report.checks.len(), 1);
+        assert_eq!(report.checks[0].disposition, DoctorDisposition::Fail);
+        assert_eq!(report.checks[0].summary, "interface b failed");
+        assert_eq!(report.overall, DoctorDisposition::Fail);
+    }
+
+    #[test]
+    fn duplicate_checks_keep_worse_text_and_union_rules() {
+        let report = DoctorReport::new(vec![
+            DoctorCheck::new(
+                DoctorCheckId::Gateway,
+                DoctorDisposition::Fail,
+                "gateway failed",
+                "bad evidence",
+                "fix gateway",
+            )
+            .with_required_filter_rules(vec!["rule-b".to_owned()]),
+            DoctorCheck::new(
+                DoctorCheckId::Gateway,
+                DoctorDisposition::Pass,
+                "gateway is healthy",
+                "good evidence",
+                "none",
+            )
+            .with_required_filter_rules(vec!["rule-a".to_owned(), "rule-b".to_owned()]),
+        ]);
+        assert_eq!(report.checks.len(), 1);
+        assert_eq!(report.checks[0].disposition, DoctorDisposition::Fail);
+        assert_eq!(report.checks[0].summary, "gateway failed");
+        assert_eq!(
+            report.checks[0].required_filter_rules,
+            vec!["rule-b".to_owned(), "rule-a".to_owned()]
+        );
     }
 
     #[test]

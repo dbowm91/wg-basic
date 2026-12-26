@@ -149,18 +149,20 @@ impl LinuxNetlinkSession {
         }
         let planned_actions = plan.summary.actions;
         let mutation_count = planned_actions.len();
+        let planned_mutations = plan.mutations.clone();
         if let Err(error) = self
             .apply_mutations_coalesced(backend, &desired.interface, plan.mutations)
             .await
         {
             let completed_actions = error.index;
+            let failed = planned_mutations.get(error.index);
             let observed_after = self
                 .observe_interface(backend, &desired.interface, &desired.owner_tag)
                 .await
                 .ok();
             let raced_to_desired = observed_after.as_ref().is_some_and(|observed| {
                 plan_execution(desired, observed, psk_cache)
-                    .is_ok_and(|remaining| plan_reached(&remaining))
+                    .is_ok_and(|remaining| plan_reached(&remaining, failed))
             });
             return Ok(ApplyReceipt {
                 interface: desired.interface.clone(),
@@ -196,7 +198,7 @@ impl LinuxNetlinkSession {
             }
         };
         let converged = plan_execution(desired, &observed_after, psk_cache)
-            .is_ok_and(|remaining| plan_reached(&remaining));
+            .is_ok_and(|remaining| plan_reached(&remaining, None));
         if converged {
             if let Some(cache) = psk_cache {
                 cache.record_desired_interface(desired);

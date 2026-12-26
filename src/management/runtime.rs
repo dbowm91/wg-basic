@@ -42,6 +42,21 @@ struct IntentAttempt {
     error: Option<ManagementError>,
 }
 
+/// Records an otherwise unclassified failure as an attempt result.
+///
+/// Every failed attempt must carry a disposition, so the caller writes fresh
+/// evidence instead of leaving an earlier generation's convergence in place.
+/// An error with no honest evidence category is a failure before any mutation.
+fn attempt_from_error(error: ManagementError) -> IntentAttempt {
+    let disposition = error
+        .evidence_category()
+        .unwrap_or(AttemptDisposition::FailedBeforeMutation);
+    IntentAttempt {
+        disposition: Some(disposition),
+        error: Some(error),
+    }
+}
+
 /// How many times a transient failure is retried, and how long to wait.
 const MAX_TRANSIENT_RETRIES: u32 = 3;
 const TRANSIENT_BACKOFF: Duration = Duration::from_millis(250);
@@ -128,16 +143,17 @@ impl ManagementRuntime {
                 Some(generation.to_storage() as u64),
                 Some("aggregate_apply"),
             );
-            let attempt = self.attempt_intent(intent)?;
+            let attempt = self.attempt_intent(intent);
             if let Some(disposition) = attempt.disposition {
                 if disposition != AttemptDisposition::Converged && aggregate_disposition.is_none() {
                     aggregate_disposition = Some(disposition);
                 }
             }
             if let Some(error) = attempt.error {
-                if let Some(disposition) = aggregate_disposition {
-                    self.store.record_attempt_result(generation, &disposition)?;
-                }
+                let disposition = aggregate_disposition
+                    .or(attempt.disposition)
+                    .unwrap_or(AttemptDisposition::FailedBeforeMutation);
+                self.store.record_attempt_result(generation, &disposition)?;
                 crate::operational::emit(
                     "reconcile.degraded",
                     crate::operational::Severity::Warn,
@@ -272,10 +288,7 @@ impl ManagementRuntime {
     /// Evidence is generation-wide and is written by the caller; this keeps
     /// one interface's success from marking a multi-interface generation
     /// converged before the remaining interfaces have been attempted.
-    fn attempt_intent(
-        &self,
-        intent: &InstallationNetworkIntent,
-    ) -> Result<IntentAttempt, ManagementError> {
+    fn attempt_intent(&self, intent: &InstallationNetworkIntent) -> IntentAttempt {
         let generation = intent.generation;
         let mut attempt = 0u32;
         loop {
@@ -285,25 +298,28 @@ impl ManagementRuntime {
                     if disposition == AttemptDisposition::PartialFailure {
                         // A partial apply is expected to converge on a fresh
                         // retry while the desired generation is still current.
-                        let still_current = self.store.current_generation()? == generation;
+                        let still_current = match self.store.current_generation() {
+                            Ok(current) => current == generation,
+                            Err(error) => return attempt_from_error(error.into()),
+                        };
                         attempt += 1;
                         if still_current && attempt < MAX_TRANSIENT_RETRIES {
                             thread::sleep(TRANSIENT_BACKOFF);
                             continue;
                         }
                     }
-                    return Ok(IntentAttempt {
+                    return IntentAttempt {
                         disposition: Some(disposition),
                         error: None,
-                    });
+                    };
                 }
                 Err(ManagementError::BackendUnavailable) => {
                     attempt += 1;
                     if attempt >= MAX_TRANSIENT_RETRIES {
-                        return Ok(IntentAttempt {
+                        return IntentAttempt {
                             disposition: Some(AttemptDisposition::BackendUnavailable),
                             error: Some(ManagementError::BackendUnavailable),
-                        });
+                        };
                     }
                     thread::sleep(TRANSIENT_BACKOFF);
                 }
@@ -312,36 +328,36 @@ impl ManagementRuntime {
                     // Re-observing on a fresh attempt is expected to converge.
                     attempt += 1;
                     if attempt >= MAX_TRANSIENT_RETRIES {
-                        return Ok(IntentAttempt {
+                        return IntentAttempt {
                             disposition: Some(AttemptDisposition::PartialFailure),
                             error: Some(ManagementError::PartialFailure),
-                        });
+                        };
                     }
                     thread::sleep(TRANSIENT_BACKOFF);
                 }
                 Err(ManagementError::Conflict) => {
                     // Ownership and state conflicts need an operator or a state
                     // change; retrying cannot help and desired state is preserved.
-                    return Ok(IntentAttempt {
+                    return IntentAttempt {
                         disposition: Some(AttemptDisposition::StateConflict),
                         error: Some(ManagementError::Conflict),
-                    });
+                    };
                 }
                 Err(ManagementError::Unauthorized) => {
-                    return Ok(IntentAttempt {
+                    return IntentAttempt {
                         disposition: Some(AttemptDisposition::Unauthorized),
                         error: Some(ManagementError::Unauthorized),
-                    });
+                    };
                 }
                 Err(ManagementError::Rejected | ManagementError::UnexpectedResponse) => {
                     // Unsupported backend, invalid input, a kernel rejection, or
                     // a malformed reply. None of these improve by resubmitting.
-                    return Ok(IntentAttempt {
+                    return IntentAttempt {
                         disposition: Some(AttemptDisposition::Rejected),
                         error: Some(ManagementError::Rejected),
-                    });
+                    };
                 }
-                Err(other) => return Err(other),
+                Err(other) => return attempt_from_error(other),
             }
         }
     }
@@ -356,11 +372,12 @@ impl ManagementRuntime {
     ) -> Result<ReconcileOutcome, ManagementError> {
         let generation = intent.generation;
         self.store.record_attempt_start(generation)?;
-        let attempt = self.attempt_intent(intent)?;
+        let attempt = self.attempt_intent(intent);
         if let Some(error) = attempt.error {
-            if let Some(disposition) = attempt.disposition {
-                self.store.record_attempt_result(generation, &disposition)?;
-            }
+            let disposition = attempt
+                .disposition
+                .unwrap_or(AttemptDisposition::FailedBeforeMutation);
+            self.store.record_attempt_result(generation, &disposition)?;
             return Err(error);
         }
         let disposition = attempt.disposition.unwrap_or(AttemptDisposition::Converged);
@@ -897,6 +914,27 @@ fn open_store(path: &Path) -> Result<StateStore, StateError> {
 mod tests {
     use super::*;
     use crate::domain::InterfaceId;
+
+    #[test]
+    fn unclassified_failures_become_failed_before_mutation_evidence() {
+        let unclassified =
+            attempt_from_error(ManagementError::Projection(ProjectionFailure::Invalid));
+        assert_eq!(
+            unclassified.disposition,
+            Some(AttemptDisposition::FailedBeforeMutation)
+        );
+        assert!(matches!(
+            unclassified.error,
+            Some(ManagementError::Projection(ProjectionFailure::Invalid))
+        ));
+
+        let conflict = attempt_from_error(ManagementError::Conflict);
+        assert_eq!(
+            conflict.disposition,
+            Some(AttemptDisposition::StateConflict)
+        );
+        assert!(matches!(conflict.error, Some(ManagementError::Conflict)));
+    }
 
     #[test]
     fn intent_projection_requires_a_usable_installation_state() {

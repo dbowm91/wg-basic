@@ -292,7 +292,7 @@ def main() -> int:
             },
         }
         write_receipt(receipt_path, receipt)
-        (output_dir / DIGEST_NAME).write_text(f"{digest}  {binary}\n", encoding="utf-8")
+        (output_dir / DIGEST_NAME).write_text(f"{digest}  {BINARY_NAME}\n", encoding="utf-8")
     except BuildFailure as failure:
         print(f"helper build refused: {failure}", file=sys.stderr)
         return 1

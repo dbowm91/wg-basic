@@ -12,7 +12,14 @@ use super::wire::{
 use std::{io, os::unix::net::UnixStream, path::Path, time::Duration};
 
 /// Per-connection read and write bound.
-const IO_TIMEOUT: Duration = Duration::from_secs(2);
+///
+/// This is a client-side liveness bound, not the server's slow-peer bound. An
+/// apply can legitimately run for several seconds per operation (nft is bounded
+/// at 5s per invocation, pfctl at 10s per invocation across several calls,
+/// Amnezia UAPI at 5s, helper waits at 5s + 5s), and a cycle may touch multiple
+/// interfaces. Timing out before the server's own bounds would turn a healthy
+/// but slow apply into an unknown outcome.
+const IO_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub fn request(
     path: impl AsRef<Path>,

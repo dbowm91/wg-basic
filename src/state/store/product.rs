@@ -747,7 +747,22 @@ pub(crate) fn read_product_at_schema(
             network_operational_enabled.insert(id, enabled);
         }
     } else {
-        network_operational_enabled.extend(interfaces.keys().copied().map(|id| (id, true)));
+        // Migration 005 backfills operational state from `managed_interfaces`,
+        // not from the optional per-interface product settings. A migrated v4
+        // database can therefore have managed interfaces with no product row.
+        let mut statement = connection
+            .prepare("SELECT id FROM managed_interfaces")
+            .map_err(StateError::database)?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(StateError::database)?;
+        for value in rows {
+            let interface_id = value.map_err(StateError::database)?;
+            let id = interface_id
+                .parse()
+                .map_err(|_| StateError::Corrupt("invalid operational interface id"))?;
+            network_operational_enabled.insert(id, true);
+        }
     }
     Ok(ProductState {
         interfaces,

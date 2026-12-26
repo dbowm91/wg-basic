@@ -172,7 +172,7 @@ pub fn sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-pub fn verify_owned_file(path: &Path, expected_sha256: &str, expected_uid: u32) -> io::Result<()> {
+fn owned_file_digest(path: &Path, expected_uid: u32) -> io::Result<String> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.file_type().is_file()
         || metadata.uid() != expected_uid
@@ -184,8 +184,30 @@ pub fn verify_owned_file(path: &Path, expected_sha256: &str, expected_uid: u32) 
             "managed file ownership or mode is unsafe",
         ));
     }
-    let bytes = fs::read(path)?;
-    if sha256(&bytes) != expected_sha256 {
+    Ok(sha256(&fs::read(path)?))
+}
+
+pub fn verify_owned_file(path: &Path, expected_sha256: &str, expected_uid: u32) -> io::Result<()> {
+    if owned_file_digest(path, expected_uid)? != expected_sha256 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "managed file bytes were modified",
+        ));
+    }
+    Ok(())
+}
+
+/// Accepts a file whose bytes match any of the known digests.
+///
+/// A crash-recovery precheck may find either the previous receipt's file or
+/// the new definition already in place; both are owned, unmodified states.
+fn verify_owned_file_one_of(
+    path: &Path,
+    expected_sha256: &[&str],
+    expected_uid: u32,
+) -> io::Result<()> {
+    let actual = owned_file_digest(path, expected_uid)?;
+    if !expected_sha256.contains(&actual.as_str()) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "managed file bytes were modified",
@@ -760,33 +782,48 @@ pub fn install_local(candidate: &Path) -> Result<(), String> {
     // same root-owned candidate bytes in place.
     let current_binary = Path::new(BINARY_PATH);
     if symlink_metadata_exists(current_binary)? {
-        let expected = old
-            .as_ref()
-            .map(|receipt| receipt.binary_sha256.as_str())
-            .unwrap_or(binary_sha256.as_str());
-        verify_owned_file(current_binary, expected, 0)
+        let mut allowed = vec![binary_sha256.as_str()];
+        if let Some(previous) = &old {
+            allowed.push(previous.binary_sha256.as_str());
+        }
+        verify_owned_file_one_of(current_binary, &allowed, 0)
             .map_err(|_| "installed binary is foreign or modified")?;
     }
     let state_existed_before_install = symlink_metadata_exists(Path::new(STATE_PATH))?;
     let mut metadata =
         InstallMetadata::new(version.to_owned(), target.to_owned(), binary_sha256.clone());
+    let new_netd_digest = sha256(NETD_UNIT.as_bytes());
+    let new_serve_digest = sha256(SERVE_UNIT.as_bytes());
+    let new_sysusers_digest = sha256(SYSUSERS.as_bytes());
     if let Some(previous) = &old {
-        for (path, digest) in [
-            (&metadata.netd_unit_path, &previous.netd_unit_sha256),
-            (&metadata.serve_unit_path, &previous.serve_unit_sha256),
-            (&metadata.sysusers_path, &previous.sysusers_sha256),
+        for (path, previous_digest, current_digest) in [
+            (
+                Path::new(NETD_UNIT_PATH),
+                previous.netd_unit_sha256.as_str(),
+                new_netd_digest.as_str(),
+            ),
+            (
+                Path::new(SERVE_UNIT_PATH),
+                previous.serve_unit_sha256.as_str(),
+                new_serve_digest.as_str(),
+            ),
+            (
+                Path::new(SYSUSERS_PATH),
+                previous.sysusers_sha256.as_str(),
+                new_sysusers_digest.as_str(),
+            ),
         ] {
-            verify_owned_file(path, digest, 0)
+            verify_owned_file_one_of(path, &[previous_digest, current_digest], 0)
                 .map_err(|_| "an installed product definition was modified or replaced")?;
         }
     } else {
         for (path, expected) in [
-            (Path::new(NETD_UNIT_PATH), sha256(NETD_UNIT.as_bytes())),
-            (Path::new(SERVE_UNIT_PATH), sha256(SERVE_UNIT.as_bytes())),
-            (Path::new(SYSUSERS_PATH), sha256(SYSUSERS.as_bytes())),
+            (Path::new(NETD_UNIT_PATH), new_netd_digest.as_str()),
+            (Path::new(SERVE_UNIT_PATH), new_serve_digest.as_str()),
+            (Path::new(SYSUSERS_PATH), new_sysusers_digest.as_str()),
         ] {
             if symlink_metadata_exists(path)? {
-                verify_owned_file(path, &expected, 0)
+                verify_owned_file(path, expected, 0)
                     .map_err(|_| "a product destination is occupied by an unowned file")?;
             }
         }
@@ -904,6 +941,7 @@ pub fn install_local(candidate: &Path) -> Result<(), String> {
             "wg-basic".into(),
         ],
         symlink_metadata_exists(Path::new(NETD_UNIT_PATH))?,
+        old.as_ref().map(|m| m.netd_unit_sha256.as_str()),
     )?;
     install_unit(
         SERVE_UNIT_PATH,
@@ -917,6 +955,7 @@ pub fn install_local(candidate: &Path) -> Result<(), String> {
             SOCKET_PATH.into(),
         ],
         symlink_metadata_exists(Path::new(SERVE_UNIT_PATH))?,
+        old.as_ref().map(|m| m.serve_unit_sha256.as_str()),
     )?;
     run_install_health_smoke()?;
     metadata.last_doctor_disposition = Some(
@@ -930,7 +969,7 @@ pub fn install_local(candidate: &Path) -> Result<(), String> {
     write_metadata(system_dir, &metadata)
         .map_err(|_| "could not durably write the installation receipt")?;
     println!("wg-basic {} installed for {target}", version);
-    println!("Management UI: http://127.0.0.1:8080");
+    println!("Management UI: http://127.0.0.1:8000");
     println!("Create/reset admin:\n  sudo -u wg-basic /usr/local/bin/wg-basic admin set-password --password-stdin");
     let _ = netd;
     Ok(())
@@ -1124,14 +1163,28 @@ fn install_definition(
     contents: &[u8],
     previous_digest: Option<&str>,
 ) -> Result<(), String> {
-    if symlink_metadata_exists(path)? {
-        let expected = previous_digest
-            .map(str::to_owned)
-            .unwrap_or_else(|| sha256(contents));
-        verify_owned_file(path, &expected, 0).map_err(|_| "product definition was modified")?;
-        return Ok(());
+    install_definition_owned(path, contents, previous_digest, 0)
+}
+
+fn install_definition_owned(
+    path: &Path,
+    contents: &[u8],
+    previous_digest: Option<&str>,
+    expected_uid: u32,
+) -> Result<(), String> {
+    let current_digest = sha256(contents);
+    if !symlink_metadata_exists(path)? {
+        return atomic_root_file(path, contents, 0o644);
     }
-    atomic_root_file(path, contents, 0o644)
+    let actual = owned_file_digest(path, expected_uid)
+        .map_err(|_| "product definition was modified or is unsafe")?;
+    if actual != current_digest && previous_digest != Some(actual.as_str()) {
+        return Err("product definition was modified".into());
+    }
+    if actual != current_digest {
+        atomic_root_file(path, contents, 0o644)?;
+    }
+    Ok(())
 }
 
 fn symlink_metadata_exists(path: &Path) -> Result<bool, String> {
@@ -1172,6 +1225,7 @@ fn install_unit(
     definition: &str,
     args: Vec<String>,
     refresh: bool,
+    previous_digest: Option<&str>,
 ) -> Result<(), String> {
     use eggup_service::{
         ServiceId, ServiceManager, ServiceSpec, SystemExecutor, SystemdInstall, SystemdManager,
@@ -1192,7 +1246,12 @@ fn install_unit(
         .map_err(|_| "invalid systemd service specification")?;
     let mut manager = SystemdManager::new(SystemExecutor::default(), install);
     if refresh {
-        verify_owned_file(Path::new(path), &sha256(definition.as_bytes()), 0)
+        let current_digest = sha256(definition.as_bytes());
+        let mut allowed = vec![current_digest.as_str()];
+        if let Some(previous) = previous_digest {
+            allowed.push(previous);
+        }
+        verify_owned_file_one_of(Path::new(path), &allowed, 0)
             .map_err(|_| "modified systemd unit refused")?;
         require_completed_transition(
             manager.stop(&spec, std::time::Duration::from_secs(15)),
@@ -1361,6 +1420,53 @@ mod tests {
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(parent.join("missing"), &path).unwrap();
         assert!(verify_owned_file(&path, &sha256(b"unit bytes"), uid).is_err());
+        let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn install_definition_replaces_previous_and_accepts_new() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent =
+            std::env::temp_dir().join(format!("wg-basic-definition-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("definition.conf");
+        let uid = nix::unistd::geteuid().as_raw();
+        let old = b"old contents";
+        let new = b"new contents";
+
+        install_definition_owned(&path, new, None, uid).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), new);
+
+        install_definition_owned(&path, new, Some(&sha256(old)), uid).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), new);
+
+        fs::write(&path, old).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        install_definition_owned(&path, new, Some(&sha256(old)), uid).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), new);
+
+        fs::write(&path, b"operator modified").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(install_definition_owned(&path, new, Some(&sha256(old)), uid).is_err());
+
+        let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn known_digests_accept_previous_or_new_and_refuse_modified() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent =
+            std::env::temp_dir().join(format!("wg-basic-known-digests-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("unit.service");
+        fs::write(&path, b"old unit").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let uid = nix::unistd::geteuid().as_raw();
+        let old = sha256(b"old unit");
+        let new = sha256(b"new unit");
+        assert!(verify_owned_file_one_of(&path, &[old.as_str(), new.as_str()], uid).is_ok());
+        fs::write(&path, b"modified unit").unwrap();
+        assert!(verify_owned_file_one_of(&path, &[old.as_str(), new.as_str()], uid).is_err());
         let _ = fs::remove_dir_all(parent);
     }
 

@@ -690,7 +690,8 @@ async fn each_session_carries_its_own_csrf_token() {
             &[("cookie", &first_cookie)],
         ))
         .await
-        .expect("the first session resolves");
+        .expect("the first session resolves")
+        .expect("a live session");
 
     // The other session's token does not authorise this session's logout,
     // because the check compares against *this* session's stored token.
@@ -755,12 +756,19 @@ async fn revoking_a_session_makes_its_cookie_stop_working() {
         )
     };
 
-    assert!(api.authenticate(&with_cookie()).await.is_some());
+    assert!(api
+        .authenticate(&with_cookie())
+        .await
+        .expect("authentication succeeds")
+        .is_some());
 
     api.logout(&pair).await.expect("revocation succeeds");
 
     assert!(
-        api.authenticate(&with_cookie()).await.is_none(),
+        api.authenticate(&with_cookie())
+            .await
+            .expect("authentication succeeds")
+            .is_none(),
         "a revoked session must stop authenticating immediately"
     );
 }

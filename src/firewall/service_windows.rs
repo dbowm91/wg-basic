@@ -4,8 +4,8 @@
 //! that object. `table_changed` stays false: there is no nftables table.
 
 use super::policy::{
-    DesiredNetworkPolicy, FirewallApplyReceipt, FirewallError, FirewallPlanSummary, Ipv4Forwarding,
-    NatMode,
+    DesiredNetworkPolicy, FirewallActionKind, FirewallApplyReceipt, FirewallError,
+    FirewallPlanSummary, Ipv4Forwarding, NatMode,
 };
 use crate::domain::{InstallationId, InterfaceName, NetworkPolicyMode};
 use crate::platform::windows::{self, DefaultRoute, ForwardingRecord, NatDecision, ObservedNat};
@@ -17,12 +17,31 @@ pub struct FirewallService {
     _private: (),
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+/// What this installation changed on the host.
+///
+/// `nat_name` and `filter_name` are optional because a gateway can run without
+/// NAT, and a receipt written before NAT became optional stored a bare string.
+/// Deserializing a string into `Option<String>` keeps those receipts readable.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct GatewayReceipt {
-    nat_name: String,
+    #[serde(default)]
+    nat_name: Option<String>,
+    #[serde(default)]
     filter_name: Option<String>,
     previous_enabled: bool,
     changed_by_us: bool,
+}
+
+/// Mutations this apply performed, tracked so a later failure can undo them.
+#[derive(Debug, Default)]
+struct GatewayChanges {
+    forwarding_before: Option<bool>,
+    created_nat: Option<String>,
+    replaced_nat: Option<(String, String)>,
+    deleted_nats: Vec<(String, String)>,
+    installed_filter: Option<String>,
+    removed_filter: Option<(String, u16)>,
+    same_filter_attempted: bool,
 }
 
 impl FirewallService {
@@ -42,11 +61,13 @@ impl FirewallService {
                 return Err(FirewallError::Unsupported);
             }
         }
-        let actions = match policy {
-            Some(policy) if gateway(policy) => {
-                vec![super::policy::FirewallActionKind::EnableIpv4Forwarding]
-            }
-            _ => Vec::new(),
+        let actions = if policy.is_some_and(|policy| {
+            policy.mode == NetworkPolicyMode::Gateway
+                && policy.ipv4_forwarding == Ipv4Forwarding::Required
+        }) {
+            vec![FirewallActionKind::EnableIpv4Forwarding]
+        } else {
+            Vec::new()
         };
         Ok(FirewallPlanSummary {
             wireguard_interface: wireguard_interface.clone(),
@@ -68,16 +89,15 @@ impl FirewallService {
     ) -> Result<FirewallApplyReceipt, FirewallError> {
         if let Some(policy) = policy {
             policy.validate(wireguard_interface)?;
+            if policy.mode == NetworkPolicyMode::RoutedLan {
+                return Err(FirewallError::Unsupported);
+            }
         }
         match policy {
-            None => self.teardown(wireguard_interface),
-            Some(policy) if policy.mode == NetworkPolicyMode::RoutedLan => {
-                Err(FirewallError::Unsupported)
-            }
-            Some(policy) if gateway(policy) => {
+            Some(policy) if policy.mode == NetworkPolicyMode::Gateway => {
                 self.apply_gateway(installation_id, wireguard_interface, policy)
             }
-            Some(_) => Ok(unchanged(wireguard_interface)),
+            _ => self.teardown(wireguard_interface),
         }
     }
 
@@ -87,85 +107,148 @@ impl FirewallService {
         interface: &InterfaceName,
         policy: &DesiredNetworkPolicy,
     ) -> Result<FirewallApplyReceipt, FirewallError> {
-        let prefix = ipv4_prefix(policy).ok_or(FirewallError::InvalidPolicy)?;
-        let _egress = egress(interface)?;
-        let owned = windows::owned_nat_name(installation_id);
-        let existing =
-            wg_basic_win32_sys::list_nats().map_err(|_| FirewallError::BackendFailure)?;
-        let observed: Vec<ObservedNat> = existing
+        let prior_receipt_bytes = std::fs::read(receipt_path()).ok();
+        let prior_receipt = prior_receipt_bytes
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<GatewayReceipt>(bytes).ok());
+        let owned_nat = windows::owned_nat_name(installation_id);
+        let masquerade = policy.nat == NatMode::Masquerade;
+        let prefix = if masquerade {
+            Some(ipv4_prefix(policy).ok_or(FirewallError::InvalidPolicy)?)
+        } else {
+            None
+        };
+        if masquerade {
+            let _egress = egress(interface)?;
+        }
+        let existing: Vec<ObservedNat> = wg_basic_win32_sys::list_nats()
+            .map_err(|_| FirewallError::BackendFailure)?
             .into_iter()
             .map(|nat| ObservedNat {
                 name: nat.name,
                 internal_prefix: nat.internal_prefix,
             })
             .collect();
-        let decision = windows::decide_nat(&observed, &owned, &prefix);
+        let decision = prefix
+            .as_deref()
+            .map(|prefix| windows::decide_nat(&existing, &owned_nat, prefix));
         // Refuse before touching forwarding: a foreign NetNAT means this
         // apply changes nothing.
-        if matches!(&decision, NatDecision::Refuse { .. }) {
+        if matches!(decision.as_ref(), Some(NatDecision::Refuse { .. })) {
             return Err(FirewallError::ForeignNetNat);
         }
-        let filter = listen_filter(installation_id, interface)?;
-        let previous = wg_basic_win32_sys::ipv4_forwarding_enabled()
+        let (new_filter, new_port) = listen_filter(installation_id, interface)?;
+        let live_forwarding = wg_basic_win32_sys::ipv4_forwarding_enabled()
             .map_err(|_| FirewallError::BackendFailure)?;
-        let record = match read_receipt() {
-            Some(receipt) => ForwardingRecord {
+        let forwarding = windows::plan_forwarding(
+            prior_receipt.as_ref().map(|receipt| ForwardingRecord {
                 previous_enabled: receipt.previous_enabled,
                 changed_by_us: receipt.changed_by_us,
-            },
-            None => windows::forwarding_on_apply(previous),
-        };
-        let mut forwarding_changed = false;
-        let mut created_nat = false;
-        let mut installed_filter = false;
+            }),
+            live_forwarding,
+            policy.ipv4_forwarding == Ipv4Forwarding::Required,
+        );
+        let prior_filter = prior_receipt
+            .as_ref()
+            .and_then(|receipt| receipt.filter_name.clone());
+        let prior_nat = prior_receipt
+            .as_ref()
+            .and_then(|receipt| receipt.nat_name.clone());
+        let mut changes = GatewayChanges::default();
         let outcome = (|| -> Result<(), FirewallError> {
-            if !previous {
-                wg_basic_win32_sys::set_ipv4_forwarding(true)
+            if let Some(value) = forwarding.set_to {
+                wg_basic_win32_sys::set_ipv4_forwarding(value)
                     .map_err(|_| FirewallError::BackendFailure)?;
-                forwarding_changed = true;
+                changes.forwarding_before = Some(live_forwarding);
             }
-            match &decision {
-                NatDecision::Create { name, prefix } => {
-                    wg_basic_win32_sys::create_nat(name, prefix)
-                        .map_err(|_| FirewallError::BackendFailure)?;
-                    created_nat = true;
+            if masquerade {
+                match decision.as_ref() {
+                    Some(NatDecision::Create { name, prefix }) => {
+                        wg_basic_win32_sys::create_nat(name, prefix)
+                            .map_err(|_| FirewallError::BackendFailure)?;
+                        changes.created_nat = Some(name.clone());
+                    }
+                    Some(NatDecision::Adopt { .. }) => {}
+                    Some(NatDecision::Replace {
+                        name,
+                        previous_prefix,
+                        prefix,
+                    }) => {
+                        wg_basic_win32_sys::delete_nat(name)
+                            .map_err(|_| FirewallError::BackendFailure)?;
+                        changes.replaced_nat = Some((name.clone(), previous_prefix.clone()));
+                        wg_basic_win32_sys::create_nat(name, prefix)
+                            .map_err(|_| FirewallError::BackendFailure)?;
+                    }
+                    Some(NatDecision::Refuse { .. }) => {
+                        return Err(FirewallError::ForeignNetNat);
+                    }
+                    None => {}
                 }
-                NatDecision::Adopt { .. } | NatDecision::Refuse { .. } => {}
+            } else {
+                let mut candidates = vec![owned_nat.clone()];
+                if let Some(recorded) = &prior_nat {
+                    if !candidates.contains(recorded) {
+                        candidates.push(recorded.clone());
+                    }
+                }
+                for candidate in candidates {
+                    let Some(observed) = existing.iter().find(|nat| nat.name == candidate) else {
+                        continue;
+                    };
+                    wg_basic_win32_sys::delete_nat(&candidate)
+                        .map_err(|_| FirewallError::BackendFailure)?;
+                    changes
+                        .deleted_nats
+                        .push((candidate, observed.internal_prefix.clone()));
+                }
             }
-            if let Some((name, port)) = &filter {
-                wg_basic_win32_sys::install_filter(name, *port)
-                    .map_err(|_| FirewallError::BackendFailure)?;
-                installed_filter = true;
+            match prior_filter.as_deref() {
+                Some(old) if old != new_filter.as_str() => {
+                    wg_basic_win32_sys::install_filter(&new_filter, new_port)
+                        .map_err(|_| FirewallError::BackendFailure)?;
+                    changes.installed_filter = Some(new_filter.clone());
+                    let old_port = parse_filter_port(old).unwrap_or(new_port);
+                    changes.removed_filter = Some((old.to_owned(), old_port));
+                    wg_basic_win32_sys::delete_filter(old)
+                        .map_err(|_| FirewallError::BackendFailure)?;
+                }
+                Some(_) => {
+                    changes.same_filter_attempted = true;
+                    wg_basic_win32_sys::install_filter(&new_filter, new_port)
+                        .map_err(|_| FirewallError::BackendFailure)?;
+                }
+                None => {
+                    wg_basic_win32_sys::install_filter(&new_filter, new_port)
+                        .map_err(|_| FirewallError::BackendFailure)?;
+                    changes.installed_filter = Some(new_filter.clone());
+                }
             }
             write_receipt(&GatewayReceipt {
-                nat_name: owned.clone(),
-                filter_name: filter.as_ref().map(|(name, _)| name.clone()),
-                previous_enabled: record.previous_enabled,
-                changed_by_us: record.changed_by_us,
+                nat_name: masquerade.then(|| owned_nat.clone()),
+                filter_name: Some(new_filter.clone()),
+                previous_enabled: forwarding.record.previous_enabled,
+                changed_by_us: forwarding.record.changed_by_us,
             })
         })();
         if let Err(error) = outcome {
-            if installed_filter {
-                if let Some((name, _)) = &filter {
-                    let _ = wg_basic_win32_sys::delete_filter(name);
-                }
-            }
-            if created_nat {
-                if let NatDecision::Create { name, .. } = &decision {
-                    let _ = wg_basic_win32_sys::delete_nat(name);
-                }
-            }
-            if forwarding_changed {
-                let _ = wg_basic_win32_sys::set_ipv4_forwarding(previous);
-            }
-            let _ = std::fs::remove_file(receipt_path());
+            rollback(
+                &changes,
+                prior_receipt_bytes.as_deref(),
+                &new_filter,
+                new_port,
+            );
             return Err(error);
         }
         Ok(FirewallApplyReceipt {
             wireguard_interface: interface.clone(),
             status: ApplyStatus::Applied,
-            actions: vec![super::policy::FirewallActionKind::EnableIpv4Forwarding],
-            forwarding_changed: forwarding_changed && record.changed_by_us,
+            actions: if policy.ipv4_forwarding == Ipv4Forwarding::Required {
+                vec![FirewallActionKind::EnableIpv4Forwarding]
+            } else {
+                Vec::new()
+            },
+            forwarding_changed: forwarding.set_to.is_some(),
             table_changed: false,
             failure: None,
             warnings: Vec::new(),
@@ -177,27 +260,38 @@ impl FirewallService {
             return Ok(unchanged(interface));
         };
         if let Some(filter) = &receipt.filter_name {
-            let _ = wg_basic_win32_sys::delete_filter(filter);
+            wg_basic_win32_sys::delete_filter(filter).map_err(|_| FirewallError::BackendFailure)?;
         }
-        let _ = wg_basic_win32_sys::delete_nat(&receipt.nat_name);
-        let live = wg_basic_win32_sys::ipv4_forwarding_enabled().unwrap_or(true);
-        let restore = windows::forwarding_restore(
-            ForwardingRecord {
-                previous_enabled: receipt.previous_enabled,
-                changed_by_us: receipt.changed_by_us,
-            },
-            live,
-        );
-        if let Some(value) = restore {
-            wg_basic_win32_sys::set_ipv4_forwarding(value)
+        if let Some(nat) = &receipt.nat_name {
+            wg_basic_win32_sys::delete_nat(nat).map_err(|_| FirewallError::BackendFailure)?;
+        }
+        let mut forwarding_changed = false;
+        if receipt.changed_by_us {
+            let live = wg_basic_win32_sys::ipv4_forwarding_enabled()
                 .map_err(|_| FirewallError::BackendFailure)?;
+            let restore = windows::forwarding_restore(
+                ForwardingRecord {
+                    previous_enabled: receipt.previous_enabled,
+                    changed_by_us: receipt.changed_by_us,
+                },
+                live,
+            );
+            if let Some(value) = restore {
+                wg_basic_win32_sys::set_ipv4_forwarding(value)
+                    .map_err(|_| FirewallError::BackendFailure)?;
+                forwarding_changed = true;
+            }
         }
-        let _ = std::fs::remove_file(receipt_path());
+        match std::fs::remove_file(receipt_path()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(FirewallError::BackendFailure),
+        }
         Ok(FirewallApplyReceipt {
             wireguard_interface: interface.clone(),
             status: ApplyStatus::Applied,
             actions: Vec::new(),
-            forwarding_changed: restore.is_some(),
+            forwarding_changed,
             table_changed: false,
             failure: None,
             warnings: Vec::new(),
@@ -205,10 +299,45 @@ impl FirewallService {
     }
 }
 
-fn gateway(policy: &DesiredNetworkPolicy) -> bool {
-    policy.mode == NetworkPolicyMode::Gateway
-        && policy.nat == NatMode::Masquerade
-        && policy.ipv4_forwarding == Ipv4Forwarding::Required
+/// Undoes the mutations this apply performed and restores the prior receipt.
+///
+/// Rollback is best effort: the original failure is what the caller reports.
+fn rollback(
+    changes: &GatewayChanges,
+    prior_receipt_bytes: Option<&[u8]>,
+    new_filter: &str,
+    new_filter_port: u16,
+) {
+    if let Some(installed) = &changes.installed_filter {
+        let _ = wg_basic_win32_sys::delete_filter(installed);
+    }
+    if let Some((old, old_port)) = &changes.removed_filter {
+        let _ = wg_basic_win32_sys::install_filter(old, *old_port);
+    }
+    if changes.same_filter_attempted {
+        let _ = wg_basic_win32_sys::install_filter(new_filter, new_filter_port);
+    }
+    if let Some((name, previous_prefix)) = &changes.replaced_nat {
+        let _ = wg_basic_win32_sys::delete_nat(name);
+        let _ = wg_basic_win32_sys::create_nat(name, previous_prefix);
+    } else if let Some(name) = &changes.created_nat {
+        let _ = wg_basic_win32_sys::delete_nat(name);
+    }
+    for (name, prefix) in changes.deleted_nats.iter().rev() {
+        let _ = wg_basic_win32_sys::create_nat(name, prefix);
+    }
+    if let Some(previous) = changes.forwarding_before {
+        let _ = wg_basic_win32_sys::set_ipv4_forwarding(previous);
+    }
+    let path = receipt_path();
+    match prior_receipt_bytes {
+        Some(bytes) => {
+            let _ = std::fs::write(&path, bytes);
+        }
+        None => {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 fn unchanged(interface: &InterfaceName) -> FirewallApplyReceipt {
@@ -258,9 +387,13 @@ fn listen_port(interface: &InterfaceName) -> Result<u16, FirewallError> {
 fn listen_filter(
     installation: InstallationId,
     interface: &InterfaceName,
-) -> Result<Option<(String, u16)>, FirewallError> {
+) -> Result<(String, u16), FirewallError> {
     let port = listen_port(interface)?;
-    Ok(Some((format!("wg-basic-{installation}-udp-{port}"), port)))
+    Ok((format!("wg-basic-{installation}-udp-{port}"), port))
+}
+
+fn parse_filter_port(name: &str) -> Option<u16> {
+    name.rsplit_once("-udp-")?.1.parse().ok()
 }
 
 fn receipt_path() -> std::path::PathBuf {
@@ -285,4 +418,36 @@ fn write_receipt(receipt: &GatewayReceipt) -> Result<(), FirewallError> {
     wg_basic_win32_sys::restrict_to_current_user(&path)
         .map_err(|_| FirewallError::BackendFailure)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receipt_accepts_legacy_nat_name_and_missing_filter() {
+        let legacy: GatewayReceipt = serde_json::from_str(
+            r#"{"nat_name":"wg-basic-abc","filter_name":null,"previous_enabled":false,"changed_by_us":true}"#,
+        )
+        .expect("legacy receipt");
+        assert_eq!(legacy.nat_name.as_deref(), Some("wg-basic-abc"));
+        assert_eq!(legacy.filter_name, None);
+        assert!(!legacy.previous_enabled);
+        assert!(legacy.changed_by_us);
+
+        let current: GatewayReceipt = serde_json::from_str(
+            r#"{"nat_name":null,"previous_enabled":true,"changed_by_us":false}"#,
+        )
+        .expect("current receipt");
+        assert_eq!(current.nat_name, None);
+        assert_eq!(current.filter_name, None);
+        assert!(current.previous_enabled);
+    }
+
+    #[test]
+    fn filter_port_is_parsed_from_the_recorded_name() {
+        assert_eq!(parse_filter_port("wg-basic-abc-udp-51820"), Some(51820));
+        assert_eq!(parse_filter_port("wg-basic-abc"), None);
+        assert_eq!(parse_filter_port("wg-basic-abc-udp-"), None);
+    }
 }

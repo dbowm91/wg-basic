@@ -14,10 +14,18 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::ptr;
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+    SetupDiCallClassInstaller, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
+    SetupDiGetClassDevsW, SetupDiGetDevicePropertyW, SetupDiSetClassInstallParamsW, DIF_REMOVE,
+    DIGCF_PRESENT, DI_REMOVEDEVICE_GLOBAL, GUID_DEVCLASS_NET, SP_CLASSINSTALL_HEADER,
+    SP_DEVINFO_DATA, SP_REMOVEDEVICE_PARAMS,
+};
+use windows_sys::Win32::Devices::Properties::{DEVPROPKEY, DEVPROP_TYPE_STRING};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_MORE_DATA, ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, FALSE, HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_NOT_FOUND, ERROR_NO_MORE_ITEMS,
+    ERROR_OBJECT_ALREADY_EXISTS, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, FALSE, HANDLE,
+    INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     CreateIpForwardEntry2, CreateUnicastIpAddressEntry, DeleteIpForwardEntry2,
@@ -76,6 +84,12 @@ const NERR_USER_NOT_FOUND: u32 = 2221;
 const UF_SCRIPT: u32 = 0x0001;
 const UF_NORMAL_ACCOUNT: u32 = 0x0200;
 const UF_DONT_EXPIRE_PASSWD: u32 = 0x10000;
+
+/// `DEVPKEY_WireGuard_Name` from wireguard-nt's adapter device interface.
+const DEVPKEY_WIREGUARD_NAME: DEVPROPKEY = DEVPROPKEY {
+    fmtid: windows_sys::core::GUID::from_u128(0x65726957_7547_7261_644e_616d654b6579),
+    pid: 3,
+};
 
 #[derive(Clone, Debug)]
 pub struct SysError {
@@ -323,10 +337,11 @@ pub fn accept_pipe(pipe: &PipeHandle) -> Result<AcceptedRaw, SysError> {
                 // A client raced the connect. Fall through.
             } else if code == error_io_pending() {
                 let wait = windows_sys::Win32::System::Threading::WaitForSingleObject(event, 200);
-                if wait == WAIT_TIMEOUT {
+                if wait != WAIT_OBJECT_0 {
                     // The stack OVERLAPPED outlives this call: cancel the
                     // pending connect and wait for its completion before the
-                    // event and overlapped value go out of scope.
+                    // event and overlapped value go out of scope. This applies
+                    // to every non-signaled wait result, not only a timeout.
                     let _ = windows_sys::Win32::System::IO::CancelIoEx(pipe.handle, &overlapped);
                     let mut transferred = 0u32;
                     let _ = windows_sys::Win32::System::IO::GetOverlappedResult(
@@ -336,10 +351,9 @@ pub fn accept_pipe(pipe: &PipeHandle) -> Result<AcceptedRaw, SysError> {
                         TRUE,
                     );
                     CloseHandle(event);
-                    return Err(SysError::os("accept timeout", WAIT_TIMEOUT));
-                }
-                if wait != WAIT_OBJECT_0 {
-                    CloseHandle(event);
+                    if wait == WAIT_TIMEOUT {
+                        return Err(SysError::os("accept timeout", WAIT_TIMEOUT));
+                    }
                     return Err(SysError::os("WaitForSingleObject", wait));
                 }
             } else {
@@ -875,6 +889,109 @@ pub fn open_adapter(name: &str) -> Result<(AdapterHandle, u64, [u8; 16]), SysErr
 pub fn close_adapter(handle: AdapterHandle) {
     if let Ok(api) = api() {
         unsafe { (api.close)(handle) }
+    }
+}
+
+/// Removes one adapter instance through SetupAPI.
+///
+/// This replicates wireguard-nt's `AdapterRemoveInstance`: closing a handle
+/// from `WireGuardOpenAdapter` does not remove an adopted adapter, so the
+/// device instance is enumerated under the WireGuard device enumerator and
+/// removed with `DIF_REMOVE`. An absent adapter is success.
+pub fn remove_adapter(name: &str) -> Result<(), SysError> {
+    let enumerator = wide("SWD\\WireGuard");
+    unsafe {
+        let devices = SetupDiGetClassDevsW(
+            &GUID_DEVCLASS_NET,
+            enumerator.as_ptr(),
+            ptr::null_mut(),
+            DIGCF_PRESENT,
+        );
+        // `HDEVINFO` is an `isize` in windows-sys, and SetupDiGetClassDevsW
+        // reports failure with INVALID_HANDLE_VALUE, which is `-1`.
+        if devices == 0 || devices == -1 {
+            return Err(SysError::last("SetupDiGetClassDevsW"));
+        }
+        let outcome = (|| -> Result<(), SysError> {
+            let mut index = 0u32;
+            loop {
+                let mut info = std::mem::zeroed::<SP_DEVINFO_DATA>();
+                info.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+                if SetupDiEnumDeviceInfo(devices, index, &mut info) == FALSE {
+                    let code = GetLastError();
+                    if code == ERROR_NO_MORE_ITEMS {
+                        return Err(SysError::os("adapter not found", ERROR_NOT_FOUND));
+                    }
+                    return Err(SysError::os("SetupDiEnumDeviceInfo", code));
+                }
+                index += 1;
+
+                let mut property_type = 0u32;
+                let mut buffer = [0u16; 128];
+                let mut required = 0u32;
+                let read = SetupDiGetDevicePropertyW(
+                    devices,
+                    &info,
+                    &DEVPKEY_WIREGUARD_NAME,
+                    &mut property_type,
+                    buffer.as_mut_ptr().cast::<u8>(),
+                    std::mem::size_of_val(&buffer) as u32,
+                    &mut required,
+                    0,
+                );
+                if read == FALSE {
+                    let code = GetLastError();
+                    if code == ERROR_NOT_FOUND || code == ERROR_INSUFFICIENT_BUFFER {
+                        // No name property, or a name too long to be ours
+                        // (adapter names are bounded to 40 ASCII characters).
+                        continue;
+                    }
+                    return Err(SysError::os("SetupDiGetDevicePropertyW", code));
+                }
+                if property_type != DEVPROP_TYPE_STRING {
+                    continue;
+                }
+                let length = buffer
+                    .iter()
+                    .position(|unit| *unit == 0)
+                    .unwrap_or(buffer.len());
+                let observed = String::from_utf16_lossy(&buffer[..length]);
+                if !observed.eq_ignore_ascii_case(name) {
+                    continue;
+                }
+
+                let params = SP_REMOVEDEVICE_PARAMS {
+                    ClassInstallHeader: SP_CLASSINSTALL_HEADER {
+                        cbSize: std::mem::size_of::<SP_CLASSINSTALL_HEADER>() as u32,
+                        InstallFunction: DIF_REMOVE,
+                    },
+                    Scope: DI_REMOVEDEVICE_GLOBAL,
+                    HwProfile: 0,
+                };
+                if SetupDiSetClassInstallParamsW(
+                    devices,
+                    &info,
+                    &params.ClassInstallHeader,
+                    std::mem::size_of::<SP_REMOVEDEVICE_PARAMS>() as u32,
+                ) == FALSE
+                {
+                    return Err(SysError::last("SetupDiSetClassInstallParamsW"));
+                }
+                if SetupDiCallClassInstaller(DIF_REMOVE, devices, &info) == FALSE {
+                    let code = GetLastError();
+                    if code == ERROR_NOT_FOUND {
+                        return Err(SysError::os("adapter not found", ERROR_NOT_FOUND));
+                    }
+                    return Err(SysError::os("SetupDiCallClassInstaller", code));
+                }
+                return Ok(());
+            }
+        })();
+        SetupDiDestroyDeviceInfoList(devices);
+        match outcome {
+            Err(error) if error.code == Some(ERROR_NOT_FOUND) => Ok(()),
+            other => other,
+        }
     }
 }
 
@@ -1520,17 +1637,22 @@ pub fn service_exists(name: &str) -> Result<bool, SysError> {
 }
 
 pub fn delete_service(name: &str) -> Result<(), SysError> {
-    let _ = stop_service(name);
-    with_service(name, |service| unsafe {
+    stop_service(name)?;
+    let result = with_service(name, |service| unsafe {
         if DeleteService(service) == FALSE {
-            let code = GetLastError();
-            if code == 1060 || code == ERROR_FILE_NOT_FOUND {
-                return Ok(());
-            }
-            return Err(SysError::os("DeleteService", code));
+            return Err(SysError::last("DeleteService"));
         }
         Ok(())
-    })
+    });
+    match result {
+        Err(error) if service_missing(&error) => Ok(()),
+        other => other,
+    }
+}
+
+/// Whether an SCM error means the service does not exist.
+fn service_missing(error: &SysError) -> bool {
+    error.code == Some(1060) || error.code == Some(ERROR_FILE_NOT_FOUND)
 }
 
 pub fn start_service(name: &str) -> Result<(), SysError> {
@@ -1573,18 +1695,32 @@ fn ensure_running(name: &str) -> Result<(), SysError> {
 }
 
 pub fn stop_service(name: &str) -> Result<(), SysError> {
-    with_service(name, |service| unsafe {
+    let result = with_service(name, |service| unsafe {
         let mut status = std::mem::zeroed::<SERVICE_STATUS>();
         if ControlService(service, SERVICE_CONTROL_STOP, &mut status) == FALSE {
             let code = GetLastError();
+            // ERROR_SERVICE_NOT_ACTIVE
             if code == 1062 {
                 return Ok(());
             }
             return Err(SysError::os("ControlService", code));
         }
-        let _ = status.dwCurrentState == SERVICE_STOPPED;
-        Ok(())
-    })
+        for _ in 0..50 {
+            let mut observed = std::mem::zeroed::<SERVICE_STATUS>();
+            if QueryServiceStatus(service, &mut observed) == FALSE {
+                return Err(SysError::last("QueryServiceStatus"));
+            }
+            if observed.dwCurrentState == SERVICE_STOPPED {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Err(SysError::os("service stop", WAIT_TIMEOUT))
+    });
+    match result {
+        Err(error) if service_missing(&error) => Ok(()),
+        other => other,
+    }
 }
 
 fn with_service<T>(
@@ -2131,6 +2267,7 @@ mod nat {
 
     pub fn install_filter(name: &str, listen_port: u16) -> Result<(), SysError> {
         let connection = connect()?;
+        delete_filter_on(&connection, name)?;
         let _out: MethodOutput = connection
             .exec_class_method::<MSFT_NetFirewallRule, _, _>(
                 "Create",
@@ -2148,10 +2285,30 @@ mod nat {
 
     pub fn delete_filter(name: &str) -> Result<(), SysError> {
         let connection = connect()?;
-        let path = format!("MSFT_NetFirewallRule.DisplayName=\"{name}\"");
-        let _out: MethodOutput = connection
-            .exec_instance_method::<MSFT_NetFirewallRule, _, _>("Delete_", &path, ())
-            .map_err(|error| explain("MSFT_NetFirewallRule delete", error))?;
+        delete_filter_on(&connection, name)
+    }
+
+    /// Deletes every rule with this display name. Absent rules are success so
+    /// teardown and replacement are idempotent.
+    fn delete_filter_on(connection: &WMIConnection, name: &str) -> Result<(), SysError> {
+        let query = format!("SELECT __PATH FROM MSFT_NetFirewallRule WHERE DisplayName = '{name}'");
+        let rows: Vec<FilterPath> = connection
+            .raw_query(&query)
+            .map_err(|error| explain("MSFT_NetFirewallRule query", error))?;
+        for row in rows {
+            let path = windows::core::BSTR::from(row.path.as_str());
+            unsafe {
+                connection
+                    .svc
+                    .DeleteInstance(
+                        &path,
+                        windows::Win32::System::Wmi::WBEM_FLAG_RETURN_WBEM_COMPLETE,
+                        None,
+                        None,
+                    )
+                    .map_err(|error| hresult("MSFT_NetFirewallRule.DeleteInstance", error))?;
+            }
+        }
         Ok(())
     }
 
@@ -2179,6 +2336,12 @@ mod nat {
 
     #[derive(Deserialize)]
     struct NatPath {
+        #[serde(rename = "__PATH")]
+        path: String,
+    }
+
+    #[derive(Deserialize)]
+    struct FilterPath {
         #[serde(rename = "__PATH")]
         path: String,
     }

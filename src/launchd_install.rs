@@ -48,11 +48,14 @@ impl LaunchctlOperation {
     }
 }
 
-/// Runs one launchctl operation against one of this product's services.
+/// Spawns one launchctl operation and returns its raw output.
 ///
-/// The verb and the target are closed sets. There is no shell, no `PATH`
-/// lookup, and no way to address a foreign job.
-pub fn run(operation: LaunchctlOperation, role: ServiceRole) -> Result<String, InstallError> {
+/// Only a failure to spawn is an I/O error; a non-zero exit is meaningful to
+/// the caller and is classified separately.
+fn run_raw(
+    operation: LaunchctlOperation,
+    role: ServiceRole,
+) -> Result<std::process::Output, InstallError> {
     let arguments: Vec<String> = match operation {
         LaunchctlOperation::Bootstrap => vec![
             operation.verb().to_owned(),
@@ -64,19 +67,44 @@ pub fn run(operation: LaunchctlOperation, role: ServiceRole) -> Result<String, I
             format!("system/{}", role.label()),
         ],
     };
-    let output = Command::new(LAUNCHCTL_PATH)
+    Command::new(LAUNCHCTL_PATH)
         .args(&arguments)
         .output()
-        .map_err(|_| InstallError::Io)?;
+        .map_err(|_| InstallError::Io)
+}
+
+/// Runs one launchctl operation against one of this product's services.
+///
+/// The verb and the target are closed sets. There is no shell, no `PATH`
+/// lookup, and no way to address a foreign job.
+pub fn run(operation: LaunchctlOperation, role: ServiceRole) -> Result<String, InstallError> {
+    let output = run_raw(operation, role)?;
     if !output.status.success() {
         return Err(InstallError::LaunchctlFailed);
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Classifies a `launchctl print` exit status.
+///
+/// Exit 0 means the service is registered; exit 113 is launchctl's "could not
+/// find service" and means it is not. Any other status, or death by signal, is
+/// an unreadable probe and must not be mistaken for absence.
+fn classify_print_status(code: Option<i32>) -> Result<bool, InstallError> {
+    match code {
+        Some(0) => Ok(true),
+        Some(113) => Ok(false),
+        Some(_) | None => Err(InstallError::LaunchctlFailed),
+    }
+}
+
 /// Whether a service is currently registered in the system domain.
-pub fn is_registered(role: ServiceRole) -> bool {
-    run(LaunchctlOperation::Print, role).is_ok()
+///
+/// A probe failure is an error rather than "not registered", so uninstall
+/// cannot skip a bootout after a transient launchctl failure.
+pub fn is_registered(role: ServiceRole) -> Result<bool, InstallError> {
+    let output = run_raw(LaunchctlOperation::Print, role)?;
+    classify_print_status(output.status.code())
 }
 
 /// The host's own Darwin target triple.
@@ -131,7 +159,14 @@ pub fn install(root: &Path, binary: &Path, helper: &Path) -> Result<InstalledSta
         let _ = run(LaunchctlOperation::Bootout, ServiceRole::Netd);
         return Err(error);
     }
-    wait_for_socket(root, &identity)?;
+    if let Err(error) = wait_for_socket(root, &identity) {
+        // Transactional: the socket never appeared, so neither registration is
+        // allowed to outlive the failed install. Roll back in reverse order and
+        // preserve the original failure.
+        let _ = run(LaunchctlOperation::Bootout, ServiceRole::Serve);
+        let _ = run(LaunchctlOperation::Bootout, ServiceRole::Netd);
+        return Err(error);
+    }
     Ok(launchd::installed_status(root))
 }
 
@@ -169,9 +204,9 @@ pub fn uninstall(root: &Path) -> Result<(), InstallError> {
     // Stop the management daemon before the privileged one, and prove each
     // registration actually disappeared before removing any owned file.
     for role in [ServiceRole::Serve, ServiceRole::Netd] {
-        if is_registered(role) {
+        if is_registered(role)? {
             run(LaunchctlOperation::Bootout, role)?;
-            if is_registered(role) {
+            if is_registered(role)? {
                 return Err(InstallError::StillRegistered);
             }
         }
@@ -191,15 +226,34 @@ pub struct DarwinSystemStatus {
     pub serve_registered: bool,
 }
 
-pub fn status(root: &Path) -> DarwinSystemStatus {
-    DarwinSystemStatus {
+pub fn status(root: &Path) -> Result<DarwinSystemStatus, InstallError> {
+    Ok(DarwinSystemStatus {
         layout: launchd::installed_status(root),
-        netd_registered: is_registered(ServiceRole::Netd),
-        serve_registered: is_registered(ServiceRole::Serve),
-    }
+        netd_registered: is_registered(ServiceRole::Netd)?,
+        serve_registered: is_registered(ServiceRole::Serve)?,
+    })
 }
 
 /// The runtime directory the privileged daemon owns.
 pub fn runtime_directory() -> &'static str {
     RUNTIME_DIR
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn print_status_distinguishes_registered_absent_and_failed() {
+        assert_eq!(classify_print_status(Some(0)), Ok(true));
+        assert_eq!(classify_print_status(Some(113)), Ok(false));
+        assert_eq!(
+            classify_print_status(Some(1)),
+            Err(InstallError::LaunchctlFailed)
+        );
+        assert_eq!(
+            classify_print_status(None),
+            Err(InstallError::LaunchctlFailed)
+        );
+    }
 }

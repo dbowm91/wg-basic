@@ -185,10 +185,13 @@ impl DarwinNetworkBackend {
     /// Stops supervising the helper of one logical interface.
     ///
     /// Dropping the child kills it when it is still running.
-    fn stop_supervised(&self, interface: &str) {
-        if let Ok(mut helpers) = self.supervision.helpers.lock() {
-            helpers.remove(interface);
-        }
+    fn stop_supervised(&self, interface: &str) -> Result<bool, ReconcileError> {
+        let mut helpers = self
+            .supervision
+            .helpers
+            .lock()
+            .map_err(|_| ReconcileError::BackendFailure)?;
+        Ok(helpers.remove(interface).is_some())
     }
 
     /// Starts the helper monitor, once.
@@ -261,7 +264,7 @@ impl DarwinNetworkBackend {
         let Some(desired) = self.retained_desired(interface) else {
             // Nothing was retained for this interface, so there is no desired
             // state to restore: the helper is simply forgotten.
-            self.stop_supervised(interface);
+            let _ = self.stop_supervised(interface);
             return;
         };
         crate::operational::emit(
@@ -276,7 +279,7 @@ impl DarwinNetworkBackend {
         );
         // The helper is gone, so it is no longer supervised. The stale claim
         // is dropped by the create path, which re-proves it before refusing.
-        self.stop_supervised(interface);
+        let _ = self.stop_supervised(interface);
         for attempt in 1..=HELPER_RECOVERY_ATTEMPTS {
             match self.apply_desired(&desired) {
                 // The receipt carries the outcome, not just the absence of an
@@ -391,7 +394,11 @@ impl DarwinNetworkBackend {
             .count()
             > 1;
 
-        let wireguard = self.wireguard.observe_device(interface).ok();
+        let wireguard = Some(
+            self.wireguard
+                .observe_device(interface)
+                .map_err(|_| ReconcileError::BackendFailure)?,
+        );
 
         Ok(ObservedManagedInterface {
             interface: interface.clone(),
@@ -481,7 +488,7 @@ impl DarwinNetworkBackend {
         // A helper that is still supervised for this interface is stopped
         // first: the tunnel it backed is gone, and a second helper would
         // leak the first one.
-        self.stop_supervised(interface.as_str());
+        self.stop_supervised(interface.as_str())?;
         let tunnel = spawn_managed_tunnel(helper).map_err(|_| ReconcileError::BackendFailure)?;
         let utun_name = tunnel.utun.clone();
         let runtime = ManagedRuntime {
@@ -531,7 +538,10 @@ impl DarwinNetworkBackend {
             // nor dropped: the reconcile refuses and retries rather than
             // destroying a proof it could not read.
             OwnerClaim::Unreadable => Err(ReconcileError::BackendFailure),
-            OwnerClaim::Stale(runtime) => {
+            OwnerClaim::Stale {
+                runtime,
+                device_present,
+            } => {
                 let stale = runtime
                     .interface_name()
                     .ok_or(ReconcileError::BackendFailure)?;
@@ -539,9 +549,20 @@ impl DarwinNetworkBackend {
                 // the supervised helper first and drop the receipt only after
                 // the device is observed gone: removing the receipt while the
                 // device still exists would lose the only proof that it is
-                // ours.
-                self.stop_supervised(stale.as_str());
-                self.wait_for_teardown(registry, &stale, &runtime.utun_name)
+                // ours. A present device with no supervised helper (for example
+                // after netd restarted) can never disappear on its own, so
+                // waiting for teardown would block reconciliation; drop the
+                // unproven receipt and forget the runtime instead.
+                let stopped = self.stop_supervised(stale.as_str())?;
+                if device_present && stopped {
+                    self.wait_for_teardown(registry, &stale, &runtime.utun_name)
+                } else {
+                    registry
+                        .remove(&stale)
+                        .map_err(|_| ReconcileError::BackendFailure)?;
+                    self.forget(stale.as_str());
+                    Ok(())
+                }
             }
         }
     }
@@ -590,7 +611,7 @@ impl DarwinNetworkBackend {
             self.forget(interface.as_str());
             return Ok(());
         }
-        self.stop_supervised(interface.as_str());
+        self.stop_supervised(interface.as_str())?;
         self.wait_for_teardown(registry, interface, &runtime.utun_name)
     }
 

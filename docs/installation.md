@@ -82,7 +82,7 @@ following a moving `latest` URL when you care about reproducibility.
 
 ```bash
 VERSION=0.1.0
-curl --proto '=https' --tlsv1.2 -fsSL \
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
   "https://github.com/dbowm91/wg-basic/releases/download/v${VERSION}/install.sh" \
   -o /tmp/wg-basic-install.sh
 # review /tmp/wg-basic-install.sh, then:

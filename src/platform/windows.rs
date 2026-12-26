@@ -177,6 +177,13 @@ pub enum NatDecision {
     Create { name: String, prefix: String },
     /// The only NAT is the one this installation recorded, with the same prefix.
     Adopt { name: String },
+    /// The only NAT is the one this installation owns, with a stale prefix.
+    /// Replacing it is a delete followed by a create of the same name.
+    Replace {
+        name: String,
+        previous_prefix: String,
+        prefix: String,
+    },
     /// A NAT this installation does not own is present. Create nothing.
     Refuse { reason: &'static str },
 }
@@ -188,11 +195,17 @@ pub fn decide_nat(existing: &[ObservedNat], owned_name: &str, tunnel_prefix: &st
             name: owned_name.to_owned(),
             prefix: tunnel_prefix.to_owned(),
         },
-        [only] if only.name == owned_name && only.internal_prefix == tunnel_prefix => {
-            NatDecision::Adopt {
-                name: owned_name.to_owned(),
-            }
-        }
+        [only] if only.name != owned_name => NatDecision::Refuse {
+            reason: "a NetNAT this installation does not own is already present",
+        },
+        [only] if only.internal_prefix == tunnel_prefix => NatDecision::Adopt {
+            name: owned_name.to_owned(),
+        },
+        [only] => NatDecision::Replace {
+            name: owned_name.to_owned(),
+            previous_prefix: only.internal_prefix.clone(),
+            prefix: tunnel_prefix.to_owned(),
+        },
         _ => NatDecision::Refuse {
             reason: "a NetNAT this installation does not own is already present",
         },
@@ -223,6 +236,58 @@ pub fn forwarding_restore(record: ForwardingRecord, live_enabled: bool) -> Optio
         Some(record.previous_enabled)
     } else {
         None
+    }
+}
+
+/// One apply's forwarding decision: what to record and what to write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForwardingPlan {
+    pub record: ForwardingRecord,
+    pub set_to: Option<bool>,
+}
+
+/// Decides whether gateway apply writes the IPv4 forwarding toggle.
+///
+/// A required toggle that is already on is left alone and never claimed. A
+/// toggle that is no longer required is restored only when this installation
+/// turned it on and the live value is still the one it set; otherwise the live
+/// value becomes the new baseline.
+pub fn plan_forwarding(
+    record: Option<ForwardingRecord>,
+    live_enabled: bool,
+    required: bool,
+) -> ForwardingPlan {
+    if required {
+        let record = match record {
+            Some(record) => ForwardingRecord {
+                previous_enabled: record.previous_enabled,
+                changed_by_us: record.changed_by_us || !live_enabled,
+            },
+            None => forwarding_on_apply(live_enabled),
+        };
+        ForwardingPlan {
+            record,
+            set_to: (!live_enabled).then_some(true),
+        }
+    } else {
+        let owned = record.filter(|record| record.changed_by_us);
+        let restore = owned
+            .and_then(|record| forwarding_restore(record, live_enabled))
+            .filter(|value| *value != live_enabled);
+        let previous_enabled = if live_enabled {
+            owned
+                .map(|record| record.previous_enabled)
+                .unwrap_or(live_enabled)
+        } else {
+            live_enabled
+        };
+        ForwardingPlan {
+            record: ForwardingRecord {
+                previous_enabled,
+                changed_by_us: false,
+            },
+            set_to: restore,
+        }
     }
 }
 
@@ -370,6 +435,102 @@ mod tests {
         assert!(turned_on.changed_by_us);
         assert_eq!(forwarding_restore(turned_on, true), Some(false));
         assert_eq!(forwarding_restore(turned_on, false), None);
+    }
+
+    #[test]
+    fn a_stale_owned_nat_is_replaced_rather_than_refused() {
+        let owned = "wg-basic-1";
+        assert_eq!(
+            decide_nat(
+                &[ObservedNat {
+                    name: owned.into(),
+                    internal_prefix: "10.9.0.0/24".into(),
+                }],
+                owned,
+                "10.8.0.0/24",
+            ),
+            NatDecision::Replace {
+                name: owned.into(),
+                previous_prefix: "10.9.0.0/24".into(),
+                prefix: "10.8.0.0/24".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn forwarding_plan_keeps_ownership_and_never_writes_a_no_op() {
+        let turned_on = plan_forwarding(None, false, true);
+        assert_eq!(
+            turned_on.record,
+            ForwardingRecord {
+                previous_enabled: false,
+                changed_by_us: true,
+            }
+        );
+        assert_eq!(turned_on.set_to, Some(true));
+
+        let already_on = plan_forwarding(None, true, true);
+        assert_eq!(
+            already_on.record,
+            ForwardingRecord {
+                previous_enabled: true,
+                changed_by_us: false,
+            }
+        );
+        assert_eq!(already_on.set_to, None);
+
+        let owned = ForwardingRecord {
+            previous_enabled: false,
+            changed_by_us: true,
+        };
+        let repeated = plan_forwarding(Some(owned), true, true);
+        assert_eq!(repeated.record, owned);
+        assert_eq!(repeated.set_to, None);
+        let retoggled = plan_forwarding(Some(owned), false, true);
+        assert_eq!(retoggled.record, owned);
+        assert_eq!(retoggled.set_to, Some(true));
+
+        let restored = plan_forwarding(Some(owned), true, false);
+        assert_eq!(
+            restored.record,
+            ForwardingRecord {
+                previous_enabled: false,
+                changed_by_us: false,
+            }
+        );
+        assert_eq!(restored.set_to, Some(false));
+        let drifted = plan_forwarding(Some(owned), false, false);
+        assert_eq!(
+            drifted.record,
+            ForwardingRecord {
+                previous_enabled: false,
+                changed_by_us: false,
+            }
+        );
+        assert_eq!(drifted.set_to, None);
+
+        let fresh = plan_forwarding(None, true, false);
+        assert_eq!(
+            fresh.record,
+            ForwardingRecord {
+                previous_enabled: true,
+                changed_by_us: false,
+            }
+        );
+        assert_eq!(fresh.set_to, None);
+        let unowned = ForwardingRecord {
+            previous_enabled: false,
+            changed_by_us: false,
+        };
+        let kept = plan_forwarding(Some(unowned), true, false);
+        assert_eq!(
+            kept.record,
+            ForwardingRecord {
+                previous_enabled: true,
+                changed_by_us: false,
+            }
+        );
+        assert_eq!(kept.set_to, None);
     }
 
     #[test]

@@ -2,8 +2,9 @@
 //!
 //! A handle from `WireGuardCreateAdapter` is retained for the life of the
 //! adapter. Closing that handle removes the adapter. A handle from
-//! `WireGuardOpenAdapter` does not, so a foreign adapter can be inspected and
-//! released without deleting it.
+//! `WireGuardOpenAdapter` does not, so an adopted adapter is removed explicitly
+//! through SetupAPI, while a foreign adapter can be inspected and released
+//! without deleting it.
 
 use super::{
     ApplyDisposition, DesiredWireGuardPeer, FieldUpdate, ObservedWireGuardDevice,
@@ -140,8 +141,29 @@ pub fn delete_adapter(interface: &InterfaceName) -> Result<(), WireGuardValidati
             Ok(())
         }
         Some(held) => {
-            guard.insert(interface.as_str().to_owned(), held);
-            Err(WireGuardValidationError::InterfaceUnavailable)
+            // An adopted handle does not remove the device when closed, so
+            // remove the device instance explicitly after releasing the handle.
+            drop(held);
+            match wg_basic_win32_sys::remove_adapter(interface.as_str()) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(receipt_path(interface));
+                    Ok(())
+                }
+                Err(_) => {
+                    // The adapter may still exist, so keep a held handle that
+                    // later mutations and a retry can use.
+                    if let Ok(adopted) = wg_basic_win32_sys::Adapter::open(interface.as_str()) {
+                        guard.insert(
+                            interface.as_str().to_owned(),
+                            Held {
+                                adapter: adopted,
+                                created_here: false,
+                            },
+                        );
+                    }
+                    Err(WireGuardValidationError::BackendFailure)
+                }
+            }
         }
         None => Err(WireGuardValidationError::InterfaceUnavailable),
     }
