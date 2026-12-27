@@ -15,7 +15,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiCallClassInstaller, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
@@ -25,7 +25,7 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows_sys::Win32::Devices::Properties::{DEVPROPKEY, DEVPROP_TYPE_STRING};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE,
     ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
     ERROR_MORE_DATA, ERROR_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_OBJECT_ALREADY_EXISTS,
     ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SEM_TIMEOUT, ERROR_SERVICE_ALREADY_RUNNING,
@@ -33,14 +33,15 @@ use windows_sys::Win32::Foundation::{
     TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    CreateIpForwardEntry2, CreateUnicastIpAddressEntry, DeleteIpForwardEntry2,
-    DeleteUnicastIpAddressEntry, FreeMibTable, GetIpForwardTable2, GetUnicastIpAddressTable,
-    InitializeIpForwardEntry, InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2,
-    MIB_UNICASTIPADDRESS_ROW,
+    ConvertInterfaceLuidToIndex, CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
+    DeleteIpForwardEntry2, DeleteUnicastIpAddressEntry, FreeMibTable, GetIpForwardTable2,
+    GetUnicastIpAddressTable, InitializeIpForwardEntry, InitializeUnicastIpAddressEntry,
+    MIB_IPFORWARD_ROW2, MIB_UNICASTIPADDRESS_ROW,
 };
 use windows_sys::Win32::NetworkManagement::NetManagement::{
-    NetApiBufferFree, NetUserAdd, NetUserDel, NetUserGetLocalGroups, LG_INCLUDE_INDIRECT,
-    LOCALGROUP_USERS_INFO_0, USER_INFO_1, USER_PRIV_USER,
+    NetApiBufferFree, NetUserAdd, NetUserDel, NetUserGetLocalGroups, NetUserSetInfo,
+    LG_INCLUDE_INDIRECT, LOCALGROUP_USERS_INFO_0, USER_INFO_1, USER_INFO_1003, USER_INFO_1008,
+    USER_PRIV_USER,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
 use windows_sys::Win32::Security::Authorization::{
@@ -63,7 +64,8 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    PeekNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_WAIT,
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
@@ -336,7 +338,29 @@ pub fn close_pipe(pipe: &mut PipeHandle) {
     }
 }
 
-pub fn accept_pipe(pipe: &PipeHandle) -> Result<AcceptedRaw, SysError> {
+pub fn peek_pipe(pipe: &File) -> Result<Option<u32>, SysError> {
+    unsafe {
+        let mut available = 0u32;
+        if PeekNamedPipe(
+            pipe.as_raw_handle() as HANDLE,
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            &mut available,
+            ptr::null_mut(),
+        ) == FALSE
+        {
+            let code = GetLastError();
+            if code == ERROR_BROKEN_PIPE {
+                return Ok(None);
+            }
+            return Err(SysError::os("PeekNamedPipe", code));
+        }
+        Ok(Some(available))
+    }
+}
+
+pub fn accept_pipe(pipe: &PipeHandle) -> Result<Option<AcceptedRaw>, SysError> {
     unsafe {
         let mut overlapped = std::mem::zeroed::<OVERLAPPED>();
         let event = windows_sys::Win32::System::Threading::CreateEventW(
@@ -381,32 +405,45 @@ pub fn accept_pipe(pipe: &PipeHandle) -> Result<AcceptedRaw, SysError> {
             }
         }
         CloseHandle(event);
-        let mut pid = 0u32;
-        if GetNamedPipeClientProcessId(pipe.handle, &mut pid) == FALSE {
-            return Err(SysError::last("GetNamedPipeClientProcessId"));
-        }
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if process.is_null() {
-            return Err(SysError::last("OpenProcess"));
-        }
-        let mut token = INVALID_HANDLE_VALUE;
-        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == FALSE {
+        // Once a peer is connected, an identity failure belongs to this
+        // connection, not the listener. Disconnect so the pipe instance stays
+        // reusable and let the caller reject and continue.
+        let identity = (|| -> Result<(String, bool, File), SysError> {
+            let mut pid = 0u32;
+            if GetNamedPipeClientProcessId(pipe.handle, &mut pid) == FALSE {
+                return Err(SysError::last("GetNamedPipeClientProcessId"));
+            }
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if process.is_null() {
+                return Err(SysError::last("OpenProcess"));
+            }
+            let mut token = INVALID_HANDLE_VALUE;
+            if OpenProcessToken(process, TOKEN_QUERY, &mut token) == FALSE {
+                CloseHandle(process);
+                return Err(SysError::last("OpenProcessToken"));
+            }
+            let sid = token_user_sid(token);
+            let high = token_is_high(token);
+            CloseHandle(token);
             CloseHandle(process);
-            return Err(SysError::last("OpenProcessToken"));
+            let sid = sid?;
+            let high = high?;
+            // Duplicate before any File owns a handle. `File::from_raw_handle`
+            // closes its handle on drop, and the listener must keep `pipe.handle`.
+            let duplicated = duplicate(pipe.handle)?;
+            Ok((sid, high, File::from_raw_handle(duplicated as RawHandle)))
+        })();
+        match identity {
+            Ok((peer_sid, high_integrity, io)) => Ok(Some(AcceptedRaw {
+                io,
+                peer_sid,
+                high_integrity,
+            })),
+            Err(_) => {
+                disconnect_pipe(pipe);
+                Ok(None)
+            }
         }
-        let sid = token_user_sid(token);
-        let high = token_is_high(token);
-        CloseHandle(token);
-        CloseHandle(process);
-        let sid = sid?;
-        // Duplicate before any File owns a handle. `File::from_raw_handle`
-        // closes its handle on drop, and the listener must keep `pipe.handle`.
-        let duplicated = duplicate(pipe.handle)?;
-        Ok(AcceptedRaw {
-            io: File::from_raw_handle(duplicated as RawHandle),
-            peer_sid: sid,
-            high_integrity: high?,
-        })
     }
 }
 
@@ -1109,6 +1146,20 @@ fn interface_guid(luid: u64) -> Result<[u8; 16], SysError> {
     }
 }
 
+pub fn interface_index(luid: u64) -> Result<u32, SysError> {
+    unsafe {
+        let mut index = 0u32;
+        let code = ConvertInterfaceLuidToIndex(&luid as *const u64 as *const _, &mut index);
+        if code != 0 {
+            return Err(SysError::os("ConvertInterfaceLuidToIndex", code));
+        }
+        if index == 0 {
+            return Err(SysError::invalid("interface index"));
+        }
+        Ok(index)
+    }
+}
+
 pub fn set_config(handle: AdapterHandle, config: &DeviceConfig) -> Result<(), SysError> {
     let api = api()?;
     let bytes = encode_config(config);
@@ -1122,25 +1173,33 @@ pub fn set_config(handle: AdapterHandle, config: &DeviceConfig) -> Result<(), Sy
 }
 
 pub fn get_config(handle: AdapterHandle) -> Result<DeviceConfig, SysError> {
+    const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
+    const ATTEMPTS: usize = 4;
     let api = api()?;
     unsafe {
-        let mut size = 4096u32;
-        let mut buffer = vec![0u8; size as usize];
-        let ok = (api.get_config)(handle, buffer.as_mut_ptr(), &mut size);
-        if ok == 0 {
+        let mut buffer = vec![0u8; 4096];
+        for attempt in 0..ATTEMPTS {
+            let mut size = buffer.len() as u32;
+            let ok = (api.get_config)(handle, buffer.as_mut_ptr(), &mut size);
+            if ok != 0 {
+                let written = (size as usize).min(buffer.len());
+                buffer.truncate(written);
+                return decode_config(&buffer);
+            }
             let code = GetLastError();
-            if code == ERROR_MORE_DATA {
-                buffer.resize(size as usize, 0);
-                let ok = (api.get_config)(handle, buffer.as_mut_ptr(), &mut size);
-                if ok == 0 {
-                    return Err(SysError::last("WireGuardGetConfiguration"));
-                }
-            } else {
+            if code != ERROR_MORE_DATA {
                 return Err(SysError::os("WireGuardGetConfiguration", code));
             }
+            let required = size as usize;
+            if required == 0 || required > MAX_CONFIG_BYTES {
+                return Err(SysError::os("WireGuardGetConfiguration", code));
+            }
+            if attempt + 1 == ATTEMPTS {
+                break;
+            }
+            buffer.resize(required, 0);
         }
-        buffer.truncate(size as usize);
-        decode_config(&buffer)
+        Err(SysError::os("WireGuardGetConfiguration", ERROR_MORE_DATA))
     }
 }
 
@@ -1857,8 +1916,20 @@ static SERVICE_STAGED: std::sync::Mutex<Option<StagedService>> = std::sync::Mute
 static SERVICE_RESULT: std::sync::Mutex<Option<Result<(), String>>> = std::sync::Mutex::new(None);
 static SERVICE_NAME_WIDE: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
 static SERVICE_HANDLE: AtomicUsize = AtomicUsize::new(0);
-static SERVICE_CURRENT_STATE: AtomicU32 = AtomicU32::new(SERVICE_STOPPED);
+// SCM marks a service START_PENDING as soon as its process starts; mirroring
+// that lets a failed first status write still allow a later RUNNING report.
+static SERVICE_CURRENT_STATE: AtomicU32 = AtomicU32::new(SERVICE_START_PENDING);
 static SERVICE_STOP: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+/// Serializes SCM state transitions with the control handler and any late
+/// `mark_running` call so a stale RUNNING cannot overwrite STOP_PENDING or
+/// STOPPED.
+static SERVICE_STATUS_LOCK: Mutex<()> = Mutex::new(());
+
+fn service_status_guard() -> std::sync::MutexGuard<'static, ()> {
+    SERVICE_STATUS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn service_stop_flag() -> Arc<AtomicBool> {
     Arc::clone(SERVICE_STOP.get_or_init(|| Arc::new(AtomicBool::new(false))))
@@ -1893,7 +1964,16 @@ impl ServiceControl {
     /// status write failed would turn a healthy start into a crash loop.
     pub fn mark_running(&self) {
         if self.service {
-            let _ = report_service_status(
+            let _guard = service_status_guard();
+            if self.stop.load(Ordering::Acquire)
+                || matches!(
+                    SERVICE_CURRENT_STATE.load(Ordering::Acquire),
+                    SERVICE_STOP_PENDING | SERVICE_STOPPED
+                )
+            {
+                return;
+            }
+            let _ = report_service_status_locked(
                 SERVICE_RUNNING,
                 SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
                 0,
@@ -1911,11 +1991,27 @@ fn report_service_status(
     checkpoint: u32,
     wait_hint: u32,
 ) -> Result<(), SysError> {
+    let _guard = service_status_guard();
+    report_service_status_locked(
+        state,
+        controls_accepted,
+        win32_exit_code,
+        checkpoint,
+        wait_hint,
+    )
+}
+
+fn report_service_status_locked(
+    state: u32,
+    controls_accepted: u32,
+    win32_exit_code: u32,
+    checkpoint: u32,
+    wait_hint: u32,
+) -> Result<(), SysError> {
     let raw = SERVICE_HANDLE.load(Ordering::Acquire);
     if raw == 0 {
         return Err(SysError::invalid("service status handle"));
     }
-    SERVICE_CURRENT_STATE.store(state, Ordering::Release);
     let status = SERVICE_STATUS {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
@@ -1932,7 +2028,24 @@ fn report_service_status(
     if unsafe { SetServiceStatus(raw as SERVICE_STATUS_HANDLE, &status) } == FALSE {
         return Err(SysError::last("SetServiceStatus"));
     }
+    // Record only what the SCM accepted, so the stop guard and interrogate
+    // never report a transition that failed.
+    SERVICE_CURRENT_STATE.store(state, Ordering::Release);
     Ok(())
+}
+
+/// Reports startup without regressing a stop that already won the lock.
+fn report_start_pending() {
+    let _guard = service_status_guard();
+    if service_stop_flag().load(Ordering::Acquire)
+        || matches!(
+            SERVICE_CURRENT_STATE.load(Ordering::Acquire),
+            SERVICE_STOP_PENDING | SERVICE_STOPPED
+        )
+    {
+        return;
+    }
+    let _ = report_service_status_locked(SERVICE_START_PENDING, 0, 0, 1, 3000);
 }
 
 unsafe extern "system" fn service_control_handler(
@@ -1943,18 +2056,22 @@ unsafe extern "system" fn service_control_handler(
 ) -> u32 {
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            let _guard = service_status_guard();
             service_stop_flag().store(true, Ordering::Release);
-            let _ = report_service_status(SERVICE_STOP_PENDING, 0, 0, 1, 5000);
+            if SERVICE_CURRENT_STATE.load(Ordering::Acquire) != SERVICE_STOPPED {
+                let _ = report_service_status_locked(SERVICE_STOP_PENDING, 0, 0, 1, 5000);
+            }
             0
         }
         SERVICE_CONTROL_INTERROGATE => {
+            let _guard = service_status_guard();
             let state = SERVICE_CURRENT_STATE.load(Ordering::Acquire);
             let controls = if state == SERVICE_RUNNING {
                 SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
             } else {
                 0
             };
-            let _ = report_service_status(state, controls, 0, 0, 0);
+            let _ = report_service_status_locked(state, controls, 0, 0, 0);
             0
         }
         _ => 0,
@@ -1975,7 +2092,7 @@ fn service_main_work() -> Result<(), String> {
         handle
     };
     SERVICE_HANDLE.store(handle as usize, Ordering::Release);
-    let _ = report_service_status(SERVICE_START_PENDING, 0, 0, 1, 3000);
+    report_start_pending();
     let work = match SERVICE_STAGED.lock() {
         Ok(mut slot) => slot.take(),
         Err(poisoned) => poisoned.into_inner().take(),
@@ -2072,7 +2189,12 @@ pub fn run_service_or_interactive(
         .unwrap_or_else(|| Err("the service dispatcher returned without a role result".to_owned()))
 }
 
-pub fn create_local_user(name: &str, password: &str) -> Result<(), SysError> {
+/// Creates the local account, or converges an existing account with the
+/// password and flags this product installs.
+///
+/// Returns `true` only when this call created the account, so a failed install
+/// can remove only an account it owns.
+pub fn create_local_user(name: &str, password: &str) -> Result<bool, SysError> {
     let mut name_w = wide(name);
     let mut password_w = wide(password);
     let comment = wide("wg-basic serve account");
@@ -2089,12 +2211,38 @@ pub fn create_local_user(name: &str, password: &str) -> Result<(), SysError> {
         let mut parm = 0u32;
         let code = NetUserAdd(ptr::null(), 1, &info as *const _ as *const u8, &mut parm);
         if code == NERR_USER_EXISTS {
-            return Err(SysError::os("NetUserAdd", code));
+            let password_info = USER_INFO_1003 {
+                usri1003_password: password_w.as_mut_ptr(),
+            };
+            let code = NetUserSetInfo(
+                ptr::null(),
+                name_w.as_ptr(),
+                1003,
+                &password_info as *const _ as *const u8,
+                &mut parm,
+            );
+            if code != 0 {
+                return Err(SysError::os("NetUserSetInfo", code));
+            }
+            let flags_info = USER_INFO_1008 {
+                usri1008_flags: UF_SCRIPT | UF_NORMAL_ACCOUNT | UF_DONT_EXPIRE_PASSWD,
+            };
+            let code = NetUserSetInfo(
+                ptr::null(),
+                name_w.as_ptr(),
+                1008,
+                &flags_info as *const _ as *const u8,
+                &mut parm,
+            );
+            if code != 0 {
+                return Err(SysError::os("NetUserSetInfo", code));
+            }
+            return Ok(false);
         }
         if code != 0 {
             return Err(SysError::os("NetUserAdd", code));
         }
-        Ok(())
+        Ok(true)
     }
 }
 

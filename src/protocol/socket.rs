@@ -12,7 +12,7 @@
 //! every connection.
 
 use super::auth::{peer_identity, AuthorizationPolicy};
-use super::framing::{read_frame, write_frame};
+use super::framing::{read_frame_within, write_frame, FRAME_READ_DEADLINE};
 use super::wire::RequestEnvelope;
 use crate::{
     firewall::FirewallService, reconcile::ReconciliationService, wireguard::WireGuardBackend,
@@ -30,7 +30,8 @@ use std::{
     time::Duration,
 };
 
-/// Per-connection read and write bound.
+/// Per-read inactivity and per-write bound. The framing deadline separately
+/// bounds a whole request frame.
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 /// Shutdown poll interval while idle.
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
@@ -164,11 +165,11 @@ impl SocketServer {
     }
 
     fn handle_connection(&self, mut stream: UnixStream) -> io::Result<()> {
-        // Accepted streams inherit the listener's
-        // nonblocking mode on Darwin, which would make `read_exact` return
-        // `WouldBlock` immediately instead of honoring the 2s bound. Force
-        // blocking so one slow peer occupies the single server for at most
-        // `IO_TIMEOUT` on both OSes; on Linux this is already blocking.
+        // Accepted streams inherit the listener's nonblocking mode on Darwin,
+        // which would make reads return `WouldBlock` immediately instead of
+        // honoring the inactivity bound. Force blocking so the per-read timeout
+        // and the total frame deadline hold on both OSes; on Linux this is
+        // already blocking.
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -182,7 +183,7 @@ impl SocketServer {
             ));
         }
 
-        let payload = read_frame(&mut stream)?;
+        let payload = read_frame_within(&mut stream, FRAME_READ_DEADLINE)?;
         let request = match serde_json::from_slice::<RequestEnvelope>(&payload) {
             Ok(request) => request,
             Err(_) => {
@@ -263,6 +264,7 @@ fn remove_stale_owned_socket(path: &Path, uid: u32) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::framing::read_frame;
     use super::*;
     use crate::protocol::CapabilityState;
     use crate::protocol::{

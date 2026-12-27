@@ -87,13 +87,20 @@ impl PipeListener {
         ffi::disconnect_pipe(&self.inner);
     }
 
-    pub fn accept(&self) -> Result<AcceptedPipe, SysError> {
-        let accepted = ffi::accept_pipe(&self.inner)?;
-        Ok(AcceptedPipe {
+    /// Accepts one connection.
+    ///
+    /// `None` means a peer connected but its process identity could not be
+    /// read. The connection was disconnected and the pipe is reusable, so the
+    /// caller rejects that request without terminating the listener.
+    pub fn accept(&self) -> Result<Option<AcceptedPipe>, SysError> {
+        let Some(accepted) = ffi::accept_pipe(&self.inner)? else {
+            return Ok(None);
+        };
+        Ok(Some(AcceptedPipe {
             io: accepted.io,
             peer_sid: Sid(accepted.peer_sid),
             high_integrity: accepted.high_integrity,
-        })
+        }))
     }
 }
 
@@ -111,6 +118,15 @@ fn crate_pipe_name_ok(name: &str) -> bool {
         && segment
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Bytes currently readable from `pipe`.
+///
+/// `None` means the peer closed the pipe. Polling this before a blocking read
+/// lets the protocol layer keep its inactivity timeout without consuming a
+/// partial message.
+pub fn peek_pipe(pipe: &File) -> Result<Option<u32>, SysError> {
+    ffi::peek_pipe(pipe)
 }
 
 /// Connects to a pipe this product is allowed to name.
@@ -346,6 +362,10 @@ pub struct HostRoute {
     pub metric: u32,
 }
 
+pub fn interface_index(luid: u64) -> Result<u32, SysError> {
+    ffi::interface_index(luid)
+}
+
 pub fn addresses_on(luid: u64) -> Result<Vec<HostAddress>, SysError> {
     ffi::addresses_on(luid)
 }
@@ -519,8 +539,11 @@ pub fn run_service_or_interactive(
     ffi::run_service_or_interactive(name, work)
 }
 
-/// Creates a local user that is not added to Administrators.
-pub fn create_local_user(name: &str, password: &str) -> Result<(), SysError> {
+/// Creates a local user that is not added to Administrators, or converges an
+/// existing account with the given password and flags.
+///
+/// Returns `true` only when the account was created by this call.
+pub fn create_local_user(name: &str, password: &str) -> Result<bool, SysError> {
     if name != "wg-basic" || password.len() < 16 || password.len() > 64 {
         return Err(SysError::invalid("local user"));
     }

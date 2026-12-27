@@ -2026,22 +2026,26 @@ fn run_windows(command: Option<Command>) -> Result<(), String> {
                 })?;
                 let status = wg_basic::windows_install::install(&candidate, &dll)?;
                 println!(
-                    "sku_ok={} serve_registered={} netd_registered={} serve_is_administrator={}",
+                    "sku_ok={} serve_registered={} netd_registered={} serve_is_administrator={} receipt_valid={} receipt_version={}",
                     status.sku_ok,
                     status.serve_registered,
                     status.netd_registered,
-                    status.serve_is_administrator
+                    status.serve_is_administrator,
+                    status.receipt_valid,
+                    status.receipt_version.as_deref().unwrap_or("none")
                 );
                 Ok(())
             }
             SystemCommand::Status => {
                 let status = wg_basic::windows_install::status()?;
                 println!(
-                    "sku_ok={} serve_registered={} netd_registered={} serve_is_administrator={}",
+                    "sku_ok={} serve_registered={} netd_registered={} serve_is_administrator={} receipt_valid={} receipt_version={}",
                     status.sku_ok,
                     status.serve_registered,
                     status.netd_registered,
-                    status.serve_is_administrator
+                    status.serve_is_administrator,
+                    status.receipt_valid,
+                    status.receipt_version.as_deref().unwrap_or("none")
                 );
                 Ok(())
             }
@@ -2066,9 +2070,9 @@ fn run_windows(command: Option<Command>) -> Result<(), String> {
             socket,
             json,
             allow_warnings,
-            http_bind: _,
-            canonical_origin: _,
-            allow_non_loopback: _,
+            http_bind,
+            canonical_origin,
+            allow_non_loopback,
         }) => {
             use wg_basic::protocol::{request, RequestOperation, ResponseBody};
             let (mut checks, state_snapshot) = doctor_state_checks(&state);
@@ -2107,6 +2111,37 @@ fn run_windows(command: Option<Command>) -> Result<(), String> {
                 append_network_plan_checks(&mut checks, &socket, snapshot);
                 append_forwarding_check(&mut checks, snapshot);
                 append_ipv6_forwarding_check(&mut checks, snapshot);
+            }
+            if let Some(bind) = http_bind {
+                use wg_basic::http::ServeConfig;
+                let valid = match (canonical_origin.as_deref(), allow_non_loopback) {
+                    (Some(origin), false) => {
+                        ServeConfig::behind_https_proxy(state.clone(), socket.clone(), &bind, origin)
+                            .is_ok()
+                    }
+                    (Some(origin), true) => {
+                        ServeConfig::acknowledged_off_host(state.clone(), socket.clone(), &bind, origin)
+                            .is_ok()
+                    }
+                    (None, false) => ServeConfig::new(state.clone(), socket.clone(), &bind).is_ok(),
+                    _ => false,
+                };
+                checks.push(match valid {
+                    true => wg_basic::doctor::DoctorCheck::new(
+                        wg_basic::doctor::DoctorCheckId::HttpPolicy,
+                        wg_basic::doctor::DoctorDisposition::Pass,
+                        "HTTP bind and origin policy are valid",
+                        "same ServeConfig policy as serve",
+                        "none",
+                    ),
+                    false => wg_basic::doctor::DoctorCheck::new(
+                        wg_basic::doctor::DoctorCheckId::HttpPolicy,
+                        wg_basic::doctor::DoctorDisposition::Fail,
+                        "HTTP bind and origin policy are invalid",
+                        "ServeConfig rejected the supplied policy",
+                        "correct the bind/origin and exposure acknowledgement",
+                    ),
+                });
             }
             let report = wg_basic::doctor::DoctorReport::new(checks);
             if json {

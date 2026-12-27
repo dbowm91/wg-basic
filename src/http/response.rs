@@ -16,11 +16,11 @@ use eggserve_primitives::{Response, ResponseBody, StatusCode};
 
 /// The whole-body ceiling for a management response.
 ///
-/// Every API literal in this module is far below it. The bound is the
-/// The largest bounded response, raised to include the locally generated QR
-/// SVG. Ordinary API responses remain much smaller, and dynamic responses are
-/// checked before construction.
-pub const MAX_MANAGEMENT_BODY_BYTES: usize = 256 * 1024;
+/// Every literal in this module is far below it. It accommodates a full
+/// product client list including per-client route policy and the locally
+/// generated QR SVG, while keeping any single response allocation bounded.
+/// Dynamic responses are checked against this ceiling before construction.
+pub const MAX_MANAGEMENT_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// `text/plain` responses are never cached by a browser or an intermediary.
 ///

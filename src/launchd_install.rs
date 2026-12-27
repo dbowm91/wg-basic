@@ -150,8 +150,67 @@ pub fn install(root: &Path, binary: &Path, helper: &Path) -> Result<InstalledSta
     launchd::bind_management_identity(root, &identity)?;
     launchd::apply_service_ownership(root, &identity)?;
 
+    let serve_registered = is_registered(ServiceRole::Serve)?;
+    let netd_registered = is_registered(ServiceRole::Netd)?;
+    if serve_registered || netd_registered {
+        // Re-running the installer over an existing deployment replaces two
+        // registered jobs. Tear the old registrations down and prove they are
+        // gone before starting the new ones; otherwise launchd can keep the
+        // old processes and their socket alive during the upgrade.
+        let result = (|| -> Result<(), InstallError> {
+            if serve_registered {
+                run(LaunchctlOperation::Bootout, ServiceRole::Serve)?;
+                if is_registered(ServiceRole::Serve)? {
+                    return Err(InstallError::StillRegistered);
+                }
+            }
+            if netd_registered {
+                run(LaunchctlOperation::Bootout, ServiceRole::Netd)?;
+                if is_registered(ServiceRole::Netd)? {
+                    return Err(InstallError::StillRegistered);
+                }
+            }
+            wait_for_socket_release(root)?;
+            bootstrap_and_wait(root, &identity)
+        })();
+        if let Err(error) = result {
+            // Transactional: remove any new registrations, then put back the
+            // roles that were registered before this attempt. Restore order is
+            // netd before serve, matching the normal startup contract.
+            let _ = run(LaunchctlOperation::Bootout, ServiceRole::Serve);
+            let _ = run(LaunchctlOperation::Bootout, ServiceRole::Netd);
+            if netd_registered {
+                // The restored daemon must not race a draining replacement
+                // for the same socket.
+                let _ = wait_for_socket_release(root);
+                let _ = run(LaunchctlOperation::Bootstrap, ServiceRole::Netd);
+            }
+            if serve_registered {
+                let _ = run(LaunchctlOperation::Bootstrap, ServiceRole::Serve);
+            }
+            return Err(error);
+        }
+        return Ok(launchd::installed_status(root));
+    }
+
     // The privileged daemon comes first: the management daemon retries the
     // socket at runtime, so load order is not the only ordering guarantee.
+    if let Err(error) = bootstrap_and_wait(root, &identity) {
+        // Transactional: a half-registered deployment is rolled back rather
+        // than left with one live service. A fresh install has no prior
+        // registrations to restore.
+        let _ = run(LaunchctlOperation::Bootout, ServiceRole::Serve);
+        let _ = run(LaunchctlOperation::Bootout, ServiceRole::Netd);
+        return Err(error);
+    }
+    Ok(launchd::installed_status(root))
+}
+
+/// Starts both privileged roles after any old registrations are removed.
+fn bootstrap_and_wait(
+    root: &Path,
+    identity: &launchd::ServiceIdentity,
+) -> Result<(), InstallError> {
     run(LaunchctlOperation::Bootstrap, ServiceRole::Netd)?;
     if let Err(error) = run(LaunchctlOperation::Bootstrap, ServiceRole::Serve) {
         // Transactional: a half-registered deployment is rolled back rather
@@ -159,15 +218,28 @@ pub fn install(root: &Path, binary: &Path, helper: &Path) -> Result<InstalledSta
         let _ = run(LaunchctlOperation::Bootout, ServiceRole::Netd);
         return Err(error);
     }
-    if let Err(error) = wait_for_socket(root, &identity) {
-        // Transactional: the socket never appeared, so neither registration is
-        // allowed to outlive the failed install. Roll back in reverse order and
-        // preserve the original failure.
-        let _ = run(LaunchctlOperation::Bootout, ServiceRole::Serve);
-        let _ = run(LaunchctlOperation::Bootout, ServiceRole::Netd);
-        return Err(error);
+    wait_for_socket(root, identity)
+}
+
+/// Waits for a prior privileged daemon to stop accepting connections.
+///
+/// `launchctl bootout` removes the job asynchronously; the old process can
+/// still hold the socket while it drains. A connect that is refused or finds
+/// no socket proves the old listener is gone, so the replacement can bind.
+fn wait_for_socket_release(root: &Path) -> Result<(), InstallError> {
+    let socket = owned_socket(root);
+    let deadline = std::time::Instant::now() + SOCKET_WAIT;
+    loop {
+        match std::os::unix::net::UnixStream::connect(&socket) {
+            Ok(_) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(InstallError::SocketUnavailable);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(_) => return Ok(()),
+        }
     }
-    Ok(launchd::installed_status(root))
 }
 
 /// Waits for the privileged daemon to publish its socket, then binds the

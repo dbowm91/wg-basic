@@ -11,7 +11,7 @@ name: macOS qualification
 on:
   workflow_dispatch:
   push:
-    branches: [plans/macos-native-support]
+    branches: [main, plans/macos-native-support]
 
 permissions:
   contents: read

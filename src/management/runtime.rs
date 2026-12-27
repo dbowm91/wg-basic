@@ -764,7 +764,15 @@ fn is_backend_outcome(error: &ManagementError) -> bool {
 pub(crate) fn degraded_category(error: &ManagementError) -> DegradedCategory {
     match error {
         ManagementError::BackendUnavailable => DegradedCategory::BackendUnreachable,
-        _ => DegradedCategory::BackendRefused,
+        ManagementError::State(_)
+        | ManagementError::Projection(_)
+        | ManagementError::NothingToReconcile
+        | ManagementError::WorkerStartFailed => DegradedCategory::ReconcileUnavailable,
+        ManagementError::PartialFailure
+        | ManagementError::Conflict
+        | ManagementError::Unauthorized
+        | ManagementError::Rejected
+        | ManagementError::UnexpectedResponse => DegradedCategory::BackendRefused,
     }
 }
 

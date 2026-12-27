@@ -3,20 +3,25 @@
 
 use super::auth_windows::AuthorizationPolicy;
 use super::dispatch::{dispatch, DispatchTargets};
-use super::framing::{read_frame, write_frame};
+use super::framing::{read_frame_within, write_frame, FRAME_READ_DEADLINE};
 use super::wire::RequestEnvelope;
 use crate::{
     firewall::FirewallService, reconcile::ReconciliationService, wireguard::WireGuardBackend,
 };
 use std::{
-    io,
+    fs::File,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
+/// Per-read inactivity bound. A trickling peer is separately bounded by the
+/// absolute frame deadline in the framing module.
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const PEEK_POLL: Duration = Duration::from_millis(10);
 
 pub struct SocketServer {
     listener: wg_basic_win32_sys::PipeListener,
@@ -72,7 +77,7 @@ impl SocketServer {
     pub fn run_until_shutdown(&self, shutdown: &AtomicBool) -> io::Result<()> {
         while !shutdown.load(Ordering::Acquire) {
             match self.listener.accept() {
-                Ok(accepted) => {
+                Ok(Some(accepted)) => {
                     if !accepted.high_integrity
                         || !self.authorization.permits(accepted.peer_sid.as_str())
                     {
@@ -95,6 +100,18 @@ impl SocketServer {
                     drop(stream);
                     self.listener.disconnect();
                 }
+                Ok(None) => {
+                    crate::operational::emit(
+                        "netd.request_rejected",
+                        crate::operational::Severity::Warn,
+                        "netd",
+                        "request",
+                        "rejected",
+                        None,
+                        None,
+                        Some("pipe_identity"),
+                    );
+                }
                 Err(error) if error.is_timeout() => thread::sleep(ACCEPT_POLL),
                 Err(error) => {
                     return Err(io::Error::other(error.to_string()));
@@ -104,8 +121,11 @@ impl SocketServer {
         Ok(())
     }
 
-    fn handle_connection(&self, stream: &mut (impl io::Read + io::Write)) -> io::Result<()> {
-        let payload = read_frame(stream)?;
+    fn handle_connection(&self, stream: &mut File) -> io::Result<()> {
+        let payload = {
+            let mut reader = PeekingPipe { pipe: &*stream };
+            read_frame_within(&mut reader, FRAME_READ_DEADLINE)?
+        };
         let request = serde_json::from_slice::<RequestEnvelope>(&payload).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "malformed protocol request")
         })?;
@@ -126,5 +146,47 @@ impl SocketServer {
 
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+}
+
+/// Reads one byte stream from the named pipe without pulling more than the
+/// framing layer asks for.
+///
+/// The accepted handle is synchronous, so peeking first keeps the per-read
+/// inactivity timeout while still letting `read_frame_within` bound a peer
+/// that trickles the frame.
+struct PeekingPipe<'a> {
+    pipe: &'a File,
+}
+
+impl Read for PeekingPipe<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let deadline = Instant::now() + IO_TIMEOUT;
+        loop {
+            match wg_basic_win32_sys::peek_pipe(self.pipe) {
+                Ok(Some(0)) => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "pipe read timed out",
+                        ));
+                    }
+                    thread::sleep(PEEK_POLL);
+                }
+                // A closed peer or available bytes both read through; a
+                // disconnect between peek and read is EOF, not an error.
+                Ok(_) => {
+                    return match self.pipe.read(buffer) {
+                        Ok(read) => Ok(read),
+                        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(0),
+                        Err(error) => Err(error),
+                    };
+                }
+                Err(error) => return Err(io::Error::other(error.to_string())),
+            }
+        }
     }
 }

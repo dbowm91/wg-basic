@@ -1,10 +1,30 @@
 use std::io::{self, Read, Write};
+use std::time::{Duration, Instant};
 
 pub const MAX_FRAME_SIZE: usize = 32 * 1024 * 1024;
 
+/// Total time a server spends reading one request frame.
+///
+/// The per-read timeout of the underlying stream still bounds a silent peer;
+/// this budget bounds a peer that trickles bytes fast enough to satisfy every
+/// read but never completes the frame.
+pub const FRAME_READ_DEADLINE: Duration = Duration::from_secs(10);
+
 pub fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+    read_frame_by(reader, None)
+}
+
+/// Reads one request frame under a total deadline.
+///
+/// Client response reads keep [`read_frame`]: an apply can legitimately run
+/// longer than this budget, so only the server bounds request framing this way.
+pub fn read_frame_within(reader: &mut impl Read, budget: Duration) -> io::Result<Vec<u8>> {
+    read_frame_by(reader, Some(Instant::now() + budget))
+}
+
+fn read_frame_by(reader: &mut impl Read, deadline: Option<Instant>) -> io::Result<Vec<u8>> {
     let mut header = [0_u8; 4];
-    reader.read_exact(&mut header)?;
+    read_exact_by(reader, &mut header, deadline)?;
     let size = u32::from_be_bytes(header) as usize;
     if size == 0 || size > MAX_FRAME_SIZE {
         return Err(io::Error::new(
@@ -13,8 +33,61 @@ pub fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
         ));
     }
     let mut payload = vec![0; size];
-    reader.read_exact(&mut payload)?;
+    read_exact_by(reader, &mut payload, deadline)?;
     Ok(payload)
+}
+
+fn read_exact_by(
+    reader: &mut impl Read,
+    mut buffer: &mut [u8],
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    while !buffer.is_empty() {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(frame_deadline_exceeded());
+        }
+        match reader.read(buffer) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ))
+            }
+            Ok(read) => {
+                buffer = &mut buffer[read..];
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) && !buffer.is_empty()
+                {
+                    return Err(frame_deadline_exceeded());
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if deadline.is_some()
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                // The stream's own per-read timeout expired. Keeping that
+                // bound means a silent peer still yields the server after the
+                // short inactivity timeout, while the absolute deadline above
+                // bounds a peer that keeps trickling bytes.
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "protocol frame read timed out",
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn frame_deadline_exceeded() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "protocol frame read deadline exceeded",
+    )
 }
 
 pub fn write_frame(writer: &mut impl Write, payload: &[u8]) -> io::Result<()> {
@@ -70,5 +143,39 @@ mod tests {
                 .kind(),
             io::ErrorKind::UnexpectedEof
         );
+    }
+
+    #[test]
+    fn a_trickling_reader_is_bounded_by_the_total_deadline() {
+        struct Trickle {
+            delivered: usize,
+        }
+        impl Read for Trickle {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if self.delivered >= 4 {
+                    return Ok(0);
+                }
+                std::thread::sleep(Duration::from_millis(15));
+                self.delivered += 1;
+                buffer[0] = 0;
+                Ok(1)
+            }
+        }
+        let mut reader = Trickle { delivered: 0 };
+        let error = read_frame_within(&mut reader, Duration::from_millis(40)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(reader.delivered < 4, "the deadline must fire mid-frame");
+    }
+
+    #[test]
+    fn a_stalled_reader_keeps_the_per_read_timeout_within_the_budget() {
+        struct Stalled;
+        impl Read for Stalled {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "idle"))
+            }
+        }
+        let error = read_frame_within(&mut Stalled, Duration::from_secs(1)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 }

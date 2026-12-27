@@ -34,7 +34,8 @@ impl ReconcileBackend for WindowsNetworkBackend {
             Err(_) => return Err(ReconcileError::BackendFailure),
         }
         let luid = nt::luid(interface).map_err(map_wg)?;
-        let index = luid_index(luid);
+        let index = wg_basic_win32_sys::interface_index(luid)
+            .map_err(|_| ReconcileError::BackendFailure)?;
         let addresses = wg_basic_win32_sys::addresses_on(luid)
             .map_err(|_| ReconcileError::BackendFailure)?
             .into_iter()
@@ -168,15 +169,6 @@ fn unowned(interface: &InterfaceName) -> ObservedManagedInterface {
         interface_alias: None,
         duplicate_owner_tag: false,
         wireguard: None,
-    }
-}
-
-fn luid_index(luid: u64) -> u32 {
-    let low = luid as u32;
-    if low == 0 {
-        1
-    } else {
-        low
     }
 }
 

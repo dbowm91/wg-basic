@@ -1416,21 +1416,17 @@ fn mutation_response<T: serde::Serialize>(
     value: &T,
     receipt: crate::product::ProductMutationReceipt,
 ) -> Response {
-    let (enforcement, degraded) = match receipt.enforcement {
-        crate::product::EnforcementState::Converged => ("converged", None),
-        crate::product::EnforcementState::Pending => ("pending", None),
+    let (enforcement, degraded, code) = match receipt.enforcement {
+        crate::product::EnforcementState::Converged => ("converged", None, converged_status),
+        crate::product::EnforcementState::Pending => ("pending", None, degraded_status),
         crate::product::EnforcementState::Degraded(category) => {
-            ("degraded", Some(category.as_str()))
+            ("degraded", Some(category.as_str()), degraded_status)
         }
     };
-    let code = if degraded.is_some() {
-        degraded_status
-    } else {
-        converged_status
-    };
+    let revocation_confirmed = receipt.enforcement.is_converged();
     json_response(
         status(code),
-        &serde_json::json!({"data":value,"generation":receipt.generation,"enforcement":enforcement,"degraded_category":degraded,"revocation_confirmed":degraded.is_none()}),
+        &serde_json::json!({"data":value,"generation":receipt.generation,"enforcement":enforcement,"degraded_category":degraded,"revocation_confirmed":revocation_confirmed}),
     )
 }
 fn product_error(error: WorkerError) -> Response {
@@ -1784,5 +1780,77 @@ mod tests {
         assert!(body.contains("wg_basic_netd_reachable 1\n"));
         assert!(body.contains("wg_basic_info{version=\"0.1.2\"} 1\n"));
         assert!(!body.contains("client_id"));
+    }
+
+    fn json_parts(mut response: Response) -> (u16, serde_json::Value) {
+        let code = response.status().as_u16();
+        let body = response
+            .take_body()
+            .expect("response has a body")
+            .into_bytes()
+            .expect("json body is bytes");
+        (code, serde_json::from_slice(&body).expect("json body"))
+    }
+
+    #[test]
+    fn mutation_receipts_distinguish_converged_pending_and_degraded() {
+        let generation = DesiredGeneration::new(4).unwrap();
+        let value = serde_json::json!({"ok": true});
+
+        let (code, body) = json_parts(mutation_response(
+            201,
+            202,
+            &value,
+            crate::product::ProductMutationReceipt::converged(generation),
+        ));
+        assert_eq!(code, 201);
+        assert_eq!(body["enforcement"], "converged");
+        assert_eq!(body["degraded_category"], serde_json::Value::Null);
+        assert_eq!(body["revocation_confirmed"], true);
+
+        let (code, body) = json_parts(mutation_response(
+            201,
+            202,
+            &value,
+            crate::product::ProductMutationReceipt::pending(generation),
+        ));
+        assert_eq!(code, 202);
+        assert_eq!(body["enforcement"], "pending");
+        assert_eq!(body["degraded_category"], serde_json::Value::Null);
+        assert_eq!(body["revocation_confirmed"], false);
+
+        let (code, body) = json_parts(mutation_response(
+            200,
+            202,
+            &value,
+            crate::product::ProductMutationReceipt::degraded(
+                generation,
+                crate::product::DegradedCategory::ReconcileUnavailable,
+            ),
+        ));
+        assert_eq!(code, 202);
+        assert_eq!(body["enforcement"], "degraded");
+        assert_eq!(body["degraded_category"], "reconcile_unavailable");
+        assert_eq!(body["revocation_confirmed"], false);
+    }
+
+    #[test]
+    fn client_lists_beyond_the_old_ceiling_are_still_serialized() {
+        let payload = serde_json::json!({
+            "generation": 1,
+            "clients": vec!["x".repeat(1024); 400],
+        });
+        let response = json_response(eggserve_primitives::StatusCode::OK, &payload);
+        assert_eq!(response.status().as_u16(), 200);
+
+        let oversized = serde_json::json!({
+            "data": "x".repeat(super::response::MAX_MANAGEMENT_BODY_BYTES),
+        });
+        let response = json_response(eggserve_primitives::StatusCode::OK, &oversized);
+        assert_eq!(
+            response.status().as_u16(),
+            500,
+            "a body over the raised ceiling still fails closed"
+        );
     }
 }

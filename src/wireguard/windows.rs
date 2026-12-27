@@ -588,9 +588,30 @@ fn write_receipt(
     let path = receipt_path(interface);
     let encoded =
         serde_json::to_vec(&receipt).map_err(|_| WireGuardValidationError::BackendFailure)?;
-    std::fs::write(&path, encoded).map_err(|_| WireGuardValidationError::BackendFailure)?;
-    wg_basic_win32_sys::restrict_to_current_user(&path)
-        .map_err(|_| WireGuardValidationError::BackendFailure)?;
+    let temporary = directory.join(format!("{}.adapter.json.tmp", interface.as_str()));
+    match std::fs::remove_file(&temporary) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(WireGuardValidationError::BackendFailure),
+    }
+    let written = (|| -> Result<(), WireGuardValidationError> {
+        let mut file = wg_basic_win32_sys::create_private_file(&temporary)
+            .map_err(|_| WireGuardValidationError::BackendFailure)?;
+        use std::io::Write as _;
+        file.write_all(&encoded)
+            .map_err(|_| WireGuardValidationError::BackendFailure)?;
+        file.sync_all()
+            .map_err(|_| WireGuardValidationError::BackendFailure)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return written;
+    }
+    if wg_basic_win32_sys::replace_file(&temporary, &path).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(WireGuardValidationError::BackendFailure);
+    }
     Ok(())
 }
 

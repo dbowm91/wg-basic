@@ -154,10 +154,11 @@ fn an_existing_pipe_is_left_in_place_and_the_peer_sid_is_the_caller() {
     let mut accepted = None;
     for _ in 0..25 {
         match listener.accept() {
-            Ok(pipe) => {
+            Ok(Some(pipe)) => {
                 accepted = Some(pipe);
                 break;
             }
+            Ok(None) => continue,
             Err(error) if error.is_timeout() => std::thread::sleep(Duration::from_millis(50)),
             Err(error) => panic!("accept failed: {error}"),
         }

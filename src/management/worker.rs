@@ -1944,8 +1944,8 @@ mod tests {
         let store = StateStore::initialize(temp.db()).unwrap();
         // A present interface with no listen port passes domain validation but
         // cannot be projected. The post-commit reconcile therefore fails before
-        // it can reach the backend, which is the error path that a refused
-        // response used to turn into a lost commit.
+        // it can reach the backend, which is a state/projection fault rather
+        // than a backend refusal.
         store
             .mutate(crate::domain::INITIAL_DESIRED_GENERATION, |_| {
                 let mut state = minimal_managed_state();
@@ -1964,7 +1964,7 @@ mod tests {
         assert_eq!(receipt.generation, generation);
         assert_eq!(
             receipt.enforcement.degraded_category(),
-            Some(crate::product::DegradedCategory::BackendRefused)
+            Some(crate::product::DegradedCategory::ReconcileUnavailable)
         );
         assert!(!receipt.is_enforced());
     }
