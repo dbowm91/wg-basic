@@ -59,7 +59,7 @@ pub fn inspect_identity_readonly(path: &Path) -> Result<StateIdentity, StateErro
 
     // Portable: resolve macOS symlink components (`/var`, `/tmp`)
     // before `NOFOLLOW` opens; the file itself must still not be a symlink.
-    let path = fs::canonicalize(path).map_err(|_| StateError::DatabaseOpenFailed)?;
+    let path = canonical_database_path(path)?;
     verify_path_readonly(&path)?;
     let wal_exists = sidecar(&path, "-wal").exists();
     let shm_exists = sidecar(&path, "-shm").exists();
@@ -81,10 +81,21 @@ pub fn inspect_identity_readonly(path: &Path) -> Result<StateIdentity, StateErro
             return Err(StateError::DatabaseOpenFailed);
         }
     }
-    let connection = Connection::open_with_flags(
-        &path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
+    // An immutable read never creates a sidecar. A log carrying committed
+    // transactions must still be observed through a normal read-only handle.
+    let connection = if wal_carries_content(&sidecar(&path, "-wal")) {
+        Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+    } else {
+        Connection::open_with_flags(
+            immutable_uri(&path)?,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+    }
     .map_err(|_| StateError::DatabaseOpenFailed)?;
     let schema_version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -127,7 +138,7 @@ pub fn inspect_identity_readonly(path: &Path) -> Result<StateIdentity, StateErro
 /// pragma updates, WAL creation, or any other writes.
 pub fn inspect_readonly(path: &Path) -> Result<StateDiagnostic, StateError> {
     // Portable: see `inspect_identity_readonly`.
-    let path = fs::canonicalize(path).map_err(|_| StateError::DatabaseOpenFailed)?;
+    let path = canonical_database_path(path)?;
     verify_path_readonly(&path)?;
     // Immutable mode ignores WAL data, so a WAL that still holds committed
     // transactions would be read as if they did not exist, and the inspection
@@ -257,6 +268,20 @@ fn parse_generation(value: Option<i64>) -> Result<Option<DesiredGeneration>, Sta
     value
         .map(|value| DesiredGeneration::from_storage(value).ok_or(StateError::IntegrityCheckFailed))
         .transpose()
+}
+
+/// Canonicalizes the database parent while preserving the final component.
+///
+/// Resolving the final component would hide a symlinked database file from
+/// `verify_path_readonly`, which must refuse it.
+fn canonical_database_path(path: &Path) -> Result<PathBuf, StateError> {
+    let file_name = path.file_name().ok_or(StateError::DatabaseOpenFailed)?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let parent = fs::canonicalize(parent).map_err(|_| StateError::DatabaseOpenFailed)?;
+    Ok(parent.join(file_name))
 }
 
 fn verify_path_readonly(path: &Path) -> Result<(), StateError> {
@@ -505,5 +530,89 @@ mod tests {
         assert_eq!(schema_version, 4);
         drop(connection);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspection_refuses_a_symlinked_database_file() {
+        use std::os::unix::fs::symlink;
+
+        let directory = scratch_directory("wg-basic-state-diagnostic-symlink");
+        fs::create_dir(&directory).unwrap();
+        crate::state::privacy::restrict_directory(&directory).unwrap();
+        let database = directory.join("state.db");
+        drop(crate::state::StateStore::initialize(&database).unwrap());
+        let link = directory.join("link.db");
+        symlink(&database, &link).unwrap();
+
+        assert!(
+            matches!(
+                inspect_readonly(&link),
+                Err(StateError::DatabaseIsSymlink { .. })
+            ),
+            "diagnostic inspection must inspect the named file, not its target"
+        );
+        assert!(
+            matches!(
+                inspect_identity_readonly(&link),
+                Err(StateError::DatabaseIsSymlink { .. })
+            ),
+            "identity inspection must inspect the named file, not its target"
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn identity_inspection_of_a_clean_database_creates_no_sidecars() {
+        let directory = scratch_directory("wg-basic-identity-clean");
+        fs::create_dir(&directory).unwrap();
+        crate::state::privacy::restrict_directory(&directory).unwrap();
+        let database = directory.join("state.db");
+        drop(crate::state::StateStore::initialize(&database).unwrap());
+        let before = fs::read(&database).unwrap();
+        let entries_before = fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+
+        let identity = inspect_identity_readonly(&database).unwrap();
+        assert_eq!(
+            identity.schema_version,
+            super::super::schema::supported_version()
+        );
+        assert_eq!(fs::read(&database).unwrap(), before);
+        assert_eq!(
+            fs::read_dir(&directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>(),
+            entries_before,
+            "identity inspection must not create write-ahead-log sidecars"
+        );
+        crate::state::validate_candidate(&database)
+            .expect("a clean database must remain a sidecar-free restore candidate");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn inspection_accepts_historical_schemas_before_product_tables() {
+        for version in 1..=2 {
+            let directory =
+                scratch_directory(&format!("wg-basic-historical-diagnostic-v{version}"));
+            fs::create_dir(&directory).unwrap();
+            crate::state::privacy::restrict_directory(&directory).unwrap();
+            let database = directory.join("state.db");
+            super::super::schema::initialize_at_version_for_test(&database, version).unwrap();
+            crate::state::privacy::restrict_secret(&database).unwrap();
+
+            let diagnostic = inspect_readonly(&database).unwrap();
+            assert_eq!(diagnostic.schema_version, version);
+            assert!(diagnostic.product.interfaces.is_empty());
+            assert!(diagnostic.product.clients.is_empty());
+
+            let identity = inspect_identity_readonly(&database).unwrap();
+            assert_eq!(identity.schema_version, version);
+            fs::remove_dir_all(directory).unwrap();
+        }
     }
 }

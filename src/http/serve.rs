@@ -32,7 +32,7 @@ use super::config::{HttpError, ManagementHttpConfig};
 use super::origin::{OriginConfigError, OriginPolicy};
 use super::ratelimit::{Bucket, LoginLimiter};
 use super::readiness::Readiness;
-use crate::management::{spawn, StartupReconcile, WorkerConfig, WorkerError};
+use crate::management::{spawn, StartupReconcile, WorkerConfig, WorkerError, WorkerStartup};
 use eggserve_server::Server;
 use std::{future::Future, net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -278,9 +278,20 @@ pub async fn run_publishing(
     let reconcile = worker.reconcile();
     let startup_readiness = Readiness::from_startup(reconcile);
 
-    // 3. Bind.
-    let server = Server::builder().runtime(runtime_config).build()?;
-    let handle = server
+    // 3. Bind. A bind or start failure must still stop the worker and release
+    //    the store: the worker is already open before the listener exists.
+    let server = match Server::builder().runtime(runtime_config).build() {
+        Ok(server) => server,
+        Err(error) => {
+            stop_worker(
+                worker,
+                reconcile.generation().map(|g| g.to_storage() as u64),
+            )
+            .await;
+            return Err(ServeError::Bind(error));
+        }
+    };
+    let handle = match server
         .start_with_service(super::service::ManagementService::new(
             super::AuthenticatedApi::new(
                 worker.client().clone(),
@@ -289,7 +300,18 @@ pub async fn run_publishing(
             ),
             config.metrics_enabled,
         ))
-        .await?;
+        .await
+    {
+        Ok(handle) => handle,
+        Err(error) => {
+            stop_worker(
+                worker,
+                reconcile.generation().map(|g| g.to_storage() as u64),
+            )
+            .await;
+            return Err(ServeError::Bind(error));
+        }
+    };
     let bound = handle.local_addr();
     let (control, mut completion) = handle.into_parts();
 
@@ -359,17 +381,13 @@ pub async fn run_publishing(
         readiness: startup_readiness,
     };
     serving(&report);
-    let server_finished_first = tokio::select! {
-        _ = shutdown => false,
-        _ = completion.wait() => true,
-    };
-
     // 6. Stop accepting, then drain in-flight requests under the configured
     //    grace period. The drain is bounded by EggServe, so shutdown cannot hang.
-    if !server_finished_first {
-        control.shutdown();
-    }
-    completion.wait().await?;
+    //    Completion is observed exactly once; EggServe's authority is
+    //    single-observation, so a second wait is a terminal error.
+    let (server_finished_first, server_result) =
+        finish_server(control, &mut completion, shutdown).await;
+    let generation = report.reconcile.generation().map(|g| g.to_storage() as u64);
 
     crate::operational::emit(
         "serve.stopping",
@@ -382,35 +400,61 @@ pub async fn run_publishing(
             "graceful"
         },
         None,
-        report.reconcile.generation().map(|g| g.to_storage() as u64),
+        generation,
         Some("http"),
     );
 
     // 7. Stop the worker and release the store. Done last and unconditionally, so
-    //    a database close always follows a successful bind.
+    //    a database close always follows a successful bind and a server error
+    //    still releases the store before it is reported.
     //
     //    The stop is bounded. A worker that will not exit must not keep the
     //    service alive holding the state lease and the write-ahead log: the
     //    process exits instead, the lease is released with it, and the
     //    write-ahead log is crash-safe, so the next start recovers it.
-    match worker.stop().await {
-        Ok(()) => {}
-        Err(error) => {
-            crate::operational::emit(
-                "serve.stopping",
-                crate::operational::Severity::Warn,
-                "serve",
-                "shutdown",
-                "worker_stuck",
-                None,
-                report.reconcile.generation().map(|g| g.to_storage() as u64),
-                Some("worker"),
-            );
-            let _ = error;
-        }
-    }
+    stop_worker(worker, generation).await;
+    server_result?;
 
     Ok(report)
+}
+
+/// Observes EggServe completion at most once.
+///
+/// Returns whether the server ended before the shutdown signal was observed.
+/// EggServe's completion authority is single-use: waiting again after a
+/// completed wait returns a terminal error.
+async fn finish_server(
+    control: eggserve_server::ServerControl,
+    completion: &mut eggserve_server::ServerCompletion,
+    shutdown: impl Future<Output = ()>,
+) -> (bool, Result<(), eggserve_server::ServerError>) {
+    let first = tokio::select! {
+        _ = shutdown => None,
+        result = completion.wait() => Some(result),
+    };
+    match first {
+        Some(result) => (true, result.map(|_| ())),
+        None => {
+            control.shutdown();
+            (false, completion.wait().await.map(|_| ()))
+        }
+    }
+}
+
+/// Stops the worker and reports a bounded stop failure.
+async fn stop_worker(worker: WorkerStartup, generation: Option<u64>) {
+    if worker.stop().await.is_err() {
+        crate::operational::emit(
+            "serve.stopping",
+            crate::operational::Severity::Warn,
+            "serve",
+            "shutdown",
+            "worker_stuck",
+            None,
+            generation,
+            Some("worker"),
+        );
+    }
 }
 
 /// Starts the service on a fresh multi-threaded Tokio runtime.
@@ -534,6 +578,7 @@ mod tests {
         .expect("an explicit origin makes this a real configuration");
         assert!(config.is_off_host_bind());
         assert!(config.origin.accepts_host("vpn.example.com"));
+        assert!(config.origin.accepts_host("vpn.example.com:80"));
         // Not wildcarded: an arbitrary `Host` is still refused, and so is a
         // port the operator did not state — `vpn.example.com:8000` is a
         // different origin from the `http://vpn.example.com` that was declared.
@@ -627,6 +672,64 @@ mod tests {
             matches!(error, ServeError::State(_)),
             "{error} must be a state failure"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_that_ends_first_is_completed_once_and_reported_as_success() {
+        let scratch = Scratch::new();
+        let config = scratch.config();
+        let worker = spawn(WorkerConfig::new(&config.state_path, &config.netd_socket))
+            .expect("a fresh store and an absent netd still start");
+        let server = Server::builder()
+            .runtime(config.http.runtime_config().unwrap())
+            .build()
+            .expect("an ephemeral loopback listener builds");
+        let handle = server
+            .start_with_service(crate::http::service::ManagementService::new(
+                crate::http::AuthenticatedApi::new(
+                    worker.client().clone(),
+                    Arc::new(config.origin.clone()),
+                    config.limiter(),
+                ),
+                false,
+            ))
+            .await
+            .expect("the listener starts");
+        let (control, mut completion) = handle.into_parts();
+        // Ending the server before the select starts puts it in the
+        // server-finished-first branch. The completion authority is single-use:
+        // a second wait would return a terminal error.
+        control.shutdown();
+        let (server_finished_first, result) =
+            finish_server(control, &mut completion, std::future::pending::<()>()).await;
+        let stopped = worker.stop().await;
+        assert!(server_finished_first);
+        result.expect("completion is observed exactly once");
+        stopped.expect("worker stops cleanly");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_bind_stops_the_worker_and_releases_the_store() {
+        let scratch = Scratch::new();
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bind = occupied.local_addr().unwrap();
+        let config = ServeConfig::new(
+            scratch.0.join("state.db"),
+            scratch.0.join("no-such-netd.sock"),
+            &bind.to_string(),
+        )
+        .expect("an explicit loopback port is a valid configuration");
+        let state_path = config.state_path.clone();
+
+        let error = run(config, async {})
+            .await
+            .expect_err("the occupied port cannot be bound");
+        assert!(matches!(error, ServeError::Bind(_)), "{error}");
+        assert!(
+            !crate::management::state_open_in_this_process_for_test(&state_path),
+            "a failed bind must stop the worker and release the state store"
+        );
+        drop(occupied);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

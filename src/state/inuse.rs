@@ -64,12 +64,19 @@ pub(crate) fn is_open_in_this_process(path: &Path) -> bool {
 /// normalized on top. This keeps open and restore checks consistent for paths
 /// that are equivalent on disk.
 fn canonical_key(path: &Path) -> PathBuf {
-    let lexical = normalize(path);
-    if let Ok(canonical) = std::fs::canonicalize(&lexical) {
+    // Resolve the path as the filesystem sees it before any lexical collapse:
+    // in `link/../state.db`, `..` steps up from `link`'s target, not from the
+    // spelling of the parent component.
+    if let Ok(canonical) = std::fs::canonicalize(path) {
         return canonical;
     }
-    if let Some(name) = lexical.file_name() {
-        if let Some(parent) = lexical.parent() {
+    if let Some(name) = path.file_name() {
+        if let Some(parent) = path.parent() {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
             if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
                 let candidate = canonical_parent.join(name);
                 if let Ok(canonical) = std::fs::canonicalize(&candidate) {
@@ -79,7 +86,7 @@ fn canonical_key(path: &Path) -> PathBuf {
             }
         }
     }
-    lexical
+    normalize(path)
 }
 
 /// Lexical normalization removes `.` segments, collapses repeated separators,
@@ -154,6 +161,32 @@ mod tests {
             normalize(Path::new("/tmp/a/b/../state.db")),
             PathBuf::from("/tmp/a/state.db")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registration_resolves_parent_components_after_symlinks() {
+        let root =
+            std::env::temp_dir().join(format!("wg-basic-inuse-alias-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("elsewhere/inner")).unwrap();
+        let database = root.join("elsewhere/state.db");
+        std::fs::write(&database, b"placeholder").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(root.join("elsewhere/inner"), &link).unwrap();
+
+        let alias = root.join("link/../state.db");
+        register(&database);
+        assert!(
+            is_open_in_this_process(&alias),
+            "link/../state.db resolves to elsewhere/state.db"
+        );
+        assert!(
+            !is_open_in_this_process(&root.join("state.db")),
+            "lexical collapse must not conflate the two databases"
+        );
+        unregister(&alias);
+        assert!(!is_open_in_this_process(&database));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]

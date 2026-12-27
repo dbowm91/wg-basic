@@ -28,8 +28,8 @@ use crate::{
 pub enum ProjectionError {
     #[error("network policy requires an IPv4 source prefix set, found none")]
     EmptyNetworkPolicyPrefixes,
-    #[error("network policy source prefix {0} is not IPv4")]
-    NonIpv4PolicyPrefix(String),
+    #[error("network policy source prefix {0} is unspecified")]
+    UnspecifiedPolicyPrefix(String),
     #[error("interface {0} has no listen port but a present WireGuard configuration")]
     MissingListenPort(InterfaceName),
 }
@@ -226,18 +226,14 @@ fn project_network_policy(
     if policy.source_prefixes.is_empty() {
         return Err(ProjectionError::EmptyNetworkPolicyPrefixes);
     }
-    if policy
+    if let Some(offender) = policy
         .source_prefixes
         .iter()
-        .any(|prefix| prefix.network().addr().is_unspecified())
+        .find(|prefix| prefix.network().addr().is_unspecified())
     {
-        let offender = policy
-            .source_prefixes
-            .iter()
-            .map(|prefix| prefix.to_string())
-            .next()
-            .unwrap_or_default();
-        return Err(ProjectionError::NonIpv4PolicyPrefix(offender));
+        return Err(ProjectionError::UnspecifiedPolicyPrefix(
+            offender.to_string(),
+        ));
     }
     if policy.ipv6_forwarding_required
         && !policy
@@ -425,6 +421,25 @@ mod tests {
         let policy = projected.network_policy.unwrap();
         assert_eq!(policy.ipv6_forwarding, Ipv6Forwarding::Required);
         assert_eq!(policy.source_prefixes, vec![prefix]);
+    }
+
+    #[test]
+    fn projection_reports_the_unspecified_prefix_not_the_first_prefix() {
+        let mut state = state();
+        state.network_policy.as_mut().unwrap().source_prefixes = vec![
+            NetworkPrefix::new("10.8.0.0/24".parse().unwrap()),
+            NetworkPrefix::new("0.0.0.0/0".parse().unwrap()),
+        ];
+        let error = project(
+            &state,
+            crate::domain::InstallationId::new(),
+            &ClientVisibility::all_enabled(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            ProjectionError::UnspecifiedPolicyPrefix("0.0.0.0/0".into())
+        );
     }
 
     #[test]

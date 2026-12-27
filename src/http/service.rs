@@ -387,7 +387,7 @@ impl ManagementService {
         }
 
         // 3 and 4. Route and method.
-        let matched = route(head.target().path());
+        let matched = route(head.target().path_and_query());
         if !matched.accepts(head.method().as_str()) {
             // A known route reached by an unknown method says so; an unknown
             // route stays a 404 so a prober cannot enumerate the surface.
@@ -558,9 +558,12 @@ impl ManagementService {
                     super::Admission::Refused {
                         retry_after_seconds,
                     } => {
-                        return refusal(RequestRejection::Throttled {
-                            retry_after_seconds,
-                        })
+                        return refusal_for_operation(
+                            RequestRejection::Throttled {
+                                retry_after_seconds,
+                            },
+                            "enrollment",
+                        )
                     }
                     super::Admission::Allowed { .. } => {}
                 }
@@ -1090,17 +1093,22 @@ impl ManagementService {
     }
 }
 
-/// Renders a bounded refusal.
+/// Renders a bounded refusal for the login surface.
+fn refusal(rejection: RequestRejection) -> Response {
+    refusal_for_operation(rejection, "login")
+}
+
+/// Renders a bounded refusal, naming the admission surface in the log event.
 ///
 /// One literal per status class. The `Retry-After` is the only variable header,
 /// and it exists solely so a throttled client knows when to come back.
-fn refusal(rejection: RequestRejection) -> Response {
+fn refusal_for_operation(rejection: RequestRejection, operation: &'static str) -> Response {
     if matches!(rejection, RequestRejection::Throttled { .. }) {
         crate::operational::emit(
             "security.rate_limited",
             crate::operational::Severity::Warn,
             "serve",
-            "login",
+            operation,
             "throttled",
             None,
             None,
@@ -1170,7 +1178,7 @@ impl Service for ManagementService {
     /// pre-buffer so its body deadline keeps its bounded `408` answer. Each
     /// permitted route has its own bound, checked again by its handler.
     fn request_body_policy(&self, head: &RequestHead) -> RequestBodyPolicy {
-        let matched = route(head.target().path());
+        let matched = route(head.target().path_and_query());
         if !request_has_body(matched, head.method().as_str()) {
             return RequestBodyPolicy::Reject;
         }
@@ -1198,7 +1206,7 @@ impl Service for ManagementService {
             .connection()
             .remote_addr
             .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
-        let matched = route(head.target().path());
+        let matched = route(head.target().path_and_query());
         let body_limit = if matches!(matched, Route::Login) {
             LOGIN_BODY_LIMIT
         } else if matches!(matched, Route::EnrollmentConsume(_)) {

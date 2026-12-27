@@ -80,8 +80,32 @@ impl StateStore {
         // Product rows are read before the desired rewrite and written back
         // after it, because rewriting `clients`/`peers` cascades them away. A
         // plain non-product commit must not be able to erase an operator's
-        // labels, enable bits, or DNS lists.
-        let product = super::product::read_product(&transaction)?;
+        // labels, enable bits, or DNS lists -- but rows whose interface/client
+        // no longer exists must be pruned or write_product would violate its
+        // foreign keys.
+        let mut product = super::product::read_product(&transaction)?;
+        product.interfaces.retain(|interface_id, _| {
+            next_state
+                .interfaces
+                .iter()
+                .any(|interface| interface.id == *interface_id)
+        });
+        product
+            .network_operational_enabled
+            .retain(|interface_id, _| {
+                next_state
+                    .interfaces
+                    .iter()
+                    .any(|interface| interface.id == *interface_id)
+            });
+        product.clients.retain(|client_id, _| {
+            next_state
+                .interfaces
+                .iter()
+                .flat_map(|interface| interface.clients.iter())
+                .any(|client| client.id == *client_id)
+        });
+        super::product::validate_product(&next_state, &product)?;
 
         write_desired_for_transaction(&transaction, &next_state)?;
         super::product::write_product(&transaction, &product)?;
@@ -941,4 +965,130 @@ fn query_prefixes_for(
         .collect::<Result<Vec<_>, _>>()
         .map_err(StateError::database)?;
     values.iter().map(|value| parse_prefix(value)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        domain::{
+            ClientId, DataplaneProtocol, DesiredClient, DesiredInterface, DesiredPeer, InterfaceId,
+            LinkLifecycle, NetworkPrefix, OwnershipDeclaration, PeerId, PrivateKey, PublicKey,
+            INITIAL_DESIRED_GENERATION,
+        },
+        product::{AdvertisedEndpoint, AuditAction, ClientLabel},
+        state::{ClientProductRecord, InterfaceProductState, ProductAudit},
+    };
+
+    fn populated_state() -> DesiredState {
+        let peer_id = PeerId::new();
+        let address: ipnet::IpNet = "10.8.0.2/32".parse().unwrap();
+        DesiredState {
+            interfaces: vec![DesiredInterface {
+                id: InterfaceId::new(),
+                name: "wg0".parse().unwrap(),
+                dataplane_protocol: DataplaneProtocol::WireGuard,
+                amnezia_profile: None,
+                ownership: OwnershipDeclaration::Managed,
+                lifecycle: LinkLifecycle::Present,
+                admin_up: Some(true),
+                private_key: PrivateKey::new("yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=".into())
+                    .unwrap(),
+                listen_port: Some(51820),
+                manage_all_peers: true,
+                tunnel_prefixes: vec![NetworkPrefix::new("10.8.0.0/24".parse().unwrap())],
+                addresses: Vec::new(),
+                routes: Vec::new(),
+                peers: vec![DesiredPeer {
+                    id: peer_id,
+                    public_key: PublicKey::new(
+                        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                    )
+                    .unwrap(),
+                    private_key: None,
+                    preshared_key: None,
+                    allowed_ips: vec![NetworkPrefix::new(address)],
+                    persistent_keepalive_seconds: None,
+                    endpoint: None,
+                }],
+                clients: vec![DesiredClient {
+                    id: ClientId::new(),
+                    peer_id,
+                    assigned_address: address,
+                    assigned_ipv6_address: None,
+                    route_policy: Default::default(),
+                    dataplane_protocol: DataplaneProtocol::WireGuard,
+                }],
+            }],
+            client_routes: Default::default(),
+            network_policy: None,
+        }
+    }
+
+    #[test]
+    fn a_plain_mutate_prunes_product_rows_for_removed_entities() {
+        let root =
+            std::env::temp_dir().join(format!("wg-basic-mutate-prune-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        crate::state::privacy::restrict_directory(&root).unwrap();
+        let store = StateStore::initialize(root.join("state.db")).unwrap();
+
+        let initial = store
+            .mutate(INITIAL_DESIRED_GENERATION, |_| Ok(populated_state()))
+            .unwrap();
+        let interface_id = initial.state.interfaces[0].id;
+        let client_id = initial.state.interfaces[0].clients[0].id;
+
+        let with_product = store
+            .mutate_product(initial.generation, None, |state, product| {
+                product.interfaces.insert(
+                    interface_id,
+                    InterfaceProductState {
+                        interface_id,
+                        advertised_endpoint: AdvertisedEndpoint::new("vpn.example.com", 51820)
+                            .unwrap(),
+                    },
+                );
+                product
+                    .network_operational_enabled
+                    .insert(interface_id, true);
+                product.clients.insert(
+                    client_id,
+                    ClientProductRecord::new(ClientLabel::new("laptop").unwrap(), 1),
+                );
+                Ok((
+                    state.clone(),
+                    ProductAudit::client(AuditAction::ClientUpdate, client_id),
+                ))
+            })
+            .unwrap();
+
+        let without_client = store
+            .mutate(with_product.generation, |state| {
+                let mut next = state.clone();
+                next.interfaces[0].clients.clear();
+                Ok(next)
+            })
+            .unwrap();
+        let product = store.load_product().unwrap().state;
+        assert!(product.clients.is_empty());
+        assert!(product.interfaces.contains_key(&interface_id));
+        assert_eq!(
+            product.network_operational_enabled.get(&interface_id),
+            Some(&true)
+        );
+
+        store
+            .mutate(without_client.generation, |state| {
+                let mut next = state.clone();
+                next.interfaces.clear();
+                Ok(next)
+            })
+            .unwrap();
+        let product = store.load_product().unwrap().state;
+        assert!(product.interfaces.is_empty());
+        assert!(product.network_operational_enabled.is_empty());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -138,8 +138,21 @@ pub(super) fn recovery_snapshot(
     if fs::symlink_metadata(&target).is_ok() {
         return Ok(());
     }
+    // Another opener may have completed the migration after the caller read
+    // `from_version`. A snapshot labelled with that version must not be taken
+    // from a database that has already moved past it.
+    let current_on_connection: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(StateError::database)?;
+    if current_on_connection != current {
+        return Ok(());
+    }
 
-    let staging = target.with_extension(format!("partial.{}", std::process::id()));
+    let target_name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state.db.pre-migration".to_owned());
+    let staging = target.with_file_name(format!("{target_name}.partial.{}", uuid::Uuid::new_v4()));
     let outcome = (|| -> Result<(), StateError> {
         crate::state::privacy::create_secret_file(&staging)
             .map_err(|_| StateError::Corrupt("recovery snapshot could not be created"))?;
@@ -155,20 +168,32 @@ pub(super) fn recovery_snapshot(
                 .run_to_completion(64, std::time::Duration::from_millis(0), None)
                 .map_err(StateError::database)?;
         }
+        let copied_version: i64 = destination
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(StateError::database)?;
         destination
             .close()
             .map_err(|(_, _)| StateError::Corrupt("recovery snapshot could not be finalized"))?;
+        if copied_version != from_version {
+            // The source migrated between the version read and the backup.
+            return Ok(());
+        }
         crate::state::privacy::restrict_secret(&staging)
             .map_err(|_| StateError::Corrupt("recovery snapshot permissions are unsafe"))?;
-        fs::rename(&staging, &target)
-            .map_err(|_| StateError::Corrupt("recovery snapshot could not be installed"))
+        // Install without replacing an existing snapshot; a concurrent opener
+        // that got here first owns the retained artifact for this version.
+        match fs::hard_link(&staging, &target) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(_) => Err(StateError::Corrupt(
+                "recovery snapshot could not be installed",
+            )),
+        }
     })();
 
-    if outcome.is_err() {
-        // Only this operation's own staging artifact is removed. A failure here
-        // must not prevent the migration from running on the original database.
-        let _ = fs::remove_file(&staging);
-    }
+    // The staging link belongs to this operation alone. Removing it is safe on
+    // success (the target hard link remains) and on every failure path.
+    let _ = fs::remove_file(&staging);
     outcome
 }
 
@@ -238,34 +263,52 @@ fn apply_migrations_with(
     available: &[Migration],
     after_migrations: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), StateError>,
 ) -> Result<(), StateError> {
-    let current: i64 = connection
+    let supported = available.last().map_or(0, |migration| migration.version);
+    let initial: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(StateError::database)?;
+    if initial < 0 {
+        return Err(StateError::SchemaVersionInvalid(initial));
+    }
+    if initial > supported {
+        return Err(StateError::SchemaTooNew {
+            found: initial,
+            supported,
+        });
+    }
+    if available
+        .iter()
+        .all(|migration| migration.version <= initial)
+    {
+        return Ok(());
+    }
 
+    // IMMEDIATE avoids a read-then-write snapshot upgrade race. The version
+    // and pending list are recomputed inside the lock because another opener
+    // may have finished the same migrations while this connection waited for
+    // the write transaction.
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(StateError::database)?;
+    let current: i64 = transaction
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(StateError::database)?;
     if current < 0 {
         return Err(StateError::SchemaVersionInvalid(current));
     }
-    let supported = available.last().map_or(0, |migration| migration.version);
     if current > supported {
         return Err(StateError::SchemaTooNew {
             found: current,
             supported,
         });
     }
-
     let pending: Vec<&Migration> = available
         .iter()
         .filter(|migration| migration.version > current)
         .collect();
     if pending.is_empty() {
-        return Ok(());
+        return transaction.commit().map_err(StateError::database);
     }
-
-    // IMMEDIATE avoids a read-then-write snapshot upgrade race for the
-    // read-validate-write sequence below.
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(StateError::database)?;
 
     for migration in pending {
         transaction
@@ -311,6 +354,11 @@ pub(super) fn initialize_at_version(path: &Path, through_version: i64) -> Result
     // Portable: canonicalize macOS symlink components before NOFOLLOW.
     let canonical = (|| -> Result<std::path::PathBuf, StateError> {
         let parent = path.parent().ok_or(StateError::MissingPath)?;
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
         let canonical_parent =
             std::fs::canonicalize(parent).map_err(|_| StateError::DatabaseOpenFailed)?;
         let file_name = path.file_name().ok_or(StateError::MissingPath)?;
@@ -348,6 +396,55 @@ pub(super) fn initialize_at_version(path: &Path, through_version: i64) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_concurrent_opener_does_not_replay_migrations_that_already_landed() {
+        let root =
+            std::env::temp_dir().join(format!("wg-basic-migration-race-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        crate::state::privacy::restrict_directory(&root).unwrap();
+        let path = root.join("state.db");
+        initialize_at_version(&path, 1).unwrap();
+
+        let mut stale = Connection::open(&path).unwrap();
+        configure(&stale).unwrap();
+        let mut winner = Connection::open(&path).unwrap();
+        configure(&winner).unwrap();
+
+        // The winner holds an uncommitted transaction that migrates the
+        // database to head, while the other opener still sees version 1.
+        let transaction = winner
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        for migration in MIGRATIONS.iter().filter(|migration| migration.version > 1) {
+            transaction.execute_batch(migration.sql).unwrap();
+            transaction
+                .pragma_update(None, "user_version", migration.version)
+                .unwrap();
+        }
+
+        let handle = std::thread::spawn(move || {
+            apply_migrations_with(&mut stale, MIGRATIONS, |_| {
+                panic!("a database already at head must not be re-seeded")
+            })
+        });
+        // Let the waiting opener read the pre-commit version and block on its
+        // IMMEDIATE transaction before the winner commits.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        transaction.commit().unwrap();
+        handle
+            .join()
+            .unwrap()
+            .expect("the waiting opener must observe the committed schema");
+
+        let connection = Connection::open(&path).unwrap();
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, MIGRATIONS.last().unwrap().version);
+        drop(connection);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn a_seed_failure_rolls_back_the_migrations_atomically() {

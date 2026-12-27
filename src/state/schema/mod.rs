@@ -125,6 +125,13 @@ fn restrict_sqlite_sidecars(database: &Path) -> Result<(), StateError> {
 /// caller must instead refuse.
 fn canonical_db_path(path: &Path) -> Result<std::path::PathBuf, StateError> {
     let parent = path.parent().ok_or(StateError::MissingPath)?;
+    // A bare relative file name (`state.db`) has an empty parent, which means
+    // the current directory rather than an uncanonicalizable empty path.
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     let canonical_parent =
         std::fs::canonicalize(parent).map_err(|_| StateError::MissingParent {
             path: parent.display().to_string(),
@@ -138,6 +145,16 @@ fn canonical_db_path(path: &Path) -> Result<std::path::PathBuf, StateError> {
 #[cfg(test)]
 fn fs_canonicalize_existing(path: &Path) -> Result<std::path::PathBuf, StateError> {
     std::fs::canonicalize(path).map_err(|_| StateError::DatabaseOpenFailed)
+}
+
+/// Builds a genuine historical database at `through_version` for tests in
+/// sibling modules that cannot reach the private migration runner.
+#[cfg(test)]
+pub(crate) fn initialize_at_version_for_test(
+    path: &Path,
+    through_version: i64,
+) -> Result<(), StateError> {
+    migrations::initialize_at_version(path, through_version)
 }
 
 /// Applies the hardened connection contract without running any migration.
@@ -337,6 +354,18 @@ mod tests {
     fn current_test_uid() -> u32 {
         // Portable: `geteuid` on Linux and Darwin; no `/proc` read.
         crate::state::privacy::current_uid()
+    }
+
+    #[test]
+    fn a_bare_relative_database_name_uses_the_current_directory() {
+        let expected = std::fs::canonicalize(Path::new("."))
+            .unwrap()
+            .join("state.db");
+        assert_eq!(
+            canonical_db_path(Path::new("state.db")).unwrap(),
+            expected,
+            "an empty parent means the current directory"
+        );
     }
 
     #[test]
@@ -1169,6 +1198,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(user_version_of(&snapshot), 1);
+    }
+
+    #[test]
+    fn a_stale_partial_snapshot_does_not_block_or_get_deleted() {
+        let temp = TempDir::new();
+        migrations::initialize_at_version(&temp.db(), 1).unwrap();
+        let connection = Connection::open(temp.db()).unwrap();
+        let stale = recovery_snapshot_path(&temp.db(), 1)
+            .with_extension(format!("partial.{}", std::process::id()));
+        fs::create_dir(&stale).unwrap();
+        fs::write(stale.join("foreign"), b"someone else's data").unwrap();
+
+        recovery_snapshot(&connection, &temp.db(), 1, 2).unwrap();
+
+        let expected = recovery_snapshot_path(&temp.db(), 1);
+        assert!(expected.is_file(), "the snapshot must still be installed");
+        assert!(
+            stale.is_dir() && stale.join("foreign").is_file(),
+            "a crash-left staging artifact must not block or be removed"
+        );
     }
 
     #[test]

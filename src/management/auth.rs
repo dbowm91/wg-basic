@@ -209,7 +209,7 @@ impl<'a> AuthService<'a> {
         let existing = self
             .store
             .principal_by_username(&username)
-            .map_err(map_store_error)?;
+            .map_err(|_| AuthError::StorageUnavailable)?;
         match existing {
             Some(principal) => {
                 // Reset and revocation are one transaction: a password change
@@ -226,7 +226,12 @@ impl<'a> AuthService<'a> {
             None => {
                 // Refusing a second distinct username keeps "who can log in" a single
                 // answer rather than a list an operator has to audit.
-                if self.store.principal_count().map_err(map_store_error)? > 0 {
+                if self
+                    .store
+                    .principal_count()
+                    .map_err(|_| AuthError::StorageUnavailable)?
+                    > 0
+                {
                     return Err(AuthError::PrincipalExists);
                 }
                 self.store
@@ -346,14 +351,17 @@ impl<'a> AuthService<'a> {
 
     /// The safe operator-facing projection of the local administrator.
     pub fn status(&self) -> Result<Option<AdminStatus>, AuthError> {
-        let count = self.store.principal_count().map_err(map_store_error)?;
+        let count = self
+            .store
+            .principal_count()
+            .map_err(|_| AuthError::StorageUnavailable)?;
         if count == 0 {
             return Ok(None);
         }
         let principal = self
             .store
             .principals()
-            .map_err(map_store_error)?
+            .map_err(|_| AuthError::StorageUnavailable)?
             .into_iter()
             .next()
             .ok_or(AuthError::NoPrincipal)?;
@@ -361,7 +369,10 @@ impl<'a> AuthService<'a> {
             principal_id: principal.id,
             username: principal.username,
             enabled: principal.enabled,
-            live_sessions: self.store.session_count().map_err(map_store_error)?,
+            live_sessions: self
+                .store
+                .live_session_count(now_seconds())
+                .map_err(|_| AuthError::StorageUnavailable)?,
             created_at: principal.created_at,
             updated_at: principal.updated_at,
         }))
@@ -403,16 +414,13 @@ fn validate_username(username: &str) -> Result<String, AuthError> {
     Ok(trimmed.to_owned())
 }
 
-/// Maps a storage failure onto an authentication failure.
+/// Maps a storage failure on a session path onto an authentication failure.
 ///
-/// The database error is deliberately dropped rather than rendered: a caller on
-/// the other side of an HTTP boundary must not be able to distinguish "the
-/// database is broken" from "those credentials were wrong".
+/// The database error is deliberately dropped rather than rendered: a caller
+/// resolving or revoking a session must not be able to distinguish "the
+/// database is broken" from "the session is invalid". Operator-facing
+/// provisioning and status commands report `StorageUnavailable` directly.
 fn map_store_error(_error: StateError) -> AuthError {
-    // Every storage failure collapses into one answer on purpose. A caller on the
-    // other side of an HTTP boundary must not be able to distinguish "the
-    // database is broken" from "those credentials were wrong", and a distinct
-    // variant for storage trouble would do exactly that.
     AuthError::CredentialsRejected
 }
 
@@ -1001,6 +1009,76 @@ mod tests {
         assert!(
             status.is_none(),
             "nothing is provisioned yet, got {status:?}"
+        );
+    }
+
+    #[test]
+    fn status_counts_only_live_sessions() {
+        let (_dir, store) = store();
+        let auth = AuthService::new(&store);
+        let principal = auth.set_password("admin", PASSWORD).unwrap();
+        let now = now_seconds();
+        store
+            .insert_session(
+                &SessionRecord {
+                    id: SessionId::new(),
+                    principal_id: principal.id,
+                    csrf_token: CsrfToken::generate().unwrap(),
+                    created_at: now - 600,
+                    expires_at: now - 1,
+                },
+                &SessionToken::generate().unwrap().digest(),
+            )
+            .unwrap();
+
+        let status = auth.status().unwrap().expect("an administrator exists");
+        assert_eq!(
+            status.live_sessions, 0,
+            "an expired session is not live even before it is pruned"
+        );
+        assert_eq!(
+            store.session_count().unwrap(),
+            1,
+            "the expired row is still stored until a lookup or sweep removes it"
+        );
+
+        auth.authenticate("admin", PASSWORD).unwrap();
+        let status = auth.status().unwrap().expect("an administrator exists");
+        assert_eq!(status.live_sessions, 1);
+    }
+
+    #[test]
+    fn status_reports_storage_unavailable_when_sessions_cannot_be_read() {
+        let (dir, store) = store();
+        let auth = AuthService::new(&store);
+        auth.set_password("admin", PASSWORD).unwrap();
+        {
+            let connection = rusqlite::Connection::open(dir.db()).unwrap();
+            connection.execute("DROP TABLE admin_sessions", []).unwrap();
+        }
+        assert_eq!(
+            auth.status().err(),
+            Some(AuthError::StorageUnavailable),
+            "a broken credential store is an outage, not a missing administrator"
+        );
+    }
+
+    #[test]
+    fn set_password_reports_storage_unavailable_when_principals_cannot_be_read() {
+        let (dir, store) = store();
+        let auth = AuthService::new(&store);
+        auth.set_password("admin", PASSWORD).unwrap();
+        {
+            let connection = rusqlite::Connection::open(dir.db()).unwrap();
+            connection
+                .execute("DROP TABLE admin_principals", [])
+                .unwrap();
+        }
+        assert_eq!(
+            auth.set_password("admin", "another long enough password")
+                .err(),
+            Some(AuthError::StorageUnavailable),
+            "a broken credential store must not look like rejected credentials"
         );
     }
 }

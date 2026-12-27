@@ -443,6 +443,21 @@ impl StateStore {
             .map_err(StateError::database)
     }
 
+    /// How many sessions are live at `now` (Unix seconds).
+    ///
+    /// A session is already invalid on its expiry second, so this mirrors
+    /// `SessionRecord::is_expired_at` without deleting any row.
+    pub fn live_session_count(&self, now: i64) -> Result<i64, StateError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM admin_sessions WHERE expires_at > ?1",
+                [now],
+                |row| row.get(0),
+            )
+            .map_err(StateError::database)
+    }
+
     /// How many sessions are currently persisted.
     pub fn session_count(&self) -> Result<i64, StateError> {
         let connection = self.lock()?;

@@ -87,9 +87,11 @@ impl ServiceLease {
 fn lock_path(state: &Path, suffix: &str) -> Result<PathBuf, LeaseError> {
     let absolute = std::path::absolute(state).map_err(|_| LeaseError::Io)?;
     let name = absolute.file_name().ok_or(LeaseError::Unsafe)?;
+    let parent = absolute.parent().ok_or(LeaseError::Unsafe)?;
+    let parent = fs::canonicalize(parent).map_err(|_| LeaseError::Io)?;
     let mut lock_name = name.to_os_string();
     lock_name.push(suffix);
-    Ok(absolute.with_file_name(lock_name))
+    Ok(parent.join(lock_name))
 }
 
 fn lock_file(path: &Path, exclusive: bool, annotate: bool) -> Result<FileLock, LeaseError> {

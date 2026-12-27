@@ -496,15 +496,19 @@ pub const CSRF_HEADER: &str = "x-wg-basic-csrf";
 /// host, plus any extra loopback spellings the operator's browser might use.
 fn allowed_hosts_for(canonical: &CanonicalOrigin, extra_loopback: &[&str]) -> Vec<String> {
     let mut hosts = vec![canonical.implied_host_header()];
-    // The bare host is accepted as well, so `https://vpn.example.com` and an
-    // explicit `:443` are not distinguished by the browser's Host header.
+    // A browser or proxy may spell the scheme's default port explicitly, so
+    // both the implied form and the explicit one name the same origin.
     if canonical.port
         == match canonical.scheme {
             OriginScheme::Https => 443,
             OriginScheme::Http => 80,
         }
     {
-        hosts.push(format_host(&canonical.host));
+        hosts.push(format!(
+            "{}:{}",
+            format_host(&canonical.host),
+            canonical.port
+        ));
     }
     for extra in extra_loopback {
         hosts.push((*extra).to_owned());
@@ -657,6 +661,10 @@ mod tests {
         assert!(policy.is_secure());
         assert_eq!(policy.session_cookie_name(), SESSION_COOKIE_SECURE_NAME);
         assert!(policy.accepts_host("vpn.example.com"));
+        assert!(
+            policy.accepts_host("vpn.example.com:443"),
+            "an explicit default port names the same origin"
+        );
         assert!(policy.accepts_origin("https://vpn.example.com"));
         // The internal port is not part of the external origin, so a browser
         // using it is not the canonical origin.

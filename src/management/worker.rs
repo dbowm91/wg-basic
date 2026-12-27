@@ -1349,7 +1349,14 @@ fn expire_due(runtime: &ManagementRuntime) -> Result<(), ManagementError> {
     Ok(())
 }
 
-/// How long to sleep until the soonest future deadline, if any client has one.
+/// How long to sleep until the next expiry check.
+///
+/// Any enabled client with a deadline keeps a wake scheduled, including one
+/// that is already due: a failed expiry commit is retried after this bounded
+/// interval instead of waiting for an unrelated command. A future deadline
+/// waits until that second.
+const EXPIRY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
 fn expiry_wait(runtime: &ManagementRuntime) -> Option<Duration> {
     let product = runtime.store().load_product().ok()?;
     let now = crate::state::now_seconds();
@@ -1359,9 +1366,12 @@ fn expiry_wait(runtime: &ManagementRuntime) -> Option<Duration> {
         .values()
         .filter(|record| record.settings.enabled.is_enabled())
         .filter_map(|record| record.expires_at)
-        .filter(|deadline| *deadline > now)
         .min()?;
-    Some(Duration::from_secs((soonest - now).max(1) as u64))
+    if soonest <= now {
+        Some(EXPIRY_RETRY_INTERVAL)
+    } else {
+        Some(Duration::from_secs((soonest - now) as u64))
+    }
 }
 
 fn serve(
@@ -2101,5 +2111,76 @@ mod tests {
             client_routes: Default::default(),
             network_policy: None,
         }
+    }
+
+    #[test]
+    fn an_overdue_expiry_keeps_a_bounded_retry_scheduled() {
+        let temp = TempDir::new();
+        let now = crate::state::now_seconds();
+        let mut state = minimal_managed_state();
+        let peer_id = crate::domain::PeerId::new();
+        let client_id = crate::domain::ClientId::new();
+        let address: ipnet::IpNet = "10.8.0.2/32".parse().unwrap();
+        let interface = &mut state.interfaces[0];
+        interface
+            .tunnel_prefixes
+            .push("10.8.0.0/24".parse().unwrap());
+        interface.manage_all_peers = true;
+        interface.peers.push(crate::domain::DesiredPeer {
+            id: peer_id,
+            public_key: crate::domain::PublicKey::new(
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            )
+            .unwrap(),
+            private_key: None,
+            preshared_key: None,
+            allowed_ips: vec![crate::domain::NetworkPrefix::new(address)],
+            persistent_keepalive_seconds: None,
+            endpoint: None,
+        });
+        interface.clients.push(crate::domain::DesiredClient {
+            id: client_id,
+            peer_id,
+            assigned_address: address,
+            assigned_ipv6_address: None,
+            route_policy: Default::default(),
+            dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
+        });
+
+        let store = StateStore::initialize(temp.db()).unwrap();
+        let generation = store.load().unwrap().generation;
+        store
+            .mutate_product(generation, None, |_, product| {
+                let mut record = crate::state::ClientProductRecord::new(
+                    crate::product::ClientLabel::new("expiring").unwrap(),
+                    now - 100,
+                );
+                record.expires_at = Some(now - 10);
+                product.clients.insert(client_id, record);
+                Ok((
+                    state,
+                    crate::state::ProductAudit::client(
+                        crate::product::AuditAction::ClientCreate,
+                        client_id,
+                    ),
+                ))
+            })
+            .unwrap();
+        drop(store);
+
+        let runtime = ManagementRuntime::open(&temp.db(), absent_socket(&temp)).unwrap();
+        assert_eq!(
+            expiry_wait(&runtime),
+            Some(EXPIRY_RETRY_INTERVAL),
+            "an enabled client past its deadline must keep the retry wake alive"
+        );
+
+        let empty = TempDir::new();
+        let empty_runtime = ManagementRuntime::open(&empty.db(), absent_socket(&empty)).unwrap();
+        assert_eq!(
+            expiry_wait(&empty_runtime),
+            None,
+            "no stored deadline means no wake timer"
+        );
     }
 }

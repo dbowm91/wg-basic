@@ -356,28 +356,41 @@ fn backup_artifacts_are_owner_only_and_leave_no_temporary_files() {
 }
 
 #[test]
-fn a_failed_backup_removes_only_its_own_temporary_artifact() {
+fn a_stale_pid_temporary_artifact_does_not_block_backup_and_is_preserved() {
     let temp = TempDir::new();
     let (store, _) = seed(&temp.db(), 2);
 
-    // Occupy the deterministic staging name with a directory. The backup cannot
-    // create its artifact there, and its cleanup must not remove what it did
-    // not create.
-    let staging = temp
+    // A crash-left artifact from an older process with the same PID must not
+    // collide with the now-unique staging name, and cleanup must not delete
+    // files this operation did not create.
+    let legacy = temp
         .path()
         .join(format!(".second.db.backup.{}", std::process::id()));
-    fs::create_dir(&staging).unwrap();
-    fs::write(staging.join("foreign"), b"someone else's data").unwrap();
+    fs::create_dir(&legacy).unwrap();
+    fs::write(legacy.join("foreign"), b"someone else's data").unwrap();
 
-    let error = store.backup(temp.path().join("second.db")).unwrap_err();
+    let destination = temp.path().join("second.db");
+    store
+        .backup(&destination)
+        .expect("a stale PID artifact must not block a backup");
 
+    assert!(destination.is_file());
     assert!(
-        staging.is_dir() && staging.join("foreign").is_file(),
-        "a failed backup must not delete files it does not own"
+        legacy.is_dir() && legacy.join("foreign").is_file(),
+        "a backup must not delete files it does not own"
     );
-    // ...and the destination was never created.
-    assert!(!temp.path().join("second.db").exists());
-    assert!(!error.to_string().is_empty());
+    let mut remaining = artifacts_in(temp.path());
+    remaining.retain(|name| {
+        name != &format!(".second.db.backup.{}", std::process::id()) && name != "second.db"
+    });
+    assert_eq!(
+        remaining,
+        vec![
+            "state.db".to_owned(),
+            "state.db.maintenance.lock".to_owned()
+        ],
+        "no staging artifact may leak beside its destination"
+    );
 }
 
 // ---------------------------------------------------------------------------

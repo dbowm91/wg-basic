@@ -30,13 +30,24 @@ pub struct MaintenanceLease {
     _file: nix::fcntl::Flock<File>,
 }
 
+/// Resolves the lock path against the canonical parent directory.
+///
+/// The state database is opened through its canonical parent, so resolving the
+/// lock's parent the same way makes a symlinked parent alias the same lock
+/// rather than bypassing it. The final file name is preserved.
+fn lock_path_for_state(state: &Path, suffix: &str) -> Result<PathBuf, LeaseError> {
+    let absolute = std::path::absolute(state).map_err(|_| LeaseError::Io)?;
+    let name = absolute.file_name().ok_or(LeaseError::Unsafe)?;
+    let parent = absolute.parent().ok_or(LeaseError::Unsafe)?;
+    let parent = fs::canonicalize(parent).map_err(|_| LeaseError::Io)?;
+    let mut lock_name = name.to_os_string();
+    lock_name.push(suffix);
+    Ok(parent.join(lock_name))
+}
+
 impl MaintenanceLease {
     pub fn path_for_state(state: &Path) -> Result<PathBuf, LeaseError> {
-        let absolute = std::path::absolute(state).map_err(|_| LeaseError::Io)?;
-        let name = absolute.file_name().ok_or(LeaseError::Unsafe)?;
-        let mut lock_name = name.to_os_string();
-        lock_name.push(".maintenance.lock");
-        Ok(absolute.with_file_name(lock_name))
+        lock_path_for_state(state, ".maintenance.lock")
     }
 
     pub fn shared(state: &Path) -> Result<Self, LeaseError> {
@@ -80,11 +91,7 @@ impl MaintenanceLease {
 
 impl ServiceLease {
     pub fn path_for_state(state: &Path) -> Result<PathBuf, LeaseError> {
-        let absolute = std::path::absolute(state).map_err(|_| LeaseError::Io)?;
-        let name = absolute.file_name().ok_or(LeaseError::Unsafe)?;
-        let mut lease_name = name.to_os_string();
-        lease_name.push(".serve.lock");
-        Ok(absolute.with_file_name(lease_name))
+        lock_path_for_state(state, ".serve.lock")
     }
 
     pub fn acquire(state: &Path) -> Result<Self, LeaseError> {
@@ -227,6 +234,48 @@ mod tests {
             Err(LeaseError::Busy)
         ));
         drop(exclusive);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_resolves_a_symlinked_parent_to_the_same_canonical_lock() {
+        use std::os::unix::fs::symlink;
+
+        let root =
+            std::env::temp_dir().join(format!("wg-basic-lease-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let real = root.join("real");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = root.join("link");
+        symlink(&real, &link).unwrap();
+
+        let linked_state = link.join("state.db");
+        let direct_state = real.join("state.db");
+        let maintenance = MaintenanceLease::shared(&linked_state).unwrap();
+        let lease = ServiceLease::acquire(&linked_state).unwrap();
+        assert_eq!(
+            lease.path(),
+            direct_state.with_file_name("state.db.serve.lock")
+        );
+        assert!(
+            ServiceLease::is_held(&direct_state).unwrap(),
+            "the canonical path must observe the lease acquired through a symlinked parent"
+        );
+        assert!(matches!(
+            ServiceLease::acquire(&direct_state),
+            Err(LeaseError::Busy)
+        ));
+        assert!(matches!(
+            MaintenanceLease::exclusive(&direct_state),
+            Err(LeaseError::Busy)
+        ));
+        drop(maintenance);
+        drop(lease);
+        assert!(!ServiceLease::is_held(&direct_state).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 }

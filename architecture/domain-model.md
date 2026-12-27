@@ -212,7 +212,7 @@ validates. `"wg0"` and 15-char names pass; 16-char names and
   order (deterministic), requires a listen port for present links
   (`MissingListenPort`), maps a present/absent lifecycle to
   `Some`/`None` WireGuard configuration, re-validates policy prefixes
-  (`EmptyNetworkPolicyPrefixes` / `NonIpv4PolicyPrefix`), translates domain
+  (`EmptyNetworkPolicyPrefixes` / `UnspecifiedPolicyPrefix`), translates domain
   intent enums into the kernel-facing `reconcile`/`firewall` enums, derives
   each interface's `OwnerTag::new(installation_id, interface.id)`, and
   withholds disabled clients' peers via an explicit `ClientVisibility` peer

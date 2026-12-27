@@ -394,6 +394,18 @@ async fn an_unknown_route_is_a_bounded_404_on_the_wire() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_suffix_is_an_unknown_route() {
+    let scratch = Scratch::new();
+    let harness = Harness::start(&scratch).await;
+    for target in ["/healthz?x=1", "/assets/app.css?v=2", "/api/v1/session?x=1"] {
+        let reply = harness.get(target);
+        assert_eq!(reply.status, 404, "{target} must not match a route");
+        assert_eq!(reply.body, "not found", "{target}");
+    }
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unsupported_method_is_refused_with_405_and_a_bounded_body() {
     let scratch = Scratch::new();
     let harness = Harness::start(&scratch).await;

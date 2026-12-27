@@ -79,3 +79,9 @@ pub const DEFAULT_STATE_PATH: &str = "/var/lib/wg-basic/state.db";
 pub fn secret_file_owned_here(path: &std::path::Path) -> bool {
     privacy::secret_file_owned_by_us(path)
 }
+
+/// Test-only probe for the in-process open registry.
+#[cfg(test)]
+pub(crate) fn is_open_in_this_process_for_test(path: &std::path::Path) -> bool {
+    inuse::is_open_in_this_process(path)
+}

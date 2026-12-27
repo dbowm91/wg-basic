@@ -746,10 +746,12 @@ fn create_private_file(path: &Path) -> Result<(), StateError> {
         .map_err(|_| StateError::Corrupt("backup artifact could not be created"))
 }
 
-/// A deterministic temporary name beside the final destination.
+/// A unique temporary name beside the final destination.
 ///
 /// Beside the destination rather than in `/tmp` so the rename is within one
-/// filesystem and therefore atomic.
+/// filesystem and therefore atomic. The random suffix means a crash-left
+/// artifact from an earlier process (or a reused PID) cannot block a later
+/// backup or restore by colliding with its staging name.
 fn temporary_artifact(destination: &Path, suffix: &str) -> Result<PathBuf, StateError> {
     let parent = parent_of(destination)?;
     let name = destination
@@ -757,7 +759,7 @@ fn temporary_artifact(destination: &Path, suffix: &str) -> Result<PathBuf, State
         .ok_or(StateError::MissingPath)?
         .to_string_lossy()
         .into_owned();
-    Ok(parent.join(format!(".{name}{suffix}.{}", std::process::id())))
+    Ok(parent.join(format!(".{name}{suffix}.{}", uuid::Uuid::new_v4())))
 }
 
 /// Installs a finished artifact under its final name without overwriting.
@@ -792,12 +794,15 @@ pub fn retained_previous_path(target: &Path) -> PathBuf {
 }
 
 fn parent_of(path: &Path) -> Result<PathBuf, StateError> {
-    path.parent()
-        .map(Path::to_path_buf)
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| StateError::MissingParent {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => Ok(parent.to_path_buf()),
+        // A bare relative file name (`backup.db`) lives in the current
+        // directory, not in an unrepresentable empty parent.
+        Some(_) => Ok(PathBuf::from(".")),
+        None => Err(StateError::MissingParent {
             path: path.display().to_string(),
-        })
+        }),
+    }
 }
 
 fn read_installation_id(connection: &rusqlite::Connection) -> Result<InstallationId, StateError> {
@@ -1140,5 +1145,15 @@ mod tests {
             b"new wal"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn temporary_artifacts_are_unique_and_bare_relative_paths_use_the_current_directory() {
+        let destination = Path::new("backup.db");
+        assert_eq!(parent_of(destination).unwrap(), PathBuf::from("."));
+        let first = temporary_artifact(destination, ".backup").unwrap();
+        let second = temporary_artifact(destination, ".backup").unwrap();
+        assert_ne!(first, second, "stale staging names must not collide");
+        assert_eq!(first.parent(), Some(Path::new(".")));
     }
 }

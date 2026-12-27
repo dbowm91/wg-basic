@@ -608,7 +608,11 @@ pub(crate) fn read_product_at_schema(
     schema_version: i64,
 ) -> Result<ProductState, StateError> {
     let mut interfaces = BTreeMap::new();
-    {
+    let mut clients = BTreeMap::new();
+    // Migration 003 introduced the product tables. A genuine v1/v2 history
+    // simply has none of them, so its product view is empty rather than an
+    // error.
+    if schema_version >= 3 {
         let mut statement = connection
             .prepare(
                 "SELECT interface_id, advertised_host, advertised_port
@@ -639,10 +643,7 @@ pub(crate) fn read_product_at_schema(
                 },
             );
         }
-    }
 
-    let mut clients = BTreeMap::new();
-    {
         let expires_column = if schema_version >= 9 {
             ", expires_at"
         } else {

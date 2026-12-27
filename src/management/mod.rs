@@ -110,3 +110,10 @@ pub fn remove_scratch(path: &std::path::Path) {
 pub fn make_directory(path: &std::path::Path) {
     std::fs::create_dir(path).unwrap();
 }
+
+/// Test-only probe used by HTTP lifecycle tests to prove the worker released
+/// the state store. It lives here so `src/http/` never names the state module.
+#[cfg(test)]
+pub(crate) fn state_open_in_this_process_for_test(path: &std::path::Path) -> bool {
+    crate::state::is_open_in_this_process_for_test(path)
+}
