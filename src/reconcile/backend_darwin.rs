@@ -35,7 +35,8 @@ use crate::wireguard::darwin_backend::{
 };
 use crate::wireguard::WireGuardBackend;
 
-use super::apply::apply_with_backend;
+use super::apply::apply_with_backend_and_cache;
+use super::psk_cache::PresharedKeyApplyCache;
 use super::ReconcileBackend;
 
 /// The maximum number of observed addresses on one managed interface.
@@ -82,6 +83,10 @@ struct Supervision {
     retained: Mutex<HashMap<String, DesiredManagedInterface>>,
     /// Serializes whole apply sequences, including a recovery re-apply.
     apply_lock: Mutex<()>,
+    /// Unobservable kernel writes already applied (preshared keys and the
+    /// AmneziaWG profile), shared with the monitor so a recovery does not
+    /// repeat writes that already succeeded.
+    psk_cache: PresharedKeyApplyCache,
     /// Whether the helper monitor has been started.
     monitor_started: AtomicBool,
 }
@@ -124,6 +129,7 @@ impl DarwinNetworkBackend {
                 helpers: Mutex::new(HashMap::new()),
                 retained: Mutex::new(HashMap::new()),
                 apply_lock: Mutex::new(()),
+                psk_cache: PresharedKeyApplyCache::default(),
                 monitor_started: AtomicBool::new(false),
             }),
             wireguard,
@@ -143,6 +149,11 @@ impl DarwinNetworkBackend {
         &self.wireguard
     }
 
+    /// The cache of unobservable kernel writes shared with the helper monitor.
+    pub(crate) fn psk_cache(&self) -> &PresharedKeyApplyCache {
+        &self.supervision.psk_cache
+    }
+
     /// Applies one desired interface and remembers it for a helper recovery.
     ///
     /// The whole sequence is serialized against a recovery re-apply, so the
@@ -156,7 +167,8 @@ impl DarwinNetworkBackend {
             .apply_lock
             .lock()
             .map_err(|_| ReconcileError::BackendFailure)?;
-        let receipt = apply_with_backend(desired, self)?;
+        let receipt =
+            apply_with_backend_and_cache(desired, self, Some(&self.supervision.psk_cache))?;
         self.remember(desired);
         Ok(receipt)
     }
@@ -881,6 +893,18 @@ mod tests {
         assert!(
             registry.get(&interface).is_none(),
             "the stale claim is gone, so a create may proceed"
+        );
+    }
+
+    #[test]
+    fn the_psk_cache_is_shared_with_the_helper_monitor() {
+        let root = protected_root("psk-cache");
+        let registry = Arc::new(RuntimeRegistry::open(&root).expect("open the registry"));
+        let backend = DarwinNetworkBackend::new(Ok(registry), Err(RegistryError::Io));
+        let monitor = backend.for_monitor();
+        assert!(
+            std::ptr::eq(backend.psk_cache(), monitor.psk_cache()),
+            "the monitor re-applies with the same unobservable-write cache"
         );
     }
 

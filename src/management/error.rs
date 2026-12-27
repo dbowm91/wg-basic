@@ -24,6 +24,9 @@ pub enum ManagementError {
     #[error("could not contact the authorized network service")]
     BackendUnavailable,
 
+    #[error("the authorized network service did not answer in time")]
+    BackendTimeout,
+
     #[error("an earlier network layer changed state and a later one failed; a fresh attempt may converge")]
     PartialFailure,
 
@@ -80,7 +83,7 @@ impl ManagementError {
     /// Classifies an error for retry policy and health projection.
     pub fn classify(&self) -> FailureClass {
         match self {
-            Self::BackendUnavailable => FailureClass::BackendUnavailable,
+            Self::BackendUnavailable | Self::BackendTimeout => FailureClass::BackendUnavailable,
             Self::PartialFailure => FailureClass::PartialFailure,
             Self::Conflict => FailureClass::Conflict,
             Self::Unauthorized | Self::Rejected => FailureClass::Refused,
@@ -97,7 +100,9 @@ impl ManagementError {
     /// `None` so a caller never invents convergence evidence for it.
     pub fn evidence_category(&self) -> Option<AttemptDisposition> {
         Some(match self {
-            Self::BackendUnavailable => AttemptDisposition::BackendUnavailable,
+            Self::BackendUnavailable | Self::BackendTimeout => {
+                AttemptDisposition::BackendUnavailable
+            }
             Self::PartialFailure => AttemptDisposition::PartialFailure,
             Self::Conflict => AttemptDisposition::StateConflict,
             Self::Unauthorized => AttemptDisposition::Unauthorized,
@@ -146,9 +151,8 @@ pub(super) fn classify_io(error: std::io::Error) -> ManagementError {
         | Kind::ConnectionReset
         | Kind::ConnectionAborted
         | Kind::BrokenPipe
-        | Kind::TimedOut
-        | Kind::Interrupted
-        | Kind::WouldBlock => ManagementError::BackendUnavailable,
+        | Kind::Interrupted => ManagementError::BackendUnavailable,
+        Kind::TimedOut | Kind::WouldBlock => ManagementError::BackendTimeout,
         Kind::PermissionDenied => ManagementError::Unauthorized,
         _ => ManagementError::Rejected,
     }
@@ -201,6 +205,25 @@ mod tests {
             FailureClass::Conflict,
             "ownership conflicts must not be retried"
         );
+    }
+
+    #[test]
+    fn a_timed_out_transport_is_a_retryable_backend_timeout() {
+        for kind in [std::io::ErrorKind::TimedOut, std::io::ErrorKind::WouldBlock] {
+            let error = classify_io(std::io::Error::new(kind, "x"));
+            assert!(matches!(error, ManagementError::BackendTimeout), "{kind:?}");
+            assert_eq!(
+                error.classify(),
+                FailureClass::BackendUnavailable,
+                "{kind:?}"
+            );
+            assert_eq!(
+                error.evidence_category(),
+                Some(AttemptDisposition::BackendUnavailable),
+                "{kind:?}"
+            );
+            assert!(!error.is_fatal_without_authority(), "{kind:?}");
+        }
     }
 
     #[test]

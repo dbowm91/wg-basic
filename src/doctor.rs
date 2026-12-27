@@ -171,6 +171,26 @@ impl DoctorReport {
         }
     }
 
+    /// Exit status when advisory diagnostics may be allowed through.
+    ///
+    /// The serve unit's pre-start check passes `--allow-warnings` so
+    /// recoverable advisories — including an interface that has not been
+    /// observed yet before the first reconcile — do not prevent the management
+    /// service from starting to reconcile them. A required failure still
+    /// blocks startup.
+    pub fn exit_code_allowing_warnings(&self, allow_warnings: bool) -> i32 {
+        if allow_warnings
+            && matches!(
+                self.overall,
+                DoctorDisposition::Warn | DoctorDisposition::Unknown
+            )
+        {
+            0
+        } else {
+            self.exit_code()
+        }
+    }
+
     pub fn render_human(&self) -> String {
         let mut output = format!("wg-basic doctor: {:?}\n", self.overall);
         for check in &self.checks {
@@ -209,6 +229,37 @@ mod tests {
         assert_eq!(report.overall, DoctorDisposition::Unknown);
         assert_eq!(report.exit_code(), 1);
         assert_eq!(report.checks[0].summary.len(), MAX_TEXT);
+    }
+
+    #[test]
+    fn allow_warnings_treats_warnings_and_unknown_as_advisory_only() {
+        fn report(disposition: DoctorDisposition) -> DoctorReport {
+            DoctorReport::new(vec![DoctorCheck::new(
+                DoctorCheckId::Netd,
+                disposition,
+                "check",
+                "evidence",
+                "remediation",
+            )])
+        }
+        for disposition in [DoctorDisposition::Warn, DoctorDisposition::Unknown] {
+            assert_eq!(report(disposition).exit_code(), 1, "{disposition:?}");
+            assert_eq!(report(disposition).exit_code_allowing_warnings(false), 1);
+            assert_eq!(
+                report(disposition).exit_code_allowing_warnings(true),
+                0,
+                "{disposition:?}"
+            );
+        }
+        assert_eq!(
+            report(DoctorDisposition::Pass).exit_code_allowing_warnings(true),
+            0
+        );
+        assert_eq!(
+            report(DoctorDisposition::Fail).exit_code_allowing_warnings(true),
+            2,
+            "a required failure still blocks startup"
+        );
     }
 
     #[test]

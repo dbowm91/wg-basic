@@ -13,6 +13,7 @@ use std::fs::File;
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::time::Duration;
 
 pub use ffi::{OsFacts, ServiceControl, SysError};
 
@@ -130,6 +131,10 @@ pub fn peek_pipe(pipe: &File) -> Result<Option<u32>, SysError> {
 }
 
 /// Connects to a pipe this product is allowed to name.
+///
+/// The returned handle is opened for overlapped I/O, so reads and writes must
+/// go through [`read_pipe`] and [`write_pipe`] instead of blocking handle
+/// operations.
 pub fn connect_pipe(name: &str) -> io::Result<File> {
     if !crate_pipe_name_ok(name) {
         return Err(io::Error::new(
@@ -138,6 +143,18 @@ pub fn connect_pipe(name: &str) -> io::Result<File> {
         ));
     }
     ffi::connect_pipe(name)
+}
+
+/// Reads from a connected pipe, waiting at most `timeout` for the read.
+///
+/// A closed write end is reported as `Ok(0)`, matching a stream at EOF.
+pub fn read_pipe(file: &File, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
+    ffi::read_pipe(file, buffer, timeout)
+}
+
+/// Writes to a connected pipe, waiting at most `timeout` for the write.
+pub fn write_pipe(file: &File, buffer: &[u8], timeout: Duration) -> io::Result<usize> {
+    ffi::write_pipe(file, buffer, timeout)
 }
 
 /// True when a pipe instance already exists. Does not close it.

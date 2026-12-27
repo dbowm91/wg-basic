@@ -172,34 +172,36 @@ pub struct InstallationNetworkReceipt {
 }
 
 impl InstallationNetworkReceipt {
-    /// Maps a layer status into the overall status.
+    /// Maps layer statuses into the overall status.
     ///
     /// `NoChange` requires both layers to need nothing. A failure after an
     /// earlier layer already changed state is a partial failure, never a
-    /// rollback: this code does not claim rollback anywhere.
+    /// rollback: this code does not claim rollback anywhere. Both layers are
+    /// consulted when one failed: a layer that already converged changed
+    /// nothing, while a layer that verified its mutation and failed
+    /// verification takes precedence over the partial-failure classification.
     fn overall(
         interface: &ApplyReceipt,
         firewall: &FirewallApplyReceipt,
         failed_layer: Option<AggregateLayer>,
     ) -> AggregateStatus {
-        match failed_layer {
-            Some(AggregateLayer::Firewall) => match interface.status {
-                ApplyStatus::NoChange => AggregateStatus::FailedBeforeMutation,
-                ApplyStatus::VerificationFailed => AggregateStatus::VerificationFailed,
-                _ => AggregateStatus::PartialFailure,
-            },
-            Some(AggregateLayer::Interface) => match interface.status {
-                ApplyStatus::VerificationFailed => AggregateStatus::VerificationFailed,
-                ApplyStatus::NoChange => AggregateStatus::FailedBeforeMutation,
-                _ => AggregateStatus::PartialFailure,
-            },
-            None => match (interface.status, firewall.status) {
-                (ApplyStatus::NoChange, crate::reconcile::ApplyStatus::NoChange) => {
-                    AggregateStatus::NoChange
-                }
+        if failed_layer.is_none() {
+            return match (interface.status, firewall.status) {
+                (ApplyStatus::NoChange, ApplyStatus::NoChange) => AggregateStatus::NoChange,
                 _ => AggregateStatus::Applied,
-            },
+            };
         }
+        let statuses = [interface.status, firewall.status];
+        if statuses.contains(&ApplyStatus::VerificationFailed) {
+            return AggregateStatus::VerificationFailed;
+        }
+        if statuses
+            .iter()
+            .any(|status| matches!(status, ApplyStatus::Applied | ApplyStatus::PartialFailure))
+        {
+            return AggregateStatus::PartialFailure;
+        }
+        AggregateStatus::FailedBeforeMutation
     }
 }
 
@@ -897,5 +899,92 @@ mod tests {
             AggregateStatus::PartialFailure,
             "an earlier layer already changed state, so this is not a clean failure"
         );
+    }
+
+    fn interface_receipt(status: ApplyStatus) -> ApplyReceipt {
+        ApplyReceipt {
+            interface: "wg0".parse().unwrap(),
+            status,
+            planned_actions: Vec::new(),
+            completed_actions: 0,
+            failed_action: None,
+            failure: None,
+            observed_after: None,
+        }
+    }
+
+    fn firewall_receipt(status: ApplyStatus) -> FirewallApplyReceipt {
+        FirewallApplyReceipt {
+            wireguard_interface: "wg0".parse().unwrap(),
+            status,
+            actions: Vec::new(),
+            forwarding_changed: false,
+            table_changed: false,
+            failure: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn overall_status_accounts_for_both_layers_when_a_layer_fails() {
+        let cases = [
+            (
+                ApplyStatus::NoChange,
+                ApplyStatus::PartialFailure,
+                Some(AggregateLayer::Firewall),
+                AggregateStatus::PartialFailure,
+            ),
+            (
+                ApplyStatus::NoChange,
+                ApplyStatus::VerificationFailed,
+                Some(AggregateLayer::Firewall),
+                AggregateStatus::VerificationFailed,
+            ),
+            (
+                ApplyStatus::FailedBeforeMutation,
+                ApplyStatus::NoChange,
+                Some(AggregateLayer::Interface),
+                AggregateStatus::FailedBeforeMutation,
+            ),
+            (
+                ApplyStatus::AlreadyConverged,
+                ApplyStatus::FailedBeforeMutation,
+                Some(AggregateLayer::Firewall),
+                AggregateStatus::FailedBeforeMutation,
+            ),
+            (
+                ApplyStatus::AlreadyConverged,
+                ApplyStatus::VerificationFailed,
+                Some(AggregateLayer::Firewall),
+                AggregateStatus::VerificationFailed,
+            ),
+            (
+                ApplyStatus::NoChange,
+                ApplyStatus::Applied,
+                Some(AggregateLayer::Firewall),
+                AggregateStatus::PartialFailure,
+            ),
+            (
+                ApplyStatus::Applied,
+                ApplyStatus::NoChange,
+                Some(AggregateLayer::Interface),
+                AggregateStatus::PartialFailure,
+            ),
+            (
+                ApplyStatus::NoChange,
+                ApplyStatus::NoChange,
+                None,
+                AggregateStatus::NoChange,
+            ),
+        ];
+        for (interface_status, firewall_status, failed_layer, expected) in cases {
+            let interface = interface_receipt(interface_status);
+            let firewall = firewall_receipt(firewall_status);
+            assert_eq!(
+                InstallationNetworkReceipt::overall(&interface, &firewall, failed_layer),
+                expected,
+                "interface={interface_status:?} firewall={firewall_status:?} failed={failed_layer:?}"
+            );
+        }
     }
 }

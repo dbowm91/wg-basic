@@ -2,7 +2,8 @@
 //!
 //! Ownership is the adapter GUID derived from the installation and the
 //! interface, plus the runtime receipt. A matching name with a different GUID
-//! is left in place. Default routes are not tunnel routes.
+//! is left in place and reported as a conflict. Default routes are not tunnel
+//! routes.
 
 use super::{
     Mutation, ObservedLinkKind, ObservedManagedInterface, ObservedRoute, ReconcileBackend,
@@ -26,7 +27,9 @@ impl ReconcileBackend for WindowsNetworkBackend {
         let guid = adapter_guid(owner_tag.installation_id(), owner_tag.interface_id());
         match nt::probe(interface, guid) {
             Ok(nt::Presence::Absent) => return absent(interface),
-            Ok(nt::Presence::Foreign) => return Ok(unowned(interface)),
+            // A same-name adapter with a foreign GUID or receipt is left in
+            // place; the name contention is a typed conflict, not absence.
+            Ok(nt::Presence::Foreign) => return Err(ReconcileError::Conflict),
             Ok(nt::Presence::Owned) => {}
             // A missing or unpinned DLL is a backend failure, not proof that
             // the adapter is absent: disabling on a broken backend would
@@ -154,22 +157,6 @@ fn absent(interface: &InterfaceName) -> Result<ObservedManagedInterface, Reconci
         duplicate_owner_tag: false,
         wireguard: None,
     })
-}
-
-fn unowned(interface: &InterfaceName) -> ObservedManagedInterface {
-    ObservedManagedInterface {
-        interface: interface.clone(),
-        ifindex: None,
-        link_kind: Some(ObservedLinkKind::Other),
-        admin_up: None,
-        link_mtu: None,
-        addresses: Vec::new(),
-        routes: Vec::new(),
-        unsupported_route_count: 0,
-        interface_alias: None,
-        duplicate_owner_tag: false,
-        wireguard: None,
-    }
 }
 
 fn map_wg(error: crate::wireguard::WireGuardValidationError) -> ReconcileError {

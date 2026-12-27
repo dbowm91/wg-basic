@@ -1137,7 +1137,13 @@ fn product_snapshot(runtime: &ManagementRuntime) -> Result<ProductSnapshotReply,
     })
 }
 
-/// Observes exactly once and maps kernel public keys onto durable product IDs.
+/// Observes every managed interface and maps kernel public keys onto durable
+/// product IDs.
+///
+/// An interface belongs to the managed set independently of its dataplane
+/// protocol, so the optional AmneziaWG interface is observed alongside the
+/// primary WireGuard one. An unobservable interface fails the whole snapshot
+/// rather than reporting its clients as absent.
 fn client_telemetry(
     runtime: &ManagementRuntime,
 ) -> Result<ClientTelemetrySnapshot, ProductFailure> {
@@ -1145,26 +1151,32 @@ fn client_telemetry(
     let clients = service
         .list_clients()
         .map_err(|_| ProductFailure::StateUnavailable)?;
-    let server = service
-        .server()
+    let interfaces = service
+        .managed_interfaces()
         .map_err(|_| ProductFailure::StateUnavailable)?;
     let observed_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let Some(server) = server else {
+    if interfaces.is_empty() {
         return Ok(ClientTelemetrySnapshot {
             observed_at_unix_seconds: observed_at,
             clients: Vec::new(),
             unassociated_peer_count: 0,
             truncated: false,
         });
-    };
-    let observed = runtime
-        .observe_wireguard_device(server.name)
-        .map_err(|_| ProductFailure::StateUnavailable)?;
+    }
+    let mut devices = Vec::with_capacity(interfaces.len());
+    for interface in interfaces {
+        devices.push(
+            runtime
+                .observe_wireguard_device(interface.name)
+                .map_err(|_| ProductFailure::StateUnavailable)?,
+        );
+    }
+    let peers = merge_observed_peers(&devices);
     let (clients, unassociated_peer_count, truncated) =
-        project_client_telemetry(clients, &observed, observed_at);
+        project_client_telemetry(clients, &peers, observed_at);
     Ok(ClientTelemetrySnapshot {
         observed_at_unix_seconds: observed_at,
         clients,
@@ -1173,13 +1185,32 @@ fn client_telemetry(
     })
 }
 
+/// Merges observed peers from every managed interface.
+///
+/// A public key appears at most once: the first observation wins and later
+/// duplicates are ignored. Iteration follows the managed-interface order and
+/// each device's peer order, so the projection is deterministic.
+fn merge_observed_peers(
+    devices: &[crate::wireguard::ObservedWireGuardDevice],
+) -> Vec<crate::wireguard::ObservedWireGuardPeer> {
+    let mut seen = std::collections::HashSet::new();
+    let mut peers = Vec::new();
+    for device in devices {
+        for peer in &device.peers {
+            if seen.insert(peer.public_key.clone()) {
+                peers.push(peer.clone());
+            }
+        }
+    }
+    peers
+}
+
 fn project_client_telemetry(
     clients: Vec<ProductClient>,
-    observed: &crate::wireguard::ObservedWireGuardDevice,
+    peers: &[crate::wireguard::ObservedWireGuardPeer],
     observed_at: u64,
 ) -> (Vec<ClientTelemetry>, usize, bool) {
-    let by_key = observed
-        .peers
+    let by_key = peers
         .iter()
         .map(|peer| (peer.public_key.clone(), peer))
         .collect::<std::collections::HashMap<_, _>>();
@@ -1187,8 +1218,7 @@ fn project_client_telemetry(
         .iter()
         .map(|client| client.public_key.clone())
         .collect::<std::collections::HashSet<_>>();
-    let unassociated_peer_count = observed
-        .peers
+    let unassociated_peer_count = peers
         .iter()
         .filter(|peer| !known_keys.contains(&peer.public_key))
         .count();
@@ -1580,51 +1610,109 @@ mod tests {
     use crate::state::StateStore;
     use std::fs;
 
+    fn product_client(public_key: crate::domain::PublicKey) -> ProductClient {
+        ProductClient {
+            client_id: crate::domain::ClientId::new(),
+            peer_id: crate::domain::PeerId::new(),
+            interface_id: crate::domain::InterfaceId::new(),
+            public_key,
+            assigned_address: "10.8.0.2/32".parse().unwrap(),
+            assigned_ipv6_address: None,
+            settings: crate::product::ClientProductSettings {
+                label: crate::product::ClientLabel::new("fixture").unwrap(),
+                enabled: crate::product::ClientEnabled::Enabled,
+                client_keepalive_seconds: None,
+                created_at: 0,
+                updated_at: 0,
+            },
+            route_policy: Default::default(),
+            dns_servers: Vec::new(),
+            expires_at: None,
+            expiry_state: crate::product::ExpiryState::None,
+            preshared_key_configured: false,
+            mtu: None,
+            private_key_held_on_device: false,
+            dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
+        }
+    }
+
+    fn observed_peer(
+        public_key: crate::domain::PublicKey,
+    ) -> crate::wireguard::ObservedWireGuardPeer {
+        crate::wireguard::ObservedWireGuardPeer {
+            public_key,
+            allowed_ips: Vec::new(),
+            persistent_keepalive_seconds: None,
+            endpoint: None,
+            latest_handshake: None,
+            rx_bytes: None,
+            tx_bytes: None,
+            preshared_key_configured: false,
+        }
+    }
+
+    fn key_of(fill: u8) -> crate::domain::PublicKey {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode([fill; 32]);
+        crate::domain::PublicKey::new(encoded).unwrap()
+    }
+
     #[test]
     fn telemetry_projection_caps_a_maximum_sized_backend_snapshot() {
-        let key = crate::domain::PublicKey::new(
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
-        )
-        .unwrap();
-        let clients = (0..4_096)
-            .map(|_| ProductClient {
-                client_id: crate::domain::ClientId::new(),
-                peer_id: crate::domain::PeerId::new(),
-                interface_id: crate::domain::InterfaceId::new(),
-                public_key: key.clone(),
-                assigned_address: "10.8.0.2/32".parse().unwrap(),
-                assigned_ipv6_address: None,
-                settings: crate::product::ClientProductSettings {
-                    label: crate::product::ClientLabel::new("fixture").unwrap(),
-                    enabled: crate::product::ClientEnabled::Enabled,
-                    client_keepalive_seconds: None,
-                    created_at: 0,
-                    updated_at: 0,
-                },
-                route_policy: Default::default(),
-                dns_servers: Vec::new(),
-                expires_at: None,
-                expiry_state: crate::product::ExpiryState::None,
-                preshared_key_configured: false,
-                mtu: None,
-                private_key_held_on_device: false,
-                dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
-            })
-            .collect();
-        let observed = crate::wireguard::ObservedWireGuardDevice {
-            interface: "wg0".parse().unwrap(),
-            public_key: None,
-            listen_port: None,
-            peers: Vec::new(),
-        };
+        let key = key_of(b'A');
+        let clients = (0..4_096).map(|_| product_client(key.clone())).collect();
         let (telemetry, unassociated, truncated) =
-            project_client_telemetry(clients, &observed, 1_800_000_000);
+            project_client_telemetry(clients, &[], 1_800_000_000);
         assert_eq!(telemetry.len(), CLIENT_TELEMETRY_LIMIT);
         assert_eq!(unassociated, 0);
         assert!(truncated);
         assert!(telemetry
             .iter()
             .all(|row| row.drift && row.observation == ClientObservationStatus::Missing));
+    }
+
+    #[test]
+    fn telemetry_projects_clients_from_every_managed_interface() {
+        let second_key = key_of(b'B');
+        let stray_key = key_of(b'C');
+        // `second_key` exists only on the second interface, so projecting its
+        // client proves every managed interface was observed. `stray_key`
+        // appears on both, so unassociated counting proves deduplication.
+        let devices = vec![
+            crate::wireguard::ObservedWireGuardDevice {
+                interface: "wg0".parse().unwrap(),
+                public_key: None,
+                listen_port: None,
+                peers: vec![observed_peer(stray_key.clone())],
+            },
+            crate::wireguard::ObservedWireGuardDevice {
+                interface: "awg0".parse().unwrap(),
+                public_key: None,
+                listen_port: None,
+                peers: vec![
+                    observed_peer(second_key.clone()),
+                    observed_peer(stray_key.clone()),
+                ],
+            },
+        ];
+        let peers = merge_observed_peers(&devices);
+        assert_eq!(peers.len(), 2, "a duplicate peer key is merged once");
+        assert_eq!(peers[0].public_key, stray_key);
+        assert_eq!(peers[1].public_key, second_key);
+
+        let clients = vec![product_client(second_key), product_client(key_of(b'A'))];
+        let (telemetry, unassociated, truncated) =
+            project_client_telemetry(clients, &peers, 1_800_000_000);
+        assert!(!truncated);
+        assert_eq!(
+            unassociated, 1,
+            "only the unknown observed peer is unassociated"
+        );
+        assert_eq!(telemetry.len(), 2);
+        assert_eq!(telemetry[0].observation, ClientObservationStatus::Present);
+        assert!(!telemetry[0].drift);
+        assert_eq!(telemetry[1].observation, ClientObservationStatus::Missing);
+        assert!(telemetry[1].drift);
     }
 
     struct TempDir {

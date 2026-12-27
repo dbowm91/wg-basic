@@ -773,12 +773,7 @@ fn run_darwin_doctor(
     } else {
         print!("{}", report.render_human());
     }
-    let exit_code = if allow_warnings && report.overall == wg_basic::doctor::DoctorDisposition::Warn
-    {
-        0
-    } else {
-        report.exit_code()
-    };
+    let exit_code = report.exit_code_allowing_warnings(allow_warnings);
     std::process::exit(exit_code);
 }
 
@@ -1032,12 +1027,7 @@ fn run_linux(command: Option<Command>) -> Result<(), String> {
             } else {
                 print!("{}", report.render_human());
             }
-            let exit_code =
-                if allow_warnings && report.overall == wg_basic::doctor::DoctorDisposition::Warn {
-                    0
-                } else {
-                    report.exit_code()
-                };
+            let exit_code = report.exit_code_allowing_warnings(allow_warnings);
             std::process::exit(exit_code);
         }
         Some(Command::Netd {
@@ -2078,14 +2068,19 @@ fn run_windows(command: Option<Command>) -> Result<(), String> {
             let (mut checks, state_snapshot) = doctor_state_checks(&state);
             match request(&socket, RequestOperation::InspectCapabilities, 2) {
                 Ok(ResponseBody::Capabilities(snapshot)) => {
+                    let netd_ready = snapshot.runtime_directory_safe;
                     checks.push(wg_basic::doctor::DoctorCheck::new(
                         wg_basic::doctor::DoctorCheckId::Netd,
-                        if snapshot.runtime_directory_safe {
+                        if netd_ready {
                             wg_basic::doctor::DoctorDisposition::Pass
                         } else {
-                            wg_basic::doctor::DoctorDisposition::Warn
+                            wg_basic::doctor::DoctorDisposition::Fail
                         },
-                        "netd answered a capability request",
+                        if netd_ready {
+                            "netd answered and its runtime-directory check passed"
+                        } else {
+                            "netd answered but its runtime-directory check failed"
+                        },
                         format!(
                             "runtime directory {}; wireguard {:?}; kernel {}",
                             if snapshot.runtime_directory_safe {
@@ -2096,7 +2091,11 @@ fn run_windows(command: Option<Command>) -> Result<(), String> {
                             snapshot.wireguard_control,
                             snapshot.kernel_release.as_deref().unwrap_or("unknown"),
                         ),
-                        "none",
+                        if netd_ready {
+                            "none"
+                        } else {
+                            "review netd runtime-directory ownership and ACL"
+                        },
                     ));
                 }
                 _ => checks.push(wg_basic::doctor::DoctorCheck::new(
@@ -2153,12 +2152,7 @@ fn run_windows(command: Option<Command>) -> Result<(), String> {
             } else {
                 print!("{}", report.render_human());
             }
-            let exit_code =
-                if allow_warnings && report.overall == wg_basic::doctor::DoctorDisposition::Warn {
-                    0
-                } else {
-                    report.exit_code()
-                };
+            let exit_code = report.exit_code_allowing_warnings(allow_warnings);
             std::process::exit(exit_code);
         }
         Some(Command::Netd {

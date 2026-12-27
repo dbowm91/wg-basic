@@ -28,9 +28,9 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE,
     ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
     ERROR_MORE_DATA, ERROR_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_OBJECT_ALREADY_EXISTS,
-    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SEM_TIMEOUT, ERROR_SERVICE_ALREADY_RUNNING,
-    ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_SPECIFIC_ERROR, FALSE, HANDLE, INVALID_HANDLE_VALUE,
-    TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SEM_TIMEOUT,
+    ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_SPECIFIC_ERROR, FALSE,
+    HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToIndex, CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
@@ -54,7 +54,7 @@ use windows_sys::Win32::Security::{
     SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileAttributesW, LockFileEx, MoveFileExW, CREATE_NEW,
+    CreateFileW, GetFileAttributesW, LockFileEx, MoveFileExW, ReadFile, WriteFile, CREATE_NEW,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, INVALID_FILE_ATTRIBUTES,
     LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, MOVEFILE_REPLACE_EXISTING,
     MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
@@ -84,9 +84,10 @@ use windows_sys::Win32::System::Services::{
 };
 use windows_sys::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOEXW};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows_sys::Win32::System::IO::OVERLAPPED;
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 /// How long an SCM state transition is waited for.
 const SERVICE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -503,7 +504,7 @@ pub fn connect_pipe(name: &str) -> io::Result<File> {
                 0,
                 ptr::null(),
                 OPEN_EXISTING,
-                0,
+                FILE_FLAG_OVERLAPPED,
                 std::ptr::null_mut(),
             );
             if handle != INVALID_HANDLE_VALUE {
@@ -529,6 +530,139 @@ pub fn connect_pipe(name: &str) -> io::Result<File> {
             }
         }
     }
+}
+
+/// Runs one pipe operation under an inactivity bound.
+///
+/// The handle must have been opened for overlapped I/O, and the event and the
+/// stack `OVERLAPPED` must outlive any pending operation, so a timeout cancels
+/// the operation and reaps it before returning.
+fn overlapped_pipe_io(
+    file: &File,
+    timeout: Duration,
+    start: impl FnOnce(&mut OVERLAPPED) -> Result<(), u32>,
+) -> io::Result<usize> {
+    let handle = file.as_raw_handle() as HANDLE;
+    let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    unsafe {
+        let event = CreateEventW(ptr::null(), TRUE, FALSE, ptr::null());
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut overlapped = std::mem::zeroed::<OVERLAPPED>();
+        overlapped.hEvent = event;
+        let result = match start(&mut overlapped) {
+            Ok(()) => completed_result(handle, &overlapped),
+            Err(code) if code == error_io_pending() => {
+                let wait = WaitForSingleObject(event, timeout_ms);
+                if wait == WAIT_OBJECT_0 {
+                    completed_result(handle, &overlapped)
+                } else {
+                    let wait_error = if wait == WAIT_FAILED {
+                        Some(GetLastError())
+                    } else {
+                        None
+                    };
+                    // CancelIoEx can fail because the operation completed
+                    // first; GetOverlappedResult then returns that real
+                    // completion, which must not be reported as a timeout.
+                    let _ = CancelIoEx(handle, &overlapped);
+                    let mut transferred = 0u32;
+                    let reaped = GetOverlappedResult(handle, &overlapped, &mut transferred, TRUE);
+                    let reap_error = if reaped == FALSE {
+                        Some(GetLastError())
+                    } else {
+                        None
+                    };
+                    if reaped != FALSE {
+                        Ok(transferred as usize)
+                    } else if let Some(code) = wait_error {
+                        Err(io::Error::from_raw_os_error(code as i32))
+                    } else if wait == WAIT_TIMEOUT {
+                        match reap_error {
+                            Some(code) if code != ERROR_OPERATION_ABORTED => {
+                                Err(io::Error::from_raw_os_error(code as i32))
+                            }
+                            _ => Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "pipe operation timed out",
+                            )),
+                        }
+                    } else {
+                        match reap_error {
+                            Some(code) => Err(io::Error::from_raw_os_error(code as i32)),
+                            None => Err(io::Error::other("pipe wait did not complete")),
+                        }
+                    }
+                }
+            }
+            Err(code) => Err(io::Error::from_raw_os_error(code as i32)),
+        };
+        CloseHandle(event);
+        result
+    }
+}
+
+unsafe fn completed_result(handle: HANDLE, overlapped: &OVERLAPPED) -> io::Result<usize> {
+    let mut transferred = 0u32;
+    if GetOverlappedResult(handle, overlapped, &mut transferred, FALSE) == FALSE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(transferred as usize)
+}
+
+/// Reads from a pipe handle opened for overlapped I/O, waiting at most
+/// `timeout` for the read to complete.
+pub fn read_pipe(file: &File, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
+    if buffer.is_empty() {
+        return Ok(0);
+    }
+    let len = u32::try_from(buffer.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pipe buffer is too large"))?;
+    let pointer = buffer.as_mut_ptr();
+    let result = overlapped_pipe_io(file, timeout, |overlapped| {
+        let read = ReadFile(
+            file.as_raw_handle() as HANDLE,
+            pointer,
+            len,
+            ptr::null_mut(),
+            overlapped,
+        );
+        if read == FALSE {
+            Err(GetLastError())
+        } else {
+            Ok(())
+        }
+    });
+    match result {
+        Err(error) if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => Ok(0),
+        other => other,
+    }
+}
+
+/// Writes to a pipe handle opened for overlapped I/O, waiting at most
+/// `timeout` for the write to complete.
+pub fn write_pipe(file: &File, buffer: &[u8], timeout: Duration) -> io::Result<usize> {
+    if buffer.is_empty() {
+        return Ok(0);
+    }
+    let len = u32::try_from(buffer.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pipe buffer is too large"))?;
+    let pointer = buffer.as_ptr();
+    overlapped_pipe_io(file, timeout, |overlapped| {
+        let written = WriteFile(
+            file.as_raw_handle() as HANDLE,
+            pointer,
+            len,
+            ptr::null_mut(),
+            overlapped,
+        );
+        if written == FALSE {
+            Err(GetLastError())
+        } else {
+            Ok(())
+        }
+    })
 }
 
 /// Whether a pipe instance exists, without opening a client handle.
@@ -1508,7 +1642,12 @@ fn mutate_route(route: &HostRoute, create: bool) -> Result<(), SysError> {
         } else {
             DeleteIpForwardEntry2(&row)
         };
-        if code == ERROR_OBJECT_ALREADY_EXISTS || code == ERROR_NOT_FOUND {
+        let tolerated = if create {
+            ERROR_OBJECT_ALREADY_EXISTS
+        } else {
+            ERROR_NOT_FOUND
+        };
+        if code == tolerated {
             return Ok(());
         }
         if code != 0 {

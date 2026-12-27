@@ -1,12 +1,12 @@
 //! One-shot named-pipe client. The frame and the correlation rules are the
 //! same ones the Unix client uses.
 
-use super::framing::{read_frame, write_frame};
+use super::framing::{read_frame, write_frame, CLIENT_IO_TIMEOUT};
 use super::wire::{
     ProtocolError, RequestEnvelope, RequestOperation, ResponseBody, ResponseEnvelope,
     PROTOCOL_VERSION,
 };
-use std::{io, path::Path};
+use std::{fs::File, io, path::Path, time::Duration};
 
 pub fn request(
     path: impl AsRef<Path>,
@@ -17,7 +17,10 @@ pub fn request(
         .as_ref()
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pipe name is not Unicode"))?;
-    let mut stream = wg_basic_win32_sys::connect_pipe(name)?;
+    let mut stream = TimedPipe {
+        file: wg_basic_win32_sys::connect_pipe(name)?,
+        timeout: CLIENT_IO_TIMEOUT,
+    };
     let request = RequestEnvelope {
         protocol_version: PROTOCOL_VERSION,
         request_id,
@@ -38,6 +41,28 @@ pub fn request(
     match response.result {
         Ok(body) => Ok(body),
         Err(error) => Err(io::Error::new(io_error_kind(error), error)),
+    }
+}
+
+/// Applies the client's inactivity bound to one connected pipe handle.
+struct TimedPipe {
+    file: File,
+    timeout: Duration,
+}
+
+impl io::Read for TimedPipe {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        wg_basic_win32_sys::read_pipe(&self.file, buffer, self.timeout)
+    }
+}
+
+impl io::Write for TimedPipe {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        wg_basic_win32_sys::write_pipe(&self.file, buffer, self.timeout)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

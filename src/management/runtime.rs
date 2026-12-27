@@ -323,6 +323,19 @@ impl ManagementRuntime {
                     }
                     thread::sleep(TRANSIENT_BACKOFF);
                 }
+                Err(ManagementError::BackendTimeout) => {
+                    // A timeout is retried under the same bound as an
+                    // unavailable backend while keeping the timeout as the
+                    // reason when the retries are exhausted.
+                    attempt += 1;
+                    if attempt >= MAX_TRANSIENT_RETRIES {
+                        return IntentAttempt {
+                            disposition: Some(AttemptDisposition::BackendUnavailable),
+                            error: Some(ManagementError::BackendTimeout),
+                        };
+                    }
+                    thread::sleep(TRANSIENT_BACKOFF);
+                }
                 Err(ManagementError::PartialFailure) => {
                     // netd reported that one layer changed and another failed.
                     // Re-observing on a fresh attempt is expected to converge.
@@ -752,6 +765,7 @@ fn is_backend_outcome(error: &ManagementError) -> bool {
     matches!(
         error,
         ManagementError::BackendUnavailable
+            | ManagementError::BackendTimeout
             | ManagementError::PartialFailure
             | ManagementError::Unauthorized
             | ManagementError::Rejected
@@ -764,6 +778,7 @@ fn is_backend_outcome(error: &ManagementError) -> bool {
 pub(crate) fn degraded_category(error: &ManagementError) -> DegradedCategory {
     match error {
         ManagementError::BackendUnavailable => DegradedCategory::BackendUnreachable,
+        ManagementError::BackendTimeout => DegradedCategory::BackendTimeout,
         ManagementError::State(_)
         | ManagementError::Projection(_)
         | ManagementError::NothingToReconcile
@@ -942,6 +957,24 @@ mod tests {
             Some(AttemptDisposition::StateConflict)
         );
         assert!(matches!(conflict.error, Some(ManagementError::Conflict)));
+    }
+
+    #[test]
+    fn a_backend_timeout_keeps_its_degraded_category_and_retry_evidence() {
+        assert!(is_backend_outcome(&ManagementError::BackendTimeout));
+        assert_eq!(
+            degraded_category(&ManagementError::BackendTimeout),
+            DegradedCategory::BackendTimeout
+        );
+        let attempt = attempt_from_error(ManagementError::BackendTimeout);
+        assert_eq!(
+            attempt.disposition,
+            Some(AttemptDisposition::BackendUnavailable)
+        );
+        assert!(matches!(
+            attempt.error,
+            Some(ManagementError::BackendTimeout)
+        ));
     }
 
     #[test]

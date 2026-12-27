@@ -406,6 +406,7 @@
     if (!serverResponse.ok) { message("Server config unavailable.", "danger"); return; }
     const server = await json(serverResponse);
     const body = { expected_generation: generation, interface_id: server.server.interface_id, label: data.label };
+    if (data.address.trim()) body.address = data.address.trim();
     if (data.ipv6_address.trim()) body.ipv6_address = data.ipv6_address.trim();
     if (data.dns_servers.trim()) body.dns_servers = data.dns_servers.split(",").map((x) => x.trim()).filter(Boolean);
     const createdDeadline = deadlineSeconds(data.expires_at);

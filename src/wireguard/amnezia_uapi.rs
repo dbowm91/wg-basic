@@ -54,11 +54,44 @@ pub fn apply_interface_profile(
         return Err(AmneziaUapiError::Rejected);
     }
     let response = exchange(interface, &body)?;
-    if response.lines().any(|line| line.trim() == "errno=0") {
-        Ok(())
-    } else {
-        Err(AmneziaUapiError::Rejected)
+    parse_status(&response)
+}
+
+/// Parses the kernel UAPI status trailer.
+///
+/// The response is `key=value` lines followed by a single final `errno=N`
+/// trailer; the kernel closes the connection after the trailer, and an
+/// optional blank line may terminate it. A missing or duplicated trailer, a
+/// trailer that is not last, or any malformed line is an invalid response.
+fn parse_status(response: &str) -> Result<(), AmneziaUapiError> {
+    let mut lines = response.lines();
+    while let Some(line) = lines.next() {
+        if line.is_empty() {
+            return Err(AmneziaUapiError::InvalidResponse);
+        }
+        if let Some(status) = line.strip_prefix("errno=") {
+            let errno: i64 = status
+                .parse()
+                .map_err(|_| AmneziaUapiError::InvalidResponse)?;
+            match lines.next() {
+                None => {}
+                Some(next) if next.is_empty() && lines.next().is_none() => {}
+                Some(_) => return Err(AmneziaUapiError::InvalidResponse),
+            }
+            return if errno == 0 {
+                Ok(())
+            } else {
+                Err(AmneziaUapiError::Rejected)
+            };
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or(AmneziaUapiError::InvalidResponse)?;
+        if key.is_empty() || key.len() > 128 || value.len() > 4096 {
+            return Err(AmneziaUapiError::InvalidResponse);
+        }
     }
+    Err(AmneziaUapiError::InvalidResponse)
 }
 
 fn exchange(interface: &str, request: &str) -> Result<String, AmneziaUapiError> {
@@ -91,4 +124,43 @@ fn exchange(interface: &str, request: &str) -> Result<String, AmneziaUapiError> 
         );
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_canonical_kernel_status_is_accepted() {
+        assert_eq!(parse_status("errno=0\n"), Ok(()));
+        assert_eq!(parse_status("errno=0"), Ok(()));
+        assert_eq!(parse_status("errno=0\n\n"), Ok(()));
+        assert_eq!(parse_status("jc=4\nerrno=0\n"), Ok(()));
+    }
+
+    #[test]
+    fn a_nonzero_status_is_a_refusal() {
+        assert_eq!(parse_status("errno=13\n"), Err(AmneziaUapiError::Rejected));
+    }
+
+    #[test]
+    fn malformed_or_misplaced_status_lines_are_invalid() {
+        for response in [
+            "",
+            "errno=0\nerrno=0\n",
+            "errno=0\njc=4\n",
+            "jc=4\n",
+            "junk\nerrno=0\n",
+            "errno=abc\n",
+            "\nerrno=0\n",
+            "errno=0\n\njc=4\n",
+            "errno=0\n\nerrno=0\n",
+        ] {
+            assert_eq!(
+                parse_status(response),
+                Err(AmneziaUapiError::InvalidResponse),
+                "{response:?}"
+            );
+        }
+    }
 }

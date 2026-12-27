@@ -10,6 +10,16 @@ pub const MAX_FRAME_SIZE: usize = 32 * 1024 * 1024;
 /// read but never completes the frame.
 pub const FRAME_READ_DEADLINE: Duration = Duration::from_secs(10);
 
+/// Per-connection read and write bound for a protocol client.
+///
+/// This is a client-side liveness bound, not the server's slow-peer bound. An
+/// apply can legitimately run for several seconds per operation (nft is bounded
+/// at 5s per invocation, pfctl at 10s per invocation across several calls,
+/// Amnezia UAPI at 5s, helper waits at 5s + 5s), and a cycle may touch multiple
+/// interfaces. Timing out before the server's own bounds would turn a healthy
+/// but slow apply into an unknown outcome.
+pub const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(120);
+
 pub fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
     read_frame_by(reader, None)
 }

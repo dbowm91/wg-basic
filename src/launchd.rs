@@ -1042,6 +1042,10 @@ pub enum InstallError {
     PrivilegeRequired,
     #[error("launchctl refused the requested operation")]
     LaunchctlFailed,
+    #[error("launchctl did not finish in time")]
+    LaunchctlTimedOut,
+    #[error("launchctl output exceeded the bound")]
+    LaunchctlOutputTooLarge,
     #[error("the privileged daemon did not publish its socket")]
     SocketUnavailable,
 }

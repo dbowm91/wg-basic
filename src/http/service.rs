@@ -704,11 +704,15 @@ impl ManagementService {
                     let Some(generation) = DesiredGeneration::new(input.expected_generation) else {
                         return product_status(422, "invalid request");
                     };
-                    if input.address.is_some() && input.ipv6_address.is_some() {
-                        return product_status(422, "invalid request");
-                    }
-                    let requested_address = match input.address.or(input.ipv6_address) {
+                    let requested_address = match input.address {
                         Some(value) => match IpAddr::from_str(&value) {
+                            Ok(address) => Some(address),
+                            Err(_) => return product_status(422, "invalid request"),
+                        },
+                        None => None,
+                    };
+                    let requested_ipv6_address = match input.ipv6_address {
+                        Some(value) => match value.parse::<std::net::Ipv6Addr>() {
                             Ok(address) => Some(address),
                             Err(_) => return product_status(422, "invalid request"),
                         },
@@ -723,6 +727,7 @@ impl ManagementService {
                             Err(_) => return product_status(422, "invalid request"),
                         },
                         requested_address,
+                        requested_ipv6_address,
                         route_policy: input.route_policy,
                         dns_servers: match parse_ips(input.dns_servers) {
                             Some(v) => v,
@@ -1133,6 +1138,9 @@ fn response_for_worker_error(error: WorkerError) -> Response {
         WorkerError::Rejected | WorkerError::Unavailable | WorkerError::Storage => {
             response::unavailable()
         }
+        // State unavailability is retryable and documented as 503 on every
+        // management route, including the read-only ones.
+        WorkerError::Product(ProductFailure::StateUnavailable) => response::unavailable(),
         // A refused product command that reaches a read-only path has no
         // request-specific projection and stays a bounded internal failure.
         WorkerError::Product(_) => response::internal_error(),
@@ -1832,6 +1840,13 @@ mod tests {
         assert_eq!(body["enforcement"], "degraded");
         assert_eq!(body["degraded_category"], "reconcile_unavailable");
         assert_eq!(body["revocation_confirmed"], false);
+    }
+
+    #[test]
+    fn read_routes_report_unavailable_state_as_503() {
+        let response =
+            response_for_worker_error(WorkerError::Product(ProductFailure::StateUnavailable));
+        assert_eq!(response.status().as_u16(), 503);
     }
 
     #[test]

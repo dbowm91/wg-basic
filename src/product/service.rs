@@ -740,6 +740,13 @@ pub struct ClientCreateCommand {
     pub label: ClientLabel,
     /// Requested address, or `None` to allocate the lowest usable free one.
     pub requested_address: Option<IpAddr>,
+    /// Requested IPv6 address, or `None` to allocate the lowest usable free one.
+    ///
+    /// Requested independently of `requested_address`: an operator may request
+    /// an exact address in either family or both. A value in
+    /// `requested_address` must be IPv4 unless it is the only address given,
+    /// which keeps the historical IPv6-in-`address` request working.
+    pub requested_ipv6_address: Option<std::net::Ipv6Addr>,
     /// Overrides the interface's default client route policy when set.
     pub route_policy: Option<ClientRoutePolicy>,
     pub dns_servers: Vec<IpAddr>,
@@ -840,11 +847,20 @@ impl<'a> ProductService<'a> {
             return Err(ProductError::ServerNotConfigured);
         }
 
-        let (requested, requested_ipv6) = match command.requested_address {
-            Some(IpAddr::V4(v4)) => (AddressRequest::Requested(v4), None),
-            Some(IpAddr::V6(v6)) => (AddressRequest::Automatic, Some(v6)),
-            None => (AddressRequest::Automatic, None),
-        };
+        let (requested, requested_ipv6) =
+            match (command.requested_address, command.requested_ipv6_address) {
+                (Some(IpAddr::V4(v4)), ipv6) => (AddressRequest::Requested(v4), ipv6),
+                (Some(IpAddr::V6(v6)), None) => (AddressRequest::Automatic, Some(v6)),
+                // Two IPv6 requests would be ambiguous: the separate field is
+                // the per-family request, so an IPv6 primary address cannot
+                // also carry a separate one.
+                (Some(IpAddr::V6(_)), Some(_)) => {
+                    return Err(ProductError::State(StateError::Validation(
+                        crate::domain::StateValidationError::ClientPrimaryAddressNotIpv4,
+                    )));
+                }
+                (None, ipv6) => (AddressRequest::Automatic, ipv6),
+            };
         let client_id = ClientId::new();
         let peer_id = PeerId::new();
         let (client_key, client_public, held_on_device) = match command.client_public_key.clone() {

@@ -12,8 +12,10 @@
 //! Everything else the installer needs — layout, ownership, identity,
 //! receipts — is pure logic in [`crate::launchd`].
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::launchd::{
     self, InstallError, InstalledStatus, ServiceRole, PLIST_DIR, RUNTIME_DIR, SOCKET_PATH,
@@ -25,6 +27,12 @@ pub const LAUNCHCTL_PATH: &str = "/bin/launchctl";
 /// How long the installer waits for the privileged daemon to publish its
 /// socket before giving up.
 const SOCKET_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long one launchctl operation may run before it is killed.
+const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The maximum bytes captured from each launchctl output stream.
+const MAX_LAUNCHCTL_OUTPUT: usize = 256 * 1024;
 
 /// A launchctl operation this product performs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,10 +60,7 @@ impl LaunchctlOperation {
 ///
 /// Only a failure to spawn is an I/O error; a non-zero exit is meaningful to
 /// the caller and is classified separately.
-fn run_raw(
-    operation: LaunchctlOperation,
-    role: ServiceRole,
-) -> Result<std::process::Output, InstallError> {
+fn run_raw(operation: LaunchctlOperation, role: ServiceRole) -> Result<Output, InstallError> {
     let arguments: Vec<String> = match operation {
         LaunchctlOperation::Bootstrap => vec![
             operation.verb().to_owned(),
@@ -67,10 +72,59 @@ fn run_raw(
             format!("system/{}", role.label()),
         ],
     };
-    Command::new(LAUNCHCTL_PATH)
+    let mut child = Command::new(LAUNCHCTL_PATH)
         .args(&arguments)
-        .output()
-        .map_err(|_| InstallError::Io)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| InstallError::Io)?;
+    let mut stdout = child.stdout.take().ok_or(InstallError::Io)?;
+    let mut stderr = child.stderr.take().ok_or(InstallError::Io)?;
+    let stdout_reader = std::thread::spawn(move || read_limited(&mut stdout));
+    let stderr_reader = std::thread::spawn(move || read_limited(&mut stderr));
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(InstallError::Io);
+            }
+        }
+        if started.elapsed() >= LAUNCHCTL_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(InstallError::LaunchctlTimedOut);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = stdout_reader.join().map_err(|_| InstallError::Io)??;
+    let stderr = stderr_reader.join().map_err(|_| InstallError::Io)??;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Reads at most the bounded output of one stream.
+fn read_limited(reader: &mut impl Read) -> Result<Vec<u8>, InstallError> {
+    let mut output = Vec::new();
+    reader
+        .take((MAX_LAUNCHCTL_OUTPUT + 1) as u64)
+        .read_to_end(&mut output)
+        .map_err(|_| InstallError::Io)?;
+    if output.len() > MAX_LAUNCHCTL_OUTPUT {
+        return Err(InstallError::LaunchctlOutputTooLarge);
+    }
+    Ok(output)
 }
 
 /// Runs one launchctl operation against one of this product's services.
@@ -314,6 +368,17 @@ pub fn runtime_directory() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_capture_reports_oversized_output() {
+        let within = vec![b'x'; 16];
+        assert_eq!(read_limited(&mut within.as_slice()).unwrap().len(), 16);
+        let over = vec![b'x'; MAX_LAUNCHCTL_OUTPUT + 1];
+        assert_eq!(
+            read_limited(&mut over.as_slice()),
+            Err(InstallError::LaunchctlOutputTooLarge)
+        );
+    }
 
     #[test]
     fn print_status_distinguishes_registered_absent_and_failed() {
