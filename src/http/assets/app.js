@@ -406,6 +406,7 @@
     if (!serverResponse.ok) { message("Server config unavailable.", "danger"); return; }
     const server = await json(serverResponse);
     const body = { expected_generation: generation, interface_id: server.server.interface_id, label: data.label };
+    if (data.address.trim()) body.address = data.address.trim();
     if (data.ipv6_address.trim()) body.ipv6_address = data.ipv6_address.trim();
     if (data.dns_servers.trim()) body.dns_servers = data.dns_servers.split(",").map((x) => x.trim()).filter(Boolean);
     const createdDeadline = deadlineSeconds(data.expires_at);
@@ -491,7 +492,7 @@
       const heading = document.createElement("p");
       heading.textContent = `Open on the phone. Expires ${new Date(link.expires_at * 1000).toLocaleString()}. Off-LAN: HTTPS + --canonical-origin.`;
       const value = document.createElement("code"); value.className = "share-link"; value.textContent = link.share_url;
-      const copy = document.createElement("button"); copy.type = "button"; copy.textContent = "Copy link"; copy.addEventListener("click", async () => { await navigator.clipboard.writeText(link.share_url); copy.textContent = "Copied"; });
+      const copy = document.createElement("button"); copy.type = "button"; copy.textContent = "Copy link"; copy.addEventListener("click", async () => { try { await navigator.clipboard.writeText(link.share_url); copy.textContent = "Copied"; } catch (_error) { copy.textContent = "Copy failed - select the link"; } });
       const revoke = document.createElement("button"); revoke.type = "button"; revoke.className = "secondary"; revoke.textContent = "Revoke link";
       revoke.addEventListener("click", async () => { const result = await api("DELETE", `/api/v1/enrollment-links/${link.capability_id}`); if (result.ok) { value.textContent = "Link revoked"; copy.disabled = true; revoke.disabled = true; } });
       target.append(heading, value, copy, revoke);

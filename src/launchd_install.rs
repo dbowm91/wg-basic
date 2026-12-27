@@ -12,8 +12,10 @@
 //! Everything else the installer needs — layout, ownership, identity,
 //! receipts — is pure logic in [`crate::launchd`].
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::launchd::{
     self, InstallError, InstalledStatus, ServiceRole, PLIST_DIR, RUNTIME_DIR, SOCKET_PATH,
@@ -25,6 +27,12 @@ pub const LAUNCHCTL_PATH: &str = "/bin/launchctl";
 /// How long the installer waits for the privileged daemon to publish its
 /// socket before giving up.
 const SOCKET_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long one launchctl operation may run before it is killed.
+const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The maximum bytes captured from each launchctl output stream.
+const MAX_LAUNCHCTL_OUTPUT: usize = 256 * 1024;
 
 /// A launchctl operation this product performs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,11 +56,11 @@ impl LaunchctlOperation {
     }
 }
 
-/// Runs one launchctl operation against one of this product's services.
+/// Spawns one launchctl operation and returns its raw output.
 ///
-/// The verb and the target are closed sets. There is no shell, no `PATH`
-/// lookup, and no way to address a foreign job.
-pub fn run(operation: LaunchctlOperation, role: ServiceRole) -> Result<String, InstallError> {
+/// Only a failure to spawn is an I/O error; a non-zero exit is meaningful to
+/// the caller and is classified separately.
+fn run_raw(operation: LaunchctlOperation, role: ServiceRole) -> Result<Output, InstallError> {
     let arguments: Vec<String> = match operation {
         LaunchctlOperation::Bootstrap => vec![
             operation.verb().to_owned(),
@@ -64,19 +72,93 @@ pub fn run(operation: LaunchctlOperation, role: ServiceRole) -> Result<String, I
             format!("system/{}", role.label()),
         ],
     };
-    let output = Command::new(LAUNCHCTL_PATH)
+    let mut child = Command::new(LAUNCHCTL_PATH)
         .args(&arguments)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|_| InstallError::Io)?;
+    let mut stdout = child.stdout.take().ok_or(InstallError::Io)?;
+    let mut stderr = child.stderr.take().ok_or(InstallError::Io)?;
+    let stdout_reader = std::thread::spawn(move || read_limited(&mut stdout));
+    let stderr_reader = std::thread::spawn(move || read_limited(&mut stderr));
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(InstallError::Io);
+            }
+        }
+        if started.elapsed() >= LAUNCHCTL_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(InstallError::LaunchctlTimedOut);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = stdout_reader.join().map_err(|_| InstallError::Io)??;
+    let stderr = stderr_reader.join().map_err(|_| InstallError::Io)??;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Reads at most the bounded output of one stream.
+fn read_limited(reader: &mut impl Read) -> Result<Vec<u8>, InstallError> {
+    let mut output = Vec::new();
+    reader
+        .take((MAX_LAUNCHCTL_OUTPUT + 1) as u64)
+        .read_to_end(&mut output)
+        .map_err(|_| InstallError::Io)?;
+    if output.len() > MAX_LAUNCHCTL_OUTPUT {
+        return Err(InstallError::LaunchctlOutputTooLarge);
+    }
+    Ok(output)
+}
+
+/// Runs one launchctl operation against one of this product's services.
+///
+/// The verb and the target are closed sets. There is no shell, no `PATH`
+/// lookup, and no way to address a foreign job.
+pub fn run(operation: LaunchctlOperation, role: ServiceRole) -> Result<String, InstallError> {
+    let output = run_raw(operation, role)?;
     if !output.status.success() {
         return Err(InstallError::LaunchctlFailed);
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Classifies a `launchctl print` exit status.
+///
+/// Exit 0 means the service is registered; exit 113 is launchctl's "could not
+/// find service" and means it is not. Any other status, or death by signal, is
+/// an unreadable probe and must not be mistaken for absence.
+fn classify_print_status(code: Option<i32>) -> Result<bool, InstallError> {
+    match code {
+        Some(0) => Ok(true),
+        Some(113) => Ok(false),
+        Some(_) | None => Err(InstallError::LaunchctlFailed),
+    }
+}
+
 /// Whether a service is currently registered in the system domain.
-pub fn is_registered(role: ServiceRole) -> bool {
-    run(LaunchctlOperation::Print, role).is_ok()
+///
+/// A probe failure is an error rather than "not registered", so uninstall
+/// cannot skip a bootout after a transient launchctl failure.
+pub fn is_registered(role: ServiceRole) -> Result<bool, InstallError> {
+    let output = run_raw(LaunchctlOperation::Print, role)?;
+    classify_print_status(output.status.code())
 }
 
 /// The host's own Darwin target triple.
@@ -115,11 +197,74 @@ pub fn install(root: &Path, binary: &Path, helper: &Path) -> Result<InstalledSta
         &helper_bytes,
     )?;
     let identity = launchd::resolve_service_identity(ServiceRole::Serve)?;
-    launchd::apply_service_ownership(root, &identity)?;
+    // Bind the identity before handing the layout to the management account:
+    // the receipt is rewritten atomically and must end up owned by the
+    // management identity that reads it, not left root-owned in its state
+    // directory.
     launchd::bind_management_identity(root, &identity)?;
+    launchd::apply_service_ownership(root, &identity)?;
+
+    let serve_registered = is_registered(ServiceRole::Serve)?;
+    let netd_registered = is_registered(ServiceRole::Netd)?;
+    if serve_registered || netd_registered {
+        // Re-running the installer over an existing deployment replaces two
+        // registered jobs. Tear the old registrations down and prove they are
+        // gone before starting the new ones; otherwise launchd can keep the
+        // old processes and their socket alive during the upgrade.
+        let result = (|| -> Result<(), InstallError> {
+            if serve_registered {
+                run(LaunchctlOperation::Bootout, ServiceRole::Serve)?;
+                if is_registered(ServiceRole::Serve)? {
+                    return Err(InstallError::StillRegistered);
+                }
+            }
+            if netd_registered {
+                run(LaunchctlOperation::Bootout, ServiceRole::Netd)?;
+                if is_registered(ServiceRole::Netd)? {
+                    return Err(InstallError::StillRegistered);
+                }
+            }
+            wait_for_socket_release(root)?;
+            bootstrap_and_wait(root, &identity)
+        })();
+        if let Err(error) = result {
+            // Transactional: remove any new registrations, then put back the
+            // roles that were registered before this attempt. Restore order is
+            // netd before serve, matching the normal startup contract.
+            let _ = run(LaunchctlOperation::Bootout, ServiceRole::Serve);
+            let _ = run(LaunchctlOperation::Bootout, ServiceRole::Netd);
+            if netd_registered {
+                // The restored daemon must not race a draining replacement
+                // for the same socket.
+                let _ = wait_for_socket_release(root);
+                let _ = run(LaunchctlOperation::Bootstrap, ServiceRole::Netd);
+            }
+            if serve_registered {
+                let _ = run(LaunchctlOperation::Bootstrap, ServiceRole::Serve);
+            }
+            return Err(error);
+        }
+        return Ok(launchd::installed_status(root));
+    }
 
     // The privileged daemon comes first: the management daemon retries the
     // socket at runtime, so load order is not the only ordering guarantee.
+    if let Err(error) = bootstrap_and_wait(root, &identity) {
+        // Transactional: a half-registered deployment is rolled back rather
+        // than left with one live service. A fresh install has no prior
+        // registrations to restore.
+        let _ = run(LaunchctlOperation::Bootout, ServiceRole::Serve);
+        let _ = run(LaunchctlOperation::Bootout, ServiceRole::Netd);
+        return Err(error);
+    }
+    Ok(launchd::installed_status(root))
+}
+
+/// Starts both privileged roles after any old registrations are removed.
+fn bootstrap_and_wait(
+    root: &Path,
+    identity: &launchd::ServiceIdentity,
+) -> Result<(), InstallError> {
     run(LaunchctlOperation::Bootstrap, ServiceRole::Netd)?;
     if let Err(error) = run(LaunchctlOperation::Bootstrap, ServiceRole::Serve) {
         // Transactional: a half-registered deployment is rolled back rather
@@ -127,8 +272,28 @@ pub fn install(root: &Path, binary: &Path, helper: &Path) -> Result<InstalledSta
         let _ = run(LaunchctlOperation::Bootout, ServiceRole::Netd);
         return Err(error);
     }
-    wait_for_socket(root, &identity)?;
-    Ok(launchd::installed_status(root))
+    wait_for_socket(root, identity)
+}
+
+/// Waits for a prior privileged daemon to stop accepting connections.
+///
+/// `launchctl bootout` removes the job asynchronously; the old process can
+/// still hold the socket while it drains. A connect that is refused or finds
+/// no socket proves the old listener is gone, so the replacement can bind.
+fn wait_for_socket_release(root: &Path) -> Result<(), InstallError> {
+    let socket = owned_socket(root);
+    let deadline = std::time::Instant::now() + SOCKET_WAIT;
+    loop {
+        match std::os::unix::net::UnixStream::connect(&socket) {
+            Ok(_) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(InstallError::SocketUnavailable);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(_) => return Ok(()),
+        }
+    }
 }
 
 /// Waits for the privileged daemon to publish its socket, then binds the
@@ -162,8 +327,16 @@ pub fn uninstall(root: &Path) -> Result<(), InstallError> {
     if !nix::unistd::Uid::effective().is_root() {
         return Err(InstallError::PrivilegeRequired);
     }
-    let _ = run(LaunchctlOperation::Bootout, ServiceRole::Serve);
-    let _ = run(LaunchctlOperation::Bootout, ServiceRole::Netd);
+    // Stop the management daemon before the privileged one, and prove each
+    // registration actually disappeared before removing any owned file.
+    for role in [ServiceRole::Serve, ServiceRole::Netd] {
+        if is_registered(role)? {
+            run(LaunchctlOperation::Bootout, role)?;
+            if is_registered(role)? {
+                return Err(InstallError::StillRegistered);
+            }
+        }
+    }
     launchd::uninstall_preserving_state(root)
 }
 
@@ -179,15 +352,45 @@ pub struct DarwinSystemStatus {
     pub serve_registered: bool,
 }
 
-pub fn status(root: &Path) -> DarwinSystemStatus {
-    DarwinSystemStatus {
+pub fn status(root: &Path) -> Result<DarwinSystemStatus, InstallError> {
+    Ok(DarwinSystemStatus {
         layout: launchd::installed_status(root),
-        netd_registered: is_registered(ServiceRole::Netd),
-        serve_registered: is_registered(ServiceRole::Serve),
-    }
+        netd_registered: is_registered(ServiceRole::Netd)?,
+        serve_registered: is_registered(ServiceRole::Serve)?,
+    })
 }
 
 /// The runtime directory the privileged daemon owns.
 pub fn runtime_directory() -> &'static str {
     RUNTIME_DIR
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_capture_reports_oversized_output() {
+        let within = vec![b'x'; 16];
+        assert_eq!(read_limited(&mut within.as_slice()).unwrap().len(), 16);
+        let over = vec![b'x'; MAX_LAUNCHCTL_OUTPUT + 1];
+        assert_eq!(
+            read_limited(&mut over.as_slice()),
+            Err(InstallError::LaunchctlOutputTooLarge)
+        );
+    }
+
+    #[test]
+    fn print_status_distinguishes_registered_absent_and_failed() {
+        assert_eq!(classify_print_status(Some(0)), Ok(true));
+        assert_eq!(classify_print_status(Some(113)), Ok(false));
+        assert_eq!(
+            classify_print_status(Some(1)),
+            Err(InstallError::LaunchctlFailed)
+        );
+        assert_eq!(
+            classify_print_status(None),
+            Err(InstallError::LaunchctlFailed)
+        );
+    }
 }

@@ -147,7 +147,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "update", content = "value", rename_all = "snake_case")]
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum FieldUpdate<T> {
     Keep,
     Clear,
@@ -160,7 +160,7 @@ impl<T> Default for FieldUpdate<T> {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireGuardDevicePatch {
     #[serde(default)]
@@ -179,7 +179,7 @@ impl WireGuardDevicePatch {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "action", content = "peer", rename_all = "snake_case")]
 pub enum PeerMutation {
     Add(DesiredWireGuardPeer),
@@ -187,7 +187,7 @@ pub enum PeerMutation {
     Remove { public_key: PublicKey },
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DesiredWireGuardPeer {
     pub public_key: PublicKey,
@@ -197,7 +197,7 @@ pub struct DesiredWireGuardPeer {
     pub endpoint: Option<SocketAddr>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireGuardPeerPatch {
     pub public_key: PublicKey,
@@ -219,6 +219,11 @@ impl WireGuardPeerPatch {
             && matches!(self.endpoint, FieldUpdate::Keep)
     }
 }
+
+/// Bound on the peer count of one observed device.
+pub(crate) const MAX_OBSERVED_PEERS: usize = 4096;
+/// Bound on the total allowed-IP count across one observed device's peers.
+pub(crate) const MAX_OBSERVED_ALLOWED_IPS: usize = 65_536;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -360,6 +365,27 @@ pub fn prefixes_overlap(first: &NetworkPrefix, second: &NetworkPrefix) -> bool {
         && (first_net.contains(&second_net.addr()) || second_net.contains(&first_net.addr()))
 }
 
+/// Checks that an observed device fits the bounds the protocol frame is sized
+/// for, failing closed rather than emitting an unbounded observation.
+pub(crate) fn validate_observed_bounds(
+    device: &ObservedWireGuardDevice,
+) -> Result<(), WireGuardValidationError> {
+    if device.peers.len() > MAX_OBSERVED_PEERS {
+        return Err(WireGuardValidationError::BackendFailure);
+    }
+    let total = device
+        .peers
+        .iter()
+        .try_fold(0usize, |total, peer| {
+            total.checked_add(peer.allowed_ips.len())
+        })
+        .ok_or(WireGuardValidationError::BackendFailure)?;
+    if total > MAX_OBSERVED_ALLOWED_IPS {
+        return Err(WireGuardValidationError::BackendFailure);
+    }
+    Ok(())
+}
+
 pub fn cleared_endpoint() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
 }
@@ -370,6 +396,39 @@ mod tests {
 
     fn key() -> PublicKey {
         PublicKey::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()).unwrap()
+    }
+
+    #[test]
+    fn observed_bounds_reject_more_than_the_peer_and_allowed_ip_limits() {
+        let device = |peers: Vec<ObservedWireGuardPeer>| ObservedWireGuardDevice {
+            interface: "wg0".parse().unwrap(),
+            public_key: None,
+            listen_port: None,
+            peers,
+        };
+        let peer = ObservedWireGuardPeer {
+            public_key: key(),
+            allowed_ips: Vec::new(),
+            persistent_keepalive_seconds: None,
+            endpoint: None,
+            latest_handshake: None,
+            rx_bytes: None,
+            tx_bytes: None,
+            preshared_key_configured: false,
+        };
+        let too_many_peers = device(vec![peer.clone(); MAX_OBSERVED_PEERS + 1]);
+        assert_eq!(
+            validate_observed_bounds(&too_many_peers),
+            Err(WireGuardValidationError::BackendFailure)
+        );
+        let prefix: NetworkPrefix = "10.0.0.1/32".parse().unwrap();
+        let mut heavy = peer;
+        heavy.allowed_ips = vec![prefix; MAX_OBSERVED_ALLOWED_IPS + 1];
+        let too_many_allowed = device(vec![heavy]);
+        assert_eq!(
+            validate_observed_bounds(&too_many_allowed),
+            Err(WireGuardValidationError::BackendFailure)
+        );
     }
 
     #[test]

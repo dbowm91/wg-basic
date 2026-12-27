@@ -14,20 +14,34 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+    SetupDiCallClassInstaller, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
+    SetupDiGetClassDevsW, SetupDiGetDevicePropertyW, SetupDiSetClassInstallParamsW, DIF_REMOVE,
+    DIGCF_PRESENT, DI_REMOVEDEVICE_GLOBAL, GUID_DEVCLASS_NET, SP_CLASSINSTALL_HEADER,
+    SP_DEVINFO_DATA, SP_REMOVEDEVICE_PARAMS,
+};
+use windows_sys::Win32::Devices::Properties::{DEVPROPKEY, DEVPROP_TYPE_STRING};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_MORE_DATA, ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, FALSE, HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE,
+    ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_MORE_DATA, ERROR_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_OBJECT_ALREADY_EXISTS,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SEM_TIMEOUT,
+    ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_SPECIFIC_ERROR, FALSE,
+    HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    CreateIpForwardEntry2, CreateUnicastIpAddressEntry, DeleteIpForwardEntry2,
-    DeleteUnicastIpAddressEntry, FreeMibTable, GetIpForwardTable2, GetUnicastIpAddressTable,
-    InitializeIpForwardEntry, InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2,
-    MIB_UNICASTIPADDRESS_ROW,
+    ConvertInterfaceLuidToIndex, CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
+    DeleteIpForwardEntry2, DeleteUnicastIpAddressEntry, FreeMibTable, GetIpForwardTable2,
+    GetUnicastIpAddressTable, InitializeIpForwardEntry, InitializeUnicastIpAddressEntry,
+    MIB_IPFORWARD_ROW2, MIB_UNICASTIPADDRESS_ROW,
 };
 use windows_sys::Win32::NetworkManagement::NetManagement::{
-    NetApiBufferFree, NetUserAdd, NetUserDel, NetUserGetLocalGroups, LG_INCLUDE_INDIRECT,
-    LOCALGROUP_USERS_INFO_0, USER_INFO_1, USER_PRIV_USER,
+    NetApiBufferFree, NetUserAdd, NetUserDel, NetUserGetLocalGroups, NetUserSetInfo,
+    LG_INCLUDE_INDIRECT, LOCALGROUP_USERS_INFO_0, USER_INFO_1, USER_INFO_1003, USER_INFO_1008,
+    USER_PRIV_USER,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
 use windows_sys::Win32::Security::Authorization::{
@@ -40,16 +54,18 @@ use windows_sys::Win32::Security::{
     SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileAttributesW, LockFileEx, CREATE_NEW, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK,
-    LOCKFILE_FAIL_IMMEDIATELY, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateFileW, GetFileAttributesW, LockFileEx, MoveFileExW, ReadFile, WriteFile, CREATE_NEW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, INVALID_FILE_ATTRIBUTES,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    PeekNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_WAIT,
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
@@ -57,17 +73,31 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    OpenSCManagerW, OpenServiceW, QueryServiceStatus, StartServiceW, SC_ACTION, SC_ACTION_RESTART,
-    SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS,
-    SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
-    SERVICE_FAILURE_ACTIONSW, SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STOPPED,
-    SERVICE_WIN32_OWN_PROCESS,
+    OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW,
+    SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW, SC_ACTION, SC_ACTION_RESTART,
+    SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_SHUTDOWN,
+    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS,
+    SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+    SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows_sys::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOEXW};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows_sys::Win32::System::IO::OVERLAPPED;
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+/// How long an SCM state transition is waited for.
+const SERVICE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often an SCM state poll is repeated while waiting.
+const SERVICE_WAIT_INTERVAL: Duration = Duration::from_millis(100);
+/// How long a client waits for a busy pipe instance to become available.
+const PIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long one wait for a busy pipe instance lasts before the connect is
+/// retried; the total is still bounded by PIPE_CONNECT_TIMEOUT.
+const PIPE_CONNECT_SLICE: Duration = Duration::from_millis(250);
 
 const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x00080000;
 const FILE_FLAG_OVERLAPPED: u32 = 0x40000000;
@@ -76,6 +106,12 @@ const NERR_USER_NOT_FOUND: u32 = 2221;
 const UF_SCRIPT: u32 = 0x0001;
 const UF_NORMAL_ACCOUNT: u32 = 0x0200;
 const UF_DONT_EXPIRE_PASSWD: u32 = 0x10000;
+
+/// `DEVPKEY_WireGuard_Name` from wireguard-nt's adapter device interface.
+const DEVPKEY_WIREGUARD_NAME: DEVPROPKEY = DEVPROPKEY {
+    fmtid: windows_sys::core::GUID::from_u128(0x65726957_7547_7261_644e_616d654b6579),
+    pid: 3,
+};
 
 #[derive(Clone, Debug)]
 pub struct SysError {
@@ -303,7 +339,29 @@ pub fn close_pipe(pipe: &mut PipeHandle) {
     }
 }
 
-pub fn accept_pipe(pipe: &PipeHandle) -> Result<AcceptedRaw, SysError> {
+pub fn peek_pipe(pipe: &File) -> Result<Option<u32>, SysError> {
+    unsafe {
+        let mut available = 0u32;
+        if PeekNamedPipe(
+            pipe.as_raw_handle() as HANDLE,
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            &mut available,
+            ptr::null_mut(),
+        ) == FALSE
+        {
+            let code = GetLastError();
+            if code == ERROR_BROKEN_PIPE {
+                return Ok(None);
+            }
+            return Err(SysError::os("PeekNamedPipe", code));
+        }
+        Ok(Some(available))
+    }
+}
+
+pub fn accept_pipe(pipe: &PipeHandle) -> Result<Option<AcceptedRaw>, SysError> {
     unsafe {
         let mut overlapped = std::mem::zeroed::<OVERLAPPED>();
         let event = windows_sys::Win32::System::Threading::CreateEventW(
@@ -323,13 +381,23 @@ pub fn accept_pipe(pipe: &PipeHandle) -> Result<AcceptedRaw, SysError> {
                 // A client raced the connect. Fall through.
             } else if code == error_io_pending() {
                 let wait = windows_sys::Win32::System::Threading::WaitForSingleObject(event, 200);
-                if wait == WAIT_TIMEOUT {
-                    windows_sys::Win32::System::IO::CancelIoEx(pipe.handle, &overlapped);
-                    CloseHandle(event);
-                    return Err(SysError::os("accept timeout", WAIT_TIMEOUT));
-                }
                 if wait != WAIT_OBJECT_0 {
+                    // The stack OVERLAPPED outlives this call: cancel the
+                    // pending connect and wait for its completion before the
+                    // event and overlapped value go out of scope. This applies
+                    // to every non-signaled wait result, not only a timeout.
+                    let _ = windows_sys::Win32::System::IO::CancelIoEx(pipe.handle, &overlapped);
+                    let mut transferred = 0u32;
+                    let _ = windows_sys::Win32::System::IO::GetOverlappedResult(
+                        pipe.handle,
+                        &overlapped,
+                        &mut transferred,
+                        TRUE,
+                    );
                     CloseHandle(event);
+                    if wait == WAIT_TIMEOUT {
+                        return Err(SysError::os("accept timeout", WAIT_TIMEOUT));
+                    }
                     return Err(SysError::os("WaitForSingleObject", wait));
                 }
             } else {
@@ -338,32 +406,45 @@ pub fn accept_pipe(pipe: &PipeHandle) -> Result<AcceptedRaw, SysError> {
             }
         }
         CloseHandle(event);
-        let mut pid = 0u32;
-        if GetNamedPipeClientProcessId(pipe.handle, &mut pid) == FALSE {
-            return Err(SysError::last("GetNamedPipeClientProcessId"));
-        }
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if process.is_null() {
-            return Err(SysError::last("OpenProcess"));
-        }
-        let mut token = INVALID_HANDLE_VALUE;
-        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == FALSE {
+        // Once a peer is connected, an identity failure belongs to this
+        // connection, not the listener. Disconnect so the pipe instance stays
+        // reusable and let the caller reject and continue.
+        let identity = (|| -> Result<(String, bool, File), SysError> {
+            let mut pid = 0u32;
+            if GetNamedPipeClientProcessId(pipe.handle, &mut pid) == FALSE {
+                return Err(SysError::last("GetNamedPipeClientProcessId"));
+            }
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if process.is_null() {
+                return Err(SysError::last("OpenProcess"));
+            }
+            let mut token = INVALID_HANDLE_VALUE;
+            if OpenProcessToken(process, TOKEN_QUERY, &mut token) == FALSE {
+                CloseHandle(process);
+                return Err(SysError::last("OpenProcessToken"));
+            }
+            let sid = token_user_sid(token);
+            let high = token_is_high(token);
+            CloseHandle(token);
             CloseHandle(process);
-            return Err(SysError::last("OpenProcessToken"));
+            let sid = sid?;
+            let high = high?;
+            // Duplicate before any File owns a handle. `File::from_raw_handle`
+            // closes its handle on drop, and the listener must keep `pipe.handle`.
+            let duplicated = duplicate(pipe.handle)?;
+            Ok((sid, high, File::from_raw_handle(duplicated as RawHandle)))
+        })();
+        match identity {
+            Ok((peer_sid, high_integrity, io)) => Ok(Some(AcceptedRaw {
+                io,
+                peer_sid,
+                high_integrity,
+            })),
+            Err(_) => {
+                disconnect_pipe(pipe);
+                Ok(None)
+            }
         }
-        let sid = token_user_sid(token);
-        let high = token_is_high(token);
-        CloseHandle(token);
-        CloseHandle(process);
-        let sid = sid?;
-        // Duplicate before any File owns a handle. `File::from_raw_handle`
-        // closes its handle on drop, and the listener must keep `pipe.handle`.
-        let duplicated = duplicate(pipe.handle)?;
-        Ok(AcceptedRaw {
-            io: File::from_raw_handle(duplicated as RawHandle),
-            peer_sid: sid,
-            high_integrity: high?,
-        })
     }
 }
 
@@ -414,32 +495,215 @@ unsafe fn token_is_high(token: HANDLE) -> Result<bool, SysError> {
 
 pub fn connect_pipe(name: &str) -> io::Result<File> {
     let name_w = wide(name);
+    let deadline = Instant::now() + PIPE_CONNECT_TIMEOUT;
     unsafe {
-        let handle = CreateFileW(
-            name_w.as_ptr(),
-            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-            0,
-            ptr::null(),
-            OPEN_EXISTING,
-            0,
-            std::ptr::null_mut(),
-        );
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::from_raw_os_error(GetLastError() as i32));
+        loop {
+            let handle = CreateFileW(
+                name_w.as_ptr(),
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                0,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut(),
+            );
+            if handle != INVALID_HANDLE_VALUE {
+                return Ok(File::from_raw_handle(handle as RawHandle));
+            }
+            let code = GetLastError();
+            if code != ERROR_PIPE_BUSY {
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+            let slice = remaining.min(PIPE_CONNECT_SLICE);
+            // Zero would select the pipe's default timeout instead of this
+            // bounded slice, so a sub-millisecond remainder still asks for 1 ms.
+            let wait_ms = slice.as_millis().max(1) as u32;
+            if WaitNamedPipeW(name_w.as_ptr(), wait_ms) == FALSE {
+                let wait_code = GetLastError();
+                if wait_code != ERROR_SEM_TIMEOUT && wait_code != ERROR_FILE_NOT_FOUND {
+                    return Err(io::Error::from_raw_os_error(wait_code as i32));
+                }
+            }
         }
-        Ok(File::from_raw_handle(handle as RawHandle))
     }
 }
 
-pub fn pipe_exists(name: &str) -> Result<bool, SysError> {
-    match connect_pipe(name) {
-        Ok(file) => {
-            drop(file);
-            Ok(true)
+/// Runs one pipe operation under an inactivity bound.
+///
+/// The handle must have been opened for overlapped I/O, and the event and the
+/// stack `OVERLAPPED` must outlive any pending operation, so a timeout cancels
+/// the operation and reaps it before returning.
+fn overlapped_pipe_io(
+    file: &File,
+    timeout: Duration,
+    start: impl FnOnce(&mut OVERLAPPED) -> Result<(), u32>,
+) -> io::Result<usize> {
+    let handle = file.as_raw_handle() as HANDLE;
+    let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    unsafe {
+        let event = CreateEventW(ptr::null(), TRUE, FALSE, ptr::null());
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
         }
-        Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => Ok(false),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Ok(true),
+        let mut overlapped = std::mem::zeroed::<OVERLAPPED>();
+        overlapped.hEvent = event;
+        let result = match start(&mut overlapped) {
+            Ok(()) => completed_result(handle, &overlapped),
+            Err(code) if code == error_io_pending() => {
+                let wait = WaitForSingleObject(event, timeout_ms);
+                if wait == WAIT_OBJECT_0 {
+                    completed_result(handle, &overlapped)
+                } else {
+                    let wait_error = if wait == WAIT_FAILED {
+                        Some(GetLastError())
+                    } else {
+                        None
+                    };
+                    // CancelIoEx can fail because the operation completed
+                    // first; GetOverlappedResult then returns that real
+                    // completion, which must not be reported as a timeout.
+                    let _ = CancelIoEx(handle, &overlapped);
+                    let mut transferred = 0u32;
+                    let reaped = GetOverlappedResult(handle, &overlapped, &mut transferred, TRUE);
+                    let reap_error = if reaped == FALSE {
+                        Some(GetLastError())
+                    } else {
+                        None
+                    };
+                    if reaped != FALSE {
+                        Ok(transferred as usize)
+                    } else if let Some(code) = wait_error {
+                        Err(io::Error::from_raw_os_error(code as i32))
+                    } else if wait == WAIT_TIMEOUT {
+                        match reap_error {
+                            Some(code) if code != ERROR_OPERATION_ABORTED => {
+                                Err(io::Error::from_raw_os_error(code as i32))
+                            }
+                            _ => Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "pipe operation timed out",
+                            )),
+                        }
+                    } else {
+                        match reap_error {
+                            Some(code) => Err(io::Error::from_raw_os_error(code as i32)),
+                            None => Err(io::Error::other("pipe wait did not complete")),
+                        }
+                    }
+                }
+            }
+            Err(code) => Err(io::Error::from_raw_os_error(code as i32)),
+        };
+        CloseHandle(event);
+        result
+    }
+}
+
+unsafe fn completed_result(handle: HANDLE, overlapped: &OVERLAPPED) -> io::Result<usize> {
+    let mut transferred = 0u32;
+    if GetOverlappedResult(handle, overlapped, &mut transferred, FALSE) == FALSE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(transferred as usize)
+}
+
+/// Reads from a pipe handle opened for overlapped I/O, waiting at most
+/// `timeout` for the read to complete.
+pub fn read_pipe(file: &File, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
+    if buffer.is_empty() {
+        return Ok(0);
+    }
+    let len = u32::try_from(buffer.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pipe buffer is too large"))?;
+    let pointer = buffer.as_mut_ptr();
+    let result = overlapped_pipe_io(file, timeout, |overlapped| unsafe {
+        let read = ReadFile(
+            file.as_raw_handle() as HANDLE,
+            pointer,
+            len,
+            ptr::null_mut(),
+            overlapped,
+        );
+        if read == FALSE {
+            Err(GetLastError())
+        } else {
+            Ok(())
+        }
+    });
+    match result {
+        Err(error) if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => Ok(0),
+        other => other,
+    }
+}
+
+/// Writes to a pipe handle opened for overlapped I/O, waiting at most
+/// `timeout` for the write to complete.
+pub fn write_pipe(file: &File, buffer: &[u8], timeout: Duration) -> io::Result<usize> {
+    if buffer.is_empty() {
+        return Ok(0);
+    }
+    let len = u32::try_from(buffer.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pipe buffer is too large"))?;
+    let pointer = buffer.as_ptr();
+    overlapped_pipe_io(file, timeout, |overlapped| unsafe {
+        let written = WriteFile(
+            file.as_raw_handle() as HANDLE,
+            pointer,
+            len,
+            ptr::null_mut(),
+            overlapped,
+        );
+        if written == FALSE {
+            Err(GetLastError())
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// Whether a pipe instance exists, without opening a client handle.
+///
+/// Opening a client would consume the listener's only instance, and a probe
+/// must not take the listener away from a real client.
+pub fn pipe_exists(name: &str) -> Result<bool, SysError> {
+    let name_w = wide(name);
+    unsafe {
+        if WaitNamedPipeW(name_w.as_ptr(), 0) == TRUE {
+            return Ok(true);
+        }
+        let code = GetLastError();
+        if code == ERROR_FILE_NOT_FOUND {
+            return Ok(false);
+        }
+        if code == ERROR_SEM_TIMEOUT || code == ERROR_PIPE_BUSY {
+            // The pipe exists but no instance is free right now.
+            return Ok(true);
+        }
+        Err(SysError::os("WaitNamedPipeW", code))
+    }
+}
+
+/// Atomically replaces one path with another on the same volume.
+///
+/// `MOVEFILE_WRITE_THROUGH` makes the rename durable before returning, so a
+/// crash during a receipt write cannot leave a half-written replacement.
+pub fn replace_file(source: &str, destination: &str) -> Result<(), SysError> {
+    let source_w = wide(source);
+    let destination_w = wide(destination);
+    unsafe {
+        if MoveFileExW(
+            source_w.as_ptr(),
+            destination_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        ) == FALSE
+        {
+            return Err(SysError::last("MoveFileExW"));
+        }
+        Ok(())
     }
 }
 
@@ -843,6 +1107,10 @@ pub fn create_adapter(name: &str, guid: &[u8; 16]) -> Result<(AdapterHandle, u64
         }
         let mut luid = 0u64;
         (api.luid)(handle, &mut luid);
+        if luid == 0 {
+            (api.close)(handle);
+            return Err(SysError::invalid("adapter LUID"));
+        }
         Ok((handle, luid))
     }
 }
@@ -857,6 +1125,10 @@ pub fn open_adapter(name: &str) -> Result<(AdapterHandle, u64, [u8; 16]), SysErr
         }
         let mut luid = 0u64;
         (api.luid)(handle, &mut luid);
+        if luid == 0 {
+            (api.close)(handle);
+            return Err(SysError::invalid("adapter LUID"));
+        }
         let guid = interface_guid(luid).unwrap_or([0u8; 16]);
         Ok((handle, luid, guid))
     }
@@ -865,6 +1137,109 @@ pub fn open_adapter(name: &str) -> Result<(AdapterHandle, u64, [u8; 16]), SysErr
 pub fn close_adapter(handle: AdapterHandle) {
     if let Ok(api) = api() {
         unsafe { (api.close)(handle) }
+    }
+}
+
+/// Removes one adapter instance through SetupAPI.
+///
+/// This replicates wireguard-nt's `AdapterRemoveInstance`: closing a handle
+/// from `WireGuardOpenAdapter` does not remove an adopted adapter, so the
+/// device instance is enumerated under the WireGuard device enumerator and
+/// removed with `DIF_REMOVE`. An absent adapter is success.
+pub fn remove_adapter(name: &str) -> Result<(), SysError> {
+    let enumerator = wide("SWD\\WireGuard");
+    unsafe {
+        let devices = SetupDiGetClassDevsW(
+            &GUID_DEVCLASS_NET,
+            enumerator.as_ptr(),
+            ptr::null_mut(),
+            DIGCF_PRESENT,
+        );
+        // `HDEVINFO` is an `isize` in windows-sys, and SetupDiGetClassDevsW
+        // reports failure with INVALID_HANDLE_VALUE, which is `-1`.
+        if devices == 0 || devices == -1 {
+            return Err(SysError::last("SetupDiGetClassDevsW"));
+        }
+        let outcome = (|| -> Result<(), SysError> {
+            let mut index = 0u32;
+            loop {
+                let mut info = std::mem::zeroed::<SP_DEVINFO_DATA>();
+                info.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+                if SetupDiEnumDeviceInfo(devices, index, &mut info) == FALSE {
+                    let code = GetLastError();
+                    if code == ERROR_NO_MORE_ITEMS {
+                        return Err(SysError::os("adapter not found", ERROR_NOT_FOUND));
+                    }
+                    return Err(SysError::os("SetupDiEnumDeviceInfo", code));
+                }
+                index += 1;
+
+                let mut property_type = 0u32;
+                let mut buffer = [0u16; 128];
+                let mut required = 0u32;
+                let read = SetupDiGetDevicePropertyW(
+                    devices,
+                    &info,
+                    &DEVPKEY_WIREGUARD_NAME,
+                    &mut property_type,
+                    buffer.as_mut_ptr().cast::<u8>(),
+                    std::mem::size_of_val(&buffer) as u32,
+                    &mut required,
+                    0,
+                );
+                if read == FALSE {
+                    let code = GetLastError();
+                    if code == ERROR_NOT_FOUND || code == ERROR_INSUFFICIENT_BUFFER {
+                        // No name property, or a name too long to be ours
+                        // (adapter names are bounded to 40 ASCII characters).
+                        continue;
+                    }
+                    return Err(SysError::os("SetupDiGetDevicePropertyW", code));
+                }
+                if property_type != DEVPROP_TYPE_STRING {
+                    continue;
+                }
+                let length = buffer
+                    .iter()
+                    .position(|unit| *unit == 0)
+                    .unwrap_or(buffer.len());
+                let observed = String::from_utf16_lossy(&buffer[..length]);
+                if !observed.eq_ignore_ascii_case(name) {
+                    continue;
+                }
+
+                let params = SP_REMOVEDEVICE_PARAMS {
+                    ClassInstallHeader: SP_CLASSINSTALL_HEADER {
+                        cbSize: std::mem::size_of::<SP_CLASSINSTALL_HEADER>() as u32,
+                        InstallFunction: DIF_REMOVE,
+                    },
+                    Scope: DI_REMOVEDEVICE_GLOBAL,
+                    HwProfile: 0,
+                };
+                if SetupDiSetClassInstallParamsW(
+                    devices,
+                    &info,
+                    &params.ClassInstallHeader,
+                    std::mem::size_of::<SP_REMOVEDEVICE_PARAMS>() as u32,
+                ) == FALSE
+                {
+                    return Err(SysError::last("SetupDiSetClassInstallParamsW"));
+                }
+                if SetupDiCallClassInstaller(DIF_REMOVE, devices, &info) == FALSE {
+                    let code = GetLastError();
+                    if code == ERROR_NOT_FOUND {
+                        return Err(SysError::os("adapter not found", ERROR_NOT_FOUND));
+                    }
+                    return Err(SysError::os("SetupDiCallClassInstaller", code));
+                }
+                return Ok(());
+            }
+        })();
+        SetupDiDestroyDeviceInfoList(devices);
+        match outcome {
+            Err(error) if error.code == Some(ERROR_NOT_FOUND) => Ok(()),
+            other => other,
+        }
     }
 }
 
@@ -905,6 +1280,20 @@ fn interface_guid(luid: u64) -> Result<[u8; 16], SysError> {
     }
 }
 
+pub fn interface_index(luid: u64) -> Result<u32, SysError> {
+    unsafe {
+        let mut index = 0u32;
+        let code = ConvertInterfaceLuidToIndex(&luid as *const u64 as *const _, &mut index);
+        if code != 0 {
+            return Err(SysError::os("ConvertInterfaceLuidToIndex", code));
+        }
+        if index == 0 {
+            return Err(SysError::invalid("interface index"));
+        }
+        Ok(index)
+    }
+}
+
 pub fn set_config(handle: AdapterHandle, config: &DeviceConfig) -> Result<(), SysError> {
     let api = api()?;
     let bytes = encode_config(config);
@@ -918,25 +1307,33 @@ pub fn set_config(handle: AdapterHandle, config: &DeviceConfig) -> Result<(), Sy
 }
 
 pub fn get_config(handle: AdapterHandle) -> Result<DeviceConfig, SysError> {
+    const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
+    const ATTEMPTS: usize = 4;
     let api = api()?;
     unsafe {
-        let mut size = 4096u32;
-        let mut buffer = vec![0u8; size as usize];
-        let ok = (api.get_config)(handle, buffer.as_mut_ptr(), &mut size);
-        if ok == 0 {
+        let mut buffer = vec![0u8; 4096];
+        for attempt in 0..ATTEMPTS {
+            let mut size = buffer.len() as u32;
+            let ok = (api.get_config)(handle, buffer.as_mut_ptr(), &mut size);
+            if ok != 0 {
+                let written = (size as usize).min(buffer.len());
+                buffer.truncate(written);
+                return decode_config(&buffer);
+            }
             let code = GetLastError();
-            if code == ERROR_MORE_DATA {
-                buffer.resize(size as usize, 0);
-                let ok = (api.get_config)(handle, buffer.as_mut_ptr(), &mut size);
-                if ok == 0 {
-                    return Err(SysError::last("WireGuardGetConfiguration"));
-                }
-            } else {
+            if code != ERROR_MORE_DATA {
                 return Err(SysError::os("WireGuardGetConfiguration", code));
             }
+            let required = size as usize;
+            if required == 0 || required > MAX_CONFIG_BYTES {
+                return Err(SysError::os("WireGuardGetConfiguration", code));
+            }
+            if attempt + 1 == ATTEMPTS {
+                break;
+            }
+            buffer.resize(required, 0);
         }
-        buffer.truncate(size as usize);
-        decode_config(&buffer)
+        Err(SysError::os("WireGuardGetConfiguration", ERROR_MORE_DATA))
     }
 }
 
@@ -1030,13 +1427,21 @@ fn decode_config(bytes: &[u8]) -> Result<DeviceConfig, SysError> {
         key
     });
     let peers_count = u32::from_le_bytes(bytes[72..76].try_into().unwrap()) as usize;
-    let mut cursor = 80;
+    let mut cursor = 80usize;
+    if peers_count > (bytes.len() - cursor) / 136 {
+        return Err(SysError::invalid(
+            "wireguard peer count exceeds remaining bytes",
+        ));
+    }
     let mut peers = Vec::with_capacity(peers_count);
     for _ in 0..peers_count {
-        if bytes.len() < cursor + 136 {
+        let peer_end = cursor
+            .checked_add(136)
+            .ok_or_else(|| SysError::invalid("wireguard peer offset overflow"))?;
+        if bytes.len() < peer_end {
             return Err(SysError::invalid("short wireguard peer"));
         }
-        let slot = &bytes[cursor..cursor + 136];
+        let slot = &bytes[cursor..peer_end];
         let peer_flags = u32::from_le_bytes(slot[0..4].try_into().unwrap());
         let mut public_key = [0u8; 32];
         public_key.copy_from_slice(&slot[8..40]);
@@ -1055,14 +1460,22 @@ fn decode_config(bytes: &[u8]) -> Result<DeviceConfig, SysError> {
         let rx = u64::from_le_bytes(slot[112..120].try_into().unwrap());
         let handshake = u64::from_le_bytes(slot[120..128].try_into().unwrap());
         let allowed_count = u32::from_le_bytes(slot[128..132].try_into().unwrap()) as usize;
-        cursor += 136;
+        cursor = peer_end;
+        if allowed_count > (bytes.len() - cursor) / 24 {
+            return Err(SysError::invalid(
+                "wireguard allowed ip count exceeds remaining bytes",
+            ));
+        }
         let mut allowed_ips = Vec::with_capacity(allowed_count);
         for _ in 0..allowed_count {
-            if bytes.len() < cursor + 24 {
+            let next = cursor
+                .checked_add(24)
+                .ok_or_else(|| SysError::invalid("wireguard allowed ip offset overflow"))?;
+            if bytes.len() < next {
                 return Err(SysError::invalid("short allowed ip"));
             }
-            allowed_ips.push(read_allowed(&bytes[cursor..cursor + 24]));
-            cursor += 24;
+            allowed_ips.push(read_allowed(&bytes[cursor..next]));
+            cursor = next;
         }
         peers.push(PeerConfig {
             public_key,
@@ -1229,7 +1642,12 @@ fn mutate_route(route: &HostRoute, create: bool) -> Result<(), SysError> {
         } else {
             DeleteIpForwardEntry2(&row)
         };
-        if code == ERROR_OBJECT_ALREADY_EXISTS || code == ERROR_NOT_FOUND {
+        let tolerated = if create {
+            ERROR_OBJECT_ALREADY_EXISTS
+        } else {
+            ERROR_NOT_FOUND
+        };
+        if code == tolerated {
             return Ok(());
         }
         if code != 0 {
@@ -1472,11 +1890,15 @@ pub fn install_service(spec: &ServiceSpec) -> Result<(), SysError> {
             SERVICE_CONFIG_FAILURE_ACTIONS,
             &failure as *const _ as *const _,
         );
+        if configured == FALSE {
+            let code = GetLastError();
+            DeleteService(service);
+            CloseServiceHandle(service);
+            CloseServiceHandle(manager);
+            return Err(SysError::os("ChangeServiceConfig2W", code));
+        }
         CloseServiceHandle(service);
         CloseServiceHandle(manager);
-        if configured == FALSE {
-            return Err(SysError::last("ChangeServiceConfig2W"));
-        }
         Ok(())
     }
 }
@@ -1494,71 +1916,108 @@ pub fn service_exists(name: &str) -> Result<bool, SysError> {
 }
 
 pub fn delete_service(name: &str) -> Result<(), SysError> {
-    let _ = stop_service(name);
-    with_service(name, |service| unsafe {
+    stop_service(name)?;
+    let result = with_service(name, |service| unsafe {
         if DeleteService(service) == FALSE {
-            let code = GetLastError();
-            if code == 1060 || code == ERROR_FILE_NOT_FOUND {
-                return Ok(());
-            }
-            return Err(SysError::os("DeleteService", code));
+            return Err(SysError::last("DeleteService"));
         }
         Ok(())
-    })
+    });
+    match result {
+        Err(error) if service_missing(&error) => Ok(()),
+        other => other,
+    }
+}
+
+/// Whether an SCM error means the service does not exist.
+fn service_missing(error: &SysError) -> bool {
+    error.code == Some(1060) || error.code == Some(ERROR_FILE_NOT_FOUND)
 }
 
 pub fn start_service(name: &str) -> Result<(), SysError> {
-    with_service(name, |service| unsafe {
-        if StartServiceW(service, 0, ptr::null()) == FALSE {
-            let code = GetLastError();
-            if code == 1056 {
-                return Ok(());
-            }
-            return Err(SysError::os("StartServiceW", code));
-        }
-        Ok(())
-    })
+    with_service(name, |service| start_and_wait(service, "service start"))
 }
 
+/// Starts one SCM service and waits for it to report running.
+///
+/// The WinNAT driver is started without the product's service-name
+/// validation, so its caller goes through this same helper rather than a
+/// second wait implementation.
 fn ensure_running(name: &str) -> Result<(), SysError> {
+    with_service(name, |service| start_and_wait(service, "service start"))
+}
+
+fn start_and_wait(service: SC_HANDLE, operation: &'static str) -> Result<(), SysError> {
+    let started = unsafe { StartServiceW(service, 0, ptr::null()) };
+    if started == FALSE {
+        let code = unsafe { GetLastError() };
+        if code != ERROR_SERVICE_ALREADY_RUNNING {
+            return Err(SysError::os("StartServiceW", code));
+        }
+    }
+    wait_for_state(service, SERVICE_RUNNING, operation)
+}
+
+/// Whether the named service exists in any state other than stopped.
+///
+/// A service that is stopping still holds its executable open, so only
+/// `SERVICE_STOPPED` counts as not running.
+pub fn service_running(name: &str) -> Result<bool, SysError> {
     with_service(name, |service| unsafe {
-        if StartServiceW(service, 0, ptr::null()) == FALSE {
-            let code = GetLastError();
-            // ERROR_SERVICE_ALREADY_RUNNING
-            if code != 1056 {
-                return Err(SysError::os("StartServiceW", code));
-            }
+        let mut status = std::mem::zeroed::<SERVICE_STATUS>();
+        if QueryServiceStatus(service, &mut status) == FALSE {
+            return Err(SysError::last("QueryServiceStatus"));
         }
-        for _ in 0..50 {
-            let mut status = std::mem::zeroed::<SERVICE_STATUS>();
-            if QueryServiceStatus(service, &mut status) == FALSE {
-                return Err(SysError::last("QueryServiceStatus"));
-            }
-            if status.dwCurrentState == SERVICE_RUNNING {
-                return Ok(());
-            }
-            if status.dwCurrentState == SERVICE_STOPPED {
-                return Err(SysError::os("service stopped", status.dwWin32ExitCode));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        Err(SysError::os("service start", WAIT_TIMEOUT))
+        Ok(status.dwCurrentState != SERVICE_STOPPED)
     })
 }
 
 pub fn stop_service(name: &str) -> Result<(), SysError> {
-    with_service(name, |service| unsafe {
+    let result = with_service(name, |service| unsafe {
         let mut status = std::mem::zeroed::<SERVICE_STATUS>();
         if ControlService(service, SERVICE_CONTROL_STOP, &mut status) == FALSE {
             let code = GetLastError();
-            if code == 1062 {
+            if code == ERROR_SERVICE_NOT_ACTIVE {
                 return Ok(());
             }
             return Err(SysError::os("ControlService", code));
         }
-        let _ = status.dwCurrentState == SERVICE_STOPPED;
-        Ok(())
-    })
+        wait_for_state(service, SERVICE_STOPPED, "service stop")
+    });
+    match result {
+        Err(error) if service_missing(&error) => Ok(()),
+        other => other,
+    }
+}
+
+/// Waits for one service to reach `desired` within the shared start/stop bound.
+///
+/// A service that reaches `SERVICE_STOPPED` while a start is awaited has
+/// failed to start; the exit code is reported instead of timing out.
+fn wait_for_state(
+    service: SC_HANDLE,
+    desired: u32,
+    operation: &'static str,
+) -> Result<(), SysError> {
+    let deadline = Instant::now() + SERVICE_WAIT_TIMEOUT;
+    loop {
+        // SAFETY: every field of the SCM status structure is an integer, so an
+        // all-zero bit pattern is a valid, fully initialised value.
+        let mut status = unsafe { std::mem::zeroed::<SERVICE_STATUS>() };
+        if unsafe { QueryServiceStatus(service, &mut status) } == FALSE {
+            return Err(SysError::last("QueryServiceStatus"));
+        }
+        if status.dwCurrentState == desired {
+            return Ok(());
+        }
+        if desired == SERVICE_RUNNING && status.dwCurrentState == SERVICE_STOPPED {
+            return Err(SysError::os(operation, status.dwWin32ExitCode));
+        }
+        if Instant::now() >= deadline {
+            return Err(SysError::os(operation, WAIT_TIMEOUT));
+        }
+        std::thread::sleep(SERVICE_WAIT_INTERVAL);
+    }
 }
 
 fn with_service<T>(
@@ -1583,8 +2042,300 @@ fn with_service<T>(
         result
     }
 }
+/// Staged role for the SCM service-main callback.
+///
+/// `LPSERVICE_MAIN_FUNCTIONW` carries no user context, so the role closure
+/// lives in a process-global slot that the callback takes exactly once. A
+/// process hosts one service role.
+type ServiceWork = Box<dyn FnOnce(ServiceControl) -> Result<(), String> + Send>;
 
-pub fn create_local_user(name: &str, password: &str) -> Result<(), SysError> {
+struct StagedService {
+    work: ServiceWork,
+}
+
+static SERVICE_STAGED: std::sync::Mutex<Option<StagedService>> = std::sync::Mutex::new(None);
+static SERVICE_RESULT: std::sync::Mutex<Option<Result<(), String>>> = std::sync::Mutex::new(None);
+static SERVICE_NAME_WIDE: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+static SERVICE_HANDLE: AtomicUsize = AtomicUsize::new(0);
+// SCM marks a service START_PENDING as soon as its process starts; mirroring
+// that lets a failed first status write still allow a later RUNNING report.
+static SERVICE_CURRENT_STATE: AtomicU32 = AtomicU32::new(SERVICE_START_PENDING);
+static SERVICE_STOP: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+/// Serializes SCM state transitions with the control handler and any late
+/// `mark_running` call so a stale RUNNING cannot overwrite STOP_PENDING or
+/// STOPPED.
+static SERVICE_STATUS_LOCK: Mutex<()> = Mutex::new(());
+
+fn service_status_guard() -> std::sync::MutexGuard<'static, ()> {
+    SERVICE_STATUS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn service_stop_flag() -> Arc<AtomicBool> {
+    Arc::clone(SERVICE_STOP.get_or_init(|| Arc::new(AtomicBool::new(false))))
+}
+
+/// Control surface for a role hosted by the Windows Service Control Manager.
+///
+/// The SCM control handler (or the console handler in interactive mode) sets
+/// the stop flag; the role polls it. `is_service` distinguishes a process
+/// started by the SCM from the console fallback.
+#[derive(Clone)]
+pub struct ServiceControl {
+    service: bool,
+    stop: Arc<AtomicBool>,
+}
+
+impl ServiceControl {
+    /// The flag this role polls to learn that shutdown was requested.
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
+    /// True when the process was started by the SCM.
+    pub fn is_service(&self) -> bool {
+        self.service
+    }
+
+    /// Reports the role as running with stop and shutdown accepted.
+    ///
+    /// Must be called only after the role is ready to serve. Reporting is best
+    /// effort: the listener is already bound, and tearing it down because the
+    /// status write failed would turn a healthy start into a crash loop.
+    pub fn mark_running(&self) {
+        if self.service {
+            let _guard = service_status_guard();
+            if self.stop.load(Ordering::Acquire)
+                || matches!(
+                    SERVICE_CURRENT_STATE.load(Ordering::Acquire),
+                    SERVICE_STOP_PENDING | SERVICE_STOPPED
+                )
+            {
+                return;
+            }
+            let _ = report_service_status_locked(
+                SERVICE_RUNNING,
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+                0,
+                0,
+                0,
+            );
+        }
+    }
+}
+
+fn report_service_status(
+    state: u32,
+    controls_accepted: u32,
+    win32_exit_code: u32,
+    checkpoint: u32,
+    wait_hint: u32,
+) -> Result<(), SysError> {
+    let _guard = service_status_guard();
+    report_service_status_locked(
+        state,
+        controls_accepted,
+        win32_exit_code,
+        checkpoint,
+        wait_hint,
+    )
+}
+
+fn report_service_status_locked(
+    state: u32,
+    controls_accepted: u32,
+    win32_exit_code: u32,
+    checkpoint: u32,
+    wait_hint: u32,
+) -> Result<(), SysError> {
+    let raw = SERVICE_HANDLE.load(Ordering::Acquire);
+    if raw == 0 {
+        return Err(SysError::invalid("service status handle"));
+    }
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: controls_accepted,
+        dwWin32ExitCode: win32_exit_code,
+        dwServiceSpecificExitCode: if win32_exit_code == ERROR_SERVICE_SPECIFIC_ERROR {
+            1
+        } else {
+            0
+        },
+        dwCheckPoint: checkpoint,
+        dwWaitHint: wait_hint,
+    };
+    if unsafe { SetServiceStatus(raw as SERVICE_STATUS_HANDLE, &status) } == FALSE {
+        return Err(SysError::last("SetServiceStatus"));
+    }
+    // Record only what the SCM accepted, so the stop guard and interrogate
+    // never report a transition that failed.
+    SERVICE_CURRENT_STATE.store(state, Ordering::Release);
+    Ok(())
+}
+
+/// Reports startup without regressing a stop that already won the lock.
+fn report_start_pending() {
+    let _guard = service_status_guard();
+    if service_stop_flag().load(Ordering::Acquire)
+        || matches!(
+            SERVICE_CURRENT_STATE.load(Ordering::Acquire),
+            SERVICE_STOP_PENDING | SERVICE_STOPPED
+        )
+    {
+        return;
+    }
+    let _ = report_service_status_locked(SERVICE_START_PENDING, 0, 0, 1, 3000);
+}
+
+unsafe extern "system" fn service_control_handler(
+    control: u32,
+    _event_type: u32,
+    _event_data: *mut std::ffi::c_void,
+    _context: *mut std::ffi::c_void,
+) -> u32 {
+    match control {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            let _guard = service_status_guard();
+            service_stop_flag().store(true, Ordering::Release);
+            if SERVICE_CURRENT_STATE.load(Ordering::Acquire) != SERVICE_STOPPED {
+                let _ = report_service_status_locked(SERVICE_STOP_PENDING, 0, 0, 1, 5000);
+            }
+            0
+        }
+        SERVICE_CONTROL_INTERROGATE => {
+            let _guard = service_status_guard();
+            let state = SERVICE_CURRENT_STATE.load(Ordering::Acquire);
+            let controls = if state == SERVICE_RUNNING {
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+            } else {
+                0
+            };
+            let _ = report_service_status_locked(state, controls, 0, 0, 0);
+            0
+        }
+        _ => 0,
+    }
+}
+
+fn service_main_work() -> Result<(), String> {
+    let handle = {
+        let name = SERVICE_NAME_WIDE
+            .lock()
+            .map_err(|_| "service name lock poisoned".to_owned())?;
+        let handle = unsafe {
+            RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(service_control_handler), ptr::null())
+        };
+        if handle.is_null() {
+            return Err(SysError::last("RegisterServiceCtrlHandlerExW").to_string());
+        }
+        handle
+    };
+    SERVICE_HANDLE.store(handle as usize, Ordering::Release);
+    report_start_pending();
+    let work = match SERVICE_STAGED.lock() {
+        Ok(mut slot) => slot.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    };
+    let outcome = match work {
+        Some(staged) => (staged.work)(ServiceControl {
+            service: true,
+            stop: service_stop_flag(),
+        }),
+        None => Err("service work was not staged".to_owned()),
+    };
+    match &outcome {
+        Ok(()) => {
+            let _ = report_service_status(SERVICE_STOPPED, 0, 0, 0, 0);
+        }
+        Err(_) => {
+            let _ = report_service_status(SERVICE_STOPPED, 0, ERROR_SERVICE_SPECIFIC_ERROR, 0, 0);
+        }
+    }
+    SERVICE_HANDLE.store(0, Ordering::Release);
+    outcome
+}
+
+unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core::PWSTR) {
+    let outcome = service_main_work();
+    match SERVICE_RESULT.lock() {
+        Ok(mut slot) => *slot = Some(outcome),
+        Err(poisoned) => *poisoned.into_inner() = Some(outcome),
+    }
+}
+
+/// Runs one role under the SCM, or in the console when no controller attaches.
+///
+/// The role closure is staged before dispatch because the service-main
+/// callback receives no user context. When the process was not started by the
+/// SCM, `StartServiceCtrlDispatcherW` fails with
+/// `ERROR_FAILED_SERVICE_CONTROLLER_CONNECT`; the closure is taken back and
+/// run interactively with a non-service control whose stop flag only the
+/// role's own console handler sets.
+pub fn run_service_or_interactive(
+    name: &str,
+    work: impl FnOnce(ServiceControl) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    match SERVICE_STAGED.lock() {
+        Ok(mut slot) => {
+            *slot = Some(StagedService {
+                work: Box::new(work),
+            })
+        }
+        Err(poisoned) => {
+            *poisoned.into_inner() = Some(StagedService {
+                work: Box::new(work),
+            })
+        }
+    }
+    match SERVICE_NAME_WIDE.lock() {
+        Ok(mut buffer) => *buffer = wide(name),
+        Err(poisoned) => *poisoned.into_inner() = wide(name),
+    }
+    let mut table_name = wide(name);
+    let table = [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: table_name.as_mut_ptr(),
+            lpServiceProc: Some(service_main),
+        },
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: ptr::null_mut(),
+            lpServiceProc: None,
+        },
+    ];
+    let dispatched = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+    if dispatched == FALSE {
+        let code = unsafe { GetLastError() };
+        let staged = match SERVICE_STAGED.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if code == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT {
+            let Some(staged) = staged else {
+                return Err("the service dispatcher took the role without running it".to_owned());
+            };
+            return (staged.work)(ServiceControl {
+                service: false,
+                stop: Arc::new(AtomicBool::new(false)),
+            });
+        }
+        return Err(SysError::os("StartServiceCtrlDispatcherW", code).to_string());
+    }
+    let result = match SERVICE_RESULT.lock() {
+        Ok(mut slot) => slot.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    };
+    result
+        .unwrap_or_else(|| Err("the service dispatcher returned without a role result".to_owned()))
+}
+
+/// Creates the local account, or converges an existing account with the
+/// password and flags this product installs.
+///
+/// Returns `true` only when this call created the account, so a failed install
+/// can remove only an account it owns.
+pub fn create_local_user(name: &str, password: &str) -> Result<bool, SysError> {
     let mut name_w = wide(name);
     let mut password_w = wide(password);
     let comment = wide("wg-basic serve account");
@@ -1601,12 +2352,38 @@ pub fn create_local_user(name: &str, password: &str) -> Result<(), SysError> {
         let mut parm = 0u32;
         let code = NetUserAdd(ptr::null(), 1, &info as *const _ as *const u8, &mut parm);
         if code == NERR_USER_EXISTS {
-            return Err(SysError::os("NetUserAdd", code));
+            let password_info = USER_INFO_1003 {
+                usri1003_password: password_w.as_mut_ptr(),
+            };
+            let code = NetUserSetInfo(
+                ptr::null(),
+                name_w.as_ptr(),
+                1003,
+                &password_info as *const _ as *const u8,
+                &mut parm,
+            );
+            if code != 0 {
+                return Err(SysError::os("NetUserSetInfo", code));
+            }
+            let flags_info = USER_INFO_1008 {
+                usri1008_flags: UF_SCRIPT | UF_NORMAL_ACCOUNT | UF_DONT_EXPIRE_PASSWD,
+            };
+            let code = NetUserSetInfo(
+                ptr::null(),
+                name_w.as_ptr(),
+                1008,
+                &flags_info as *const _ as *const u8,
+                &mut parm,
+            );
+            if code != 0 {
+                return Err(SysError::os("NetUserSetInfo", code));
+            }
+            return Ok(false);
         }
         if code != 0 {
             return Err(SysError::os("NetUserAdd", code));
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1684,7 +2461,7 @@ mod nat {
     pub fn create(name: &str, prefix: &str) -> Result<(), SysError> {
         // New-NetNat starts the Windows NAT Driver, then creates the instance
         // through the MI client. MSFT_NetNat has no extrinsic WMI method.
-        let _ = super::ensure_running("WinNat");
+        super::ensure_running("WinNat")?;
         mi_create(name, prefix)
     }
 
@@ -2105,7 +2882,8 @@ mod nat {
 
     pub fn install_filter(name: &str, listen_port: u16) -> Result<(), SysError> {
         let connection = connect()?;
-        let _out: MethodOutput = connection
+        delete_filter_on(&connection, name)?;
+        let output: MethodOutput = connection
             .exec_class_method::<MSFT_NetFirewallRule, _, _>(
                 "Create",
                 FilterCreate {
@@ -2117,15 +2895,45 @@ mod nat {
                 },
             )
             .map_err(|error| explain("MSFT_NetFirewallRule.Create", error))?;
+        // A WMI method reports failure in its output object as a non-zero
+        // ReturnValue; exec_class_method itself succeeds whenever the call
+        // completed. An ignored ReturnValue means a filter that was never
+        // created is recorded as installed.
+        if output.ReturnValue != 0 {
+            return Err(SysError::os(
+                "MSFT_NetFirewallRule.Create",
+                output.ReturnValue,
+            ));
+        }
         Ok(())
     }
 
     pub fn delete_filter(name: &str) -> Result<(), SysError> {
         let connection = connect()?;
-        let path = format!("MSFT_NetFirewallRule.DisplayName=\"{name}\"");
-        let _out: MethodOutput = connection
-            .exec_instance_method::<MSFT_NetFirewallRule, _, _>("Delete_", &path, ())
-            .map_err(|error| explain("MSFT_NetFirewallRule delete", error))?;
+        delete_filter_on(&connection, name)
+    }
+
+    /// Deletes every rule with this display name. Absent rules are success so
+    /// teardown and replacement are idempotent.
+    fn delete_filter_on(connection: &WMIConnection, name: &str) -> Result<(), SysError> {
+        let query = format!("SELECT __PATH FROM MSFT_NetFirewallRule WHERE DisplayName = '{name}'");
+        let rows: Vec<FilterPath> = connection
+            .raw_query(&query)
+            .map_err(|error| explain("MSFT_NetFirewallRule query", error))?;
+        for row in rows {
+            let path = windows::core::BSTR::from(row.path.as_str());
+            unsafe {
+                connection
+                    .svc
+                    .DeleteInstance(
+                        &path,
+                        windows::Win32::System::Wmi::WBEM_FLAG_RETURN_WBEM_COMPLETE,
+                        None,
+                        None,
+                    )
+                    .map_err(|error| hresult("MSFT_NetFirewallRule.DeleteInstance", error))?;
+            }
+        }
         Ok(())
     }
 
@@ -2158,6 +2966,12 @@ mod nat {
     }
 
     #[derive(Deserialize)]
+    struct FilterPath {
+        #[serde(rename = "__PATH")]
+        path: String,
+    }
+
+    #[derive(Deserialize)]
     #[allow(non_camel_case_types)]
     struct MSFT_NetFirewallRule {
         #[serde(default)]
@@ -2178,5 +2992,23 @@ mod nat {
     struct MethodOutput {
         #[serde(default)]
         ReturnValue: u32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_rejects_unbounded_peer_and_allowed_ip_counts() {
+        let mut empty = vec![0u8; 80];
+        assert!(decode_config(&empty).is_ok());
+        empty[72..76].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_config(&empty).is_err());
+
+        let mut many_allowed = vec![0u8; 80 + 136];
+        many_allowed[72..76].copy_from_slice(&1u32.to_le_bytes());
+        many_allowed[80 + 128..80 + 132].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_config(&many_allowed).is_err());
     }
 }

@@ -46,7 +46,7 @@ use super::{
     auth::{AdminStatus, AuthError, AuthService, IssuedSession},
     error::ManagementError,
     health::{BackendProbe, ManagementHealth},
-    runtime::{ManagementRuntime, NetworkPrerequisites},
+    runtime::{degraded_category, ManagementRuntime, NetworkPrerequisites},
 };
 use crate::{
     domain::{DesiredGeneration, PrincipalId},
@@ -341,23 +341,10 @@ impl ProductFailure {
                 Self::StaleGeneration
             }
             ProductError::State(crate::state::StateError::Validation(_)) => Self::Invalid,
+            ProductError::State(crate::state::StateError::AddressPoolUnavailable) => {
+                Self::AddressUnavailable
+            }
             ProductError::State(_) => Self::StateUnavailable,
-        }
-    }
-
-    /// Maps a post-commit reconcile failure onto a bounded category.
-    ///
-    /// A reconcile that cannot even be attempted is a state or projection
-    /// problem, not something the operator caused and not something a retry of
-    /// the same request fixes.
-    pub(crate) fn classify_runtime(error: &ManagementError) -> Self {
-        match error {
-            ManagementError::BackendUnavailable
-            | ManagementError::PartialFailure
-            | ManagementError::Unauthorized
-            | ManagementError::Rejected
-            | ManagementError::Conflict => Self::StateUnavailable,
-            _ => Self::StateUnavailable,
         }
     }
 }
@@ -1150,7 +1137,13 @@ fn product_snapshot(runtime: &ManagementRuntime) -> Result<ProductSnapshotReply,
     })
 }
 
-/// Observes exactly once and maps kernel public keys onto durable product IDs.
+/// Observes every managed interface and maps kernel public keys onto durable
+/// product IDs.
+///
+/// An interface belongs to the managed set independently of its dataplane
+/// protocol, so the optional AmneziaWG interface is observed alongside the
+/// primary WireGuard one. An unobservable interface fails the whole snapshot
+/// rather than reporting its clients as absent.
 fn client_telemetry(
     runtime: &ManagementRuntime,
 ) -> Result<ClientTelemetrySnapshot, ProductFailure> {
@@ -1158,26 +1151,32 @@ fn client_telemetry(
     let clients = service
         .list_clients()
         .map_err(|_| ProductFailure::StateUnavailable)?;
-    let server = service
-        .server()
+    let interfaces = service
+        .managed_interfaces()
         .map_err(|_| ProductFailure::StateUnavailable)?;
     let observed_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let Some(server) = server else {
+    if interfaces.is_empty() {
         return Ok(ClientTelemetrySnapshot {
             observed_at_unix_seconds: observed_at,
             clients: Vec::new(),
             unassociated_peer_count: 0,
             truncated: false,
         });
-    };
-    let observed = runtime
-        .observe_wireguard_device(server.name)
-        .map_err(|_| ProductFailure::StateUnavailable)?;
+    }
+    let mut devices = Vec::with_capacity(interfaces.len());
+    for interface in interfaces {
+        devices.push(
+            runtime
+                .observe_wireguard_device(interface.name)
+                .map_err(|_| ProductFailure::StateUnavailable)?,
+        );
+    }
+    let peers = merge_observed_peers(&devices);
     let (clients, unassociated_peer_count, truncated) =
-        project_client_telemetry(clients, &observed, observed_at);
+        project_client_telemetry(clients, &peers, observed_at);
     Ok(ClientTelemetrySnapshot {
         observed_at_unix_seconds: observed_at,
         clients,
@@ -1186,13 +1185,32 @@ fn client_telemetry(
     })
 }
 
+/// Merges observed peers from every managed interface.
+///
+/// A public key appears at most once: the first observation wins and later
+/// duplicates are ignored. Iteration follows the managed-interface order and
+/// each device's peer order, so the projection is deterministic.
+fn merge_observed_peers(
+    devices: &[crate::wireguard::ObservedWireGuardDevice],
+) -> Vec<crate::wireguard::ObservedWireGuardPeer> {
+    let mut seen = std::collections::HashSet::new();
+    let mut peers = Vec::new();
+    for device in devices {
+        for peer in &device.peers {
+            if seen.insert(peer.public_key.clone()) {
+                peers.push(peer.clone());
+            }
+        }
+    }
+    peers
+}
+
 fn project_client_telemetry(
     clients: Vec<ProductClient>,
-    observed: &crate::wireguard::ObservedWireGuardDevice,
+    peers: &[crate::wireguard::ObservedWireGuardPeer],
     observed_at: u64,
 ) -> (Vec<ClientTelemetry>, usize, bool) {
-    let by_key = observed
-        .peers
+    let by_key = peers
         .iter()
         .map(|peer| (peer.public_key.clone(), peer))
         .collect::<std::collections::HashMap<_, _>>();
@@ -1200,8 +1218,7 @@ fn project_client_telemetry(
         .iter()
         .map(|client| client.public_key.clone())
         .collect::<std::collections::HashSet<_>>();
-    let unassociated_peer_count = observed
-        .peers
+    let unassociated_peer_count = peers
         .iter()
         .filter(|peer| !known_keys.contains(&peer.public_key))
         .count();
@@ -1265,9 +1282,9 @@ fn audit_page(
 /// nothing changed, while a post-commit failure means the mutation *did* land
 /// and only its enforcement is unconfirmed. Collapsing them would turn a
 /// degraded receipt back into a failed request.
+#[derive(Debug)]
 enum ProductCommandError {
     Product(crate::product::ProductError),
-    Runtime(ManagementError),
 }
 
 impl From<crate::product::ProductError> for ProductCommandError {
@@ -1276,27 +1293,33 @@ impl From<crate::product::ProductError> for ProductCommandError {
     }
 }
 
-impl From<ManagementError> for ProductCommandError {
-    fn from(error: ManagementError) -> Self {
-        Self::Runtime(error)
-    }
-}
-
 fn run_product_mutation<T>(
     runtime: &ManagementRuntime,
     commit: impl FnOnce() -> Result<(T, ProductMutationReceipt), crate::product::ProductError>,
 ) -> Result<(T, ProductMutationReceipt), ProductCommandError> {
     let (value, pending) = commit()?;
-    let receipt = runtime
-        .reconcile_after_commit(pending.generation)
-        .map_err(ProductCommandError::Runtime)?;
+    let receipt = reconcile_receipt(runtime, pending);
     Ok((value, receipt))
+}
+
+/// Reports a committed mutation as degraded when reconciliation cannot be
+/// confirmed: the commit is durable truth, so a later reconcile failure must
+/// not turn the response into a failure.
+fn reconcile_receipt(
+    runtime: &ManagementRuntime,
+    pending: ProductMutationReceipt,
+) -> ProductMutationReceipt {
+    match runtime.reconcile_after_commit(pending.generation) {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            ProductMutationReceipt::degraded(pending.generation, degraded_category(&error))
+        }
+    }
 }
 
 fn product_failure(error: ProductCommandError) -> ProductFailure {
     match error {
         ProductCommandError::Product(error) => ProductFailure::classify(&error),
-        ProductCommandError::Runtime(error) => ProductFailure::classify_runtime(&error),
     }
 }
 
@@ -1506,13 +1529,10 @@ fn serve(
                 WorkerCommand::DeleteClient { command, reply } => {
                     let service = ProductService::new(runtime.store());
                     let _ = reply.send(
-                        (|| -> Result<ProductMutationReceipt, ProductCommandError> {
-                            let pending = service.delete_client(command)?;
-                            runtime
-                                .reconcile_after_commit(pending.generation)
-                                .map_err(ProductCommandError::Runtime)
-                        })()
-                        .map_err(product_failure),
+                        service
+                            .delete_client(command)
+                            .map(|pending| reconcile_receipt(&runtime, pending))
+                            .map_err(|error| product_failure(error.into())),
                     );
                 }
                 WorkerCommand::ClientConfig { client_id, reply } => {
@@ -1590,51 +1610,109 @@ mod tests {
     use crate::state::StateStore;
     use std::fs;
 
+    fn product_client(public_key: crate::domain::PublicKey) -> ProductClient {
+        ProductClient {
+            client_id: crate::domain::ClientId::new(),
+            peer_id: crate::domain::PeerId::new(),
+            interface_id: crate::domain::InterfaceId::new(),
+            public_key,
+            assigned_address: "10.8.0.2/32".parse().unwrap(),
+            assigned_ipv6_address: None,
+            settings: crate::product::ClientProductSettings {
+                label: crate::product::ClientLabel::new("fixture").unwrap(),
+                enabled: crate::product::ClientEnabled::Enabled,
+                client_keepalive_seconds: None,
+                created_at: 0,
+                updated_at: 0,
+            },
+            route_policy: Default::default(),
+            dns_servers: Vec::new(),
+            expires_at: None,
+            expiry_state: crate::product::ExpiryState::None,
+            preshared_key_configured: false,
+            mtu: None,
+            private_key_held_on_device: false,
+            dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
+        }
+    }
+
+    fn observed_peer(
+        public_key: crate::domain::PublicKey,
+    ) -> crate::wireguard::ObservedWireGuardPeer {
+        crate::wireguard::ObservedWireGuardPeer {
+            public_key,
+            allowed_ips: Vec::new(),
+            persistent_keepalive_seconds: None,
+            endpoint: None,
+            latest_handshake: None,
+            rx_bytes: None,
+            tx_bytes: None,
+            preshared_key_configured: false,
+        }
+    }
+
+    fn key_of(fill: u8) -> crate::domain::PublicKey {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode([fill; 32]);
+        crate::domain::PublicKey::new(encoded).unwrap()
+    }
+
     #[test]
     fn telemetry_projection_caps_a_maximum_sized_backend_snapshot() {
-        let key = crate::domain::PublicKey::new(
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
-        )
-        .unwrap();
-        let clients = (0..4_096)
-            .map(|_| ProductClient {
-                client_id: crate::domain::ClientId::new(),
-                peer_id: crate::domain::PeerId::new(),
-                interface_id: crate::domain::InterfaceId::new(),
-                public_key: key.clone(),
-                assigned_address: "10.8.0.2/32".parse().unwrap(),
-                assigned_ipv6_address: None,
-                settings: crate::product::ClientProductSettings {
-                    label: crate::product::ClientLabel::new("fixture").unwrap(),
-                    enabled: crate::product::ClientEnabled::Enabled,
-                    client_keepalive_seconds: None,
-                    created_at: 0,
-                    updated_at: 0,
-                },
-                route_policy: Default::default(),
-                dns_servers: Vec::new(),
-                expires_at: None,
-                expiry_state: crate::product::ExpiryState::None,
-                preshared_key_configured: false,
-                mtu: None,
-                private_key_held_on_device: false,
-                dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
-            })
-            .collect();
-        let observed = crate::wireguard::ObservedWireGuardDevice {
-            interface: "wg0".parse().unwrap(),
-            public_key: None,
-            listen_port: None,
-            peers: Vec::new(),
-        };
+        let key = key_of(b'A');
+        let clients = (0..4_096).map(|_| product_client(key.clone())).collect();
         let (telemetry, unassociated, truncated) =
-            project_client_telemetry(clients, &observed, 1_800_000_000);
+            project_client_telemetry(clients, &[], 1_800_000_000);
         assert_eq!(telemetry.len(), CLIENT_TELEMETRY_LIMIT);
         assert_eq!(unassociated, 0);
         assert!(truncated);
         assert!(telemetry
             .iter()
             .all(|row| row.drift && row.observation == ClientObservationStatus::Missing));
+    }
+
+    #[test]
+    fn telemetry_projects_clients_from_every_managed_interface() {
+        let second_key = key_of(b'B');
+        let stray_key = key_of(b'C');
+        // `second_key` exists only on the second interface, so projecting its
+        // client proves every managed interface was observed. `stray_key`
+        // appears on both, so unassociated counting proves deduplication.
+        let devices = vec![
+            crate::wireguard::ObservedWireGuardDevice {
+                interface: "wg0".parse().unwrap(),
+                public_key: None,
+                listen_port: None,
+                peers: vec![observed_peer(stray_key.clone())],
+            },
+            crate::wireguard::ObservedWireGuardDevice {
+                interface: "awg0".parse().unwrap(),
+                public_key: None,
+                listen_port: None,
+                peers: vec![
+                    observed_peer(second_key.clone()),
+                    observed_peer(stray_key.clone()),
+                ],
+            },
+        ];
+        let peers = merge_observed_peers(&devices);
+        assert_eq!(peers.len(), 2, "a duplicate peer key is merged once");
+        assert_eq!(peers[0].public_key, stray_key);
+        assert_eq!(peers[1].public_key, second_key);
+
+        let clients = vec![product_client(second_key), product_client(key_of(b'A'))];
+        let (telemetry, unassociated, truncated) =
+            project_client_telemetry(clients, &peers, 1_800_000_000);
+        assert!(!truncated);
+        assert_eq!(
+            unassociated, 1,
+            "only the unknown observed peer is unassociated"
+        );
+        assert_eq!(telemetry.len(), 2);
+        assert_eq!(telemetry[0].observation, ClientObservationStatus::Present);
+        assert!(!telemetry[0].drift);
+        assert_eq!(telemetry[1].observation, ClientObservationStatus::Missing);
+        assert!(telemetry[1].drift);
     }
 
     struct TempDir {
@@ -1946,6 +2024,54 @@ mod tests {
             Err(error) => assert!(error.is_overload(), "{error}"),
         }
         let _ = startup.stop().await;
+    }
+
+    #[test]
+    fn a_post_commit_reconcile_failure_returns_the_committed_value_as_degraded() {
+        let temp = TempDir::new();
+        let store = StateStore::initialize(temp.db()).unwrap();
+        // A present interface with no listen port passes domain validation but
+        // cannot be projected. The post-commit reconcile therefore fails before
+        // it can reach the backend, which is a state/projection fault rather
+        // than a backend refusal.
+        store
+            .mutate(crate::domain::INITIAL_DESIRED_GENERATION, |_| {
+                let mut state = minimal_managed_state();
+                state.interfaces[0].listen_port = None;
+                Ok(state)
+            })
+            .unwrap();
+        drop(store);
+        let runtime = ManagementRuntime::open(&temp.db(), absent_socket(&temp)).unwrap();
+        let generation = DesiredGeneration::new(1).unwrap();
+        let (value, receipt) = run_product_mutation(&runtime, || {
+            Ok((7u32, ProductMutationReceipt::pending(generation)))
+        })
+        .expect("a committed value survives a reconcile failure");
+        assert_eq!(value, 7);
+        assert_eq!(receipt.generation, generation);
+        assert_eq!(
+            receipt.enforcement.degraded_category(),
+            Some(crate::product::DegradedCategory::ReconcileUnavailable)
+        );
+        assert!(!receipt.is_enforced());
+    }
+
+    #[test]
+    fn pool_exhaustion_is_classified_as_address_unavailable() {
+        let exhausted =
+            crate::product::ProductError::State(crate::state::StateError::AddressPoolUnavailable);
+        assert_eq!(
+            ProductFailure::classify(&exhausted),
+            ProductFailure::AddressUnavailable
+        );
+        let other =
+            crate::product::ProductError::State(crate::state::StateError::Corrupt("broken"));
+        assert_eq!(
+            ProductFailure::classify(&other),
+            ProductFailure::StateUnavailable,
+            "a generic state error must not masquerade as an allocation refusal"
+        );
     }
 
     fn minimal_managed_state() -> crate::domain::DesiredState {

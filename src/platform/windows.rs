@@ -17,6 +17,18 @@ pub const DEFAULT_PIPE: &str = r"\\.\pipe\wg-basic-netd";
 
 pub const PIPE_PREFIX: &str = r"\\.\pipe\wg-basic-";
 
+/// Installation root owned by this product.
+pub const INSTALL_ROOT: &str = r"C:\ProgramData\wg-basic";
+
+/// Installation receipt recording the product-owned layout.
+pub const RECEIPT_PATH: &str = r"C:\ProgramData\wg-basic\install.json";
+
+/// Schema version of the installation receipt.
+pub const INSTALL_RECEIPT_SCHEMA: u32 = 1;
+
+/// Maximum accepted size of an installation receipt.
+pub const MAX_INSTALL_RECEIPT_BYTES: usize = 16 * 1024;
+
 /// State directory created by the installer. Tests pass an explicit path.
 pub const STATE_DIR: &str = r"C:\ProgramData\wg-basic\state";
 
@@ -28,6 +40,10 @@ pub const BIN_DIR: &str = r"C:\ProgramData\wg-basic\bin";
 
 /// Runtime receipts. Desired state does not live here.
 pub const RUNTIME_DIR: &str = r"C:\ProgramData\wg-basic\netd";
+
+pub const BINARY_NAME: &str = "wg-basic.exe";
+pub const DLL_NAME: &str = "wireguard.dll";
+pub const LICENSE_NAME: &str = "LICENSE.txt";
 
 pub const SERVE_SERVICE: &str = "wg-basic";
 
@@ -118,16 +134,10 @@ pub fn peer_is_serve(serve_sid: &str, peer_sid: &str) -> bool {
 
 /// True when `path` is the pinned amd64 DLL and the sidecar digest matches.
 pub fn dll_matches_pin(path: &std::path::Path) -> bool {
-    use sha2::{Digest, Sha256};
     let Ok(bytes) = std::fs::read(path) else {
         return false;
     };
-    let digest = Sha256::digest(&bytes);
-    let encoded = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    if encoded != WIREGUARD_NT_DLL_SHA256 {
+    if sha256_hex(&bytes) != WIREGUARD_NT_DLL_SHA256 {
         return false;
     }
     let Ok(sidecar) = std::fs::read_to_string(path.with_extension("dll.sha256")) else {
@@ -177,6 +187,13 @@ pub enum NatDecision {
     Create { name: String, prefix: String },
     /// The only NAT is the one this installation recorded, with the same prefix.
     Adopt { name: String },
+    /// The only NAT is the one this installation owns, with a stale prefix.
+    /// Replacing it is a delete followed by a create of the same name.
+    Replace {
+        name: String,
+        previous_prefix: String,
+        prefix: String,
+    },
     /// A NAT this installation does not own is present. Create nothing.
     Refuse { reason: &'static str },
 }
@@ -188,11 +205,17 @@ pub fn decide_nat(existing: &[ObservedNat], owned_name: &str, tunnel_prefix: &st
             name: owned_name.to_owned(),
             prefix: tunnel_prefix.to_owned(),
         },
-        [only] if only.name == owned_name && only.internal_prefix == tunnel_prefix => {
-            NatDecision::Adopt {
-                name: owned_name.to_owned(),
-            }
-        }
+        [only] if only.name != owned_name => NatDecision::Refuse {
+            reason: "a NetNAT this installation does not own is already present",
+        },
+        [only] if only.internal_prefix == tunnel_prefix => NatDecision::Adopt {
+            name: owned_name.to_owned(),
+        },
+        [only] => NatDecision::Replace {
+            name: owned_name.to_owned(),
+            previous_prefix: only.internal_prefix.clone(),
+            prefix: tunnel_prefix.to_owned(),
+        },
         _ => NatDecision::Refuse {
             reason: "a NetNAT this installation does not own is already present",
         },
@@ -226,6 +249,58 @@ pub fn forwarding_restore(record: ForwardingRecord, live_enabled: bool) -> Optio
     }
 }
 
+/// One apply's forwarding decision: what to record and what to write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForwardingPlan {
+    pub record: ForwardingRecord,
+    pub set_to: Option<bool>,
+}
+
+/// Decides whether gateway apply writes the IPv4 forwarding toggle.
+///
+/// A required toggle that is already on is left alone and never claimed. A
+/// toggle that is no longer required is restored only when this installation
+/// turned it on and the live value is still the one it set; otherwise the live
+/// value becomes the new baseline.
+pub fn plan_forwarding(
+    record: Option<ForwardingRecord>,
+    live_enabled: bool,
+    required: bool,
+) -> ForwardingPlan {
+    if required {
+        let record = match record {
+            Some(record) => ForwardingRecord {
+                previous_enabled: record.previous_enabled,
+                changed_by_us: record.changed_by_us || !live_enabled,
+            },
+            None => forwarding_on_apply(live_enabled),
+        };
+        ForwardingPlan {
+            record,
+            set_to: (!live_enabled).then_some(true),
+        }
+    } else {
+        let owned = record.filter(|record| record.changed_by_us);
+        let restore = owned
+            .and_then(|record| forwarding_restore(record, live_enabled))
+            .filter(|value| *value != live_enabled);
+        let previous_enabled = if live_enabled {
+            owned
+                .map(|record| record.previous_enabled)
+                .unwrap_or(live_enabled)
+        } else {
+            live_enabled
+        };
+        ForwardingPlan {
+            record: ForwardingRecord {
+                previous_enabled,
+                changed_by_us: false,
+            },
+            set_to: restore,
+        }
+    }
+}
+
 /// Default route selection for the NAT egress. The tunnel adapter is never egress.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DefaultRoute {
@@ -244,6 +319,84 @@ pub fn select_egress(routes: &[DefaultRoute]) -> Result<u64, &'static str> {
         [] => Err("no IPv4 default route"),
         _ => Err("more than one IPv4 default route"),
     }
+}
+
+/// The product-owned installation receipt.
+///
+/// Only files named here are removed by uninstall; a path that exists without
+/// this record is foreign and preserved.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallReceipt {
+    pub schema: u32,
+    pub product: String,
+    pub version: String,
+    pub binary_sha256: String,
+    pub dll_sha256: String,
+    pub license_sha256: Option<String>,
+}
+
+impl InstallReceipt {
+    /// Checks the fixed schema, product, stable version, and lowercase digests.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.schema != INSTALL_RECEIPT_SCHEMA {
+            return Err("install receipt schema is not supported");
+        }
+        if self.product != crate::release::PRODUCT_ID {
+            return Err("install receipt product is not wg-basic");
+        }
+        crate::release::parse_stable_version(&self.version)?;
+        if !valid_sha256(&self.binary_sha256) {
+            return Err("install receipt binary digest is malformed");
+        }
+        if !valid_sha256(&self.dll_sha256) {
+            return Err("install receipt dll digest is malformed");
+        }
+        if self
+            .license_sha256
+            .as_deref()
+            .is_some_and(|digest| !valid_sha256(digest))
+        {
+            return Err("install receipt license digest is malformed");
+        }
+        Ok(())
+    }
+
+    /// The recorded digest for one owned layout file name.
+    pub fn file_sha256(&self, name: &str) -> Option<&str> {
+        match name {
+            BINARY_NAME => Some(&self.binary_sha256),
+            DLL_NAME => Some(&self.dll_sha256),
+            LICENSE_NAME => self.license_sha256.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Lowercase hexadecimal SHA-256 digest.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Parses and validates a bounded installation receipt.
+pub fn parse_install_receipt(bytes: &[u8]) -> Result<InstallReceipt, &'static str> {
+    if bytes.len() > MAX_INSTALL_RECEIPT_BYTES {
+        return Err("install receipt is too large");
+    }
+    let receipt: InstallReceipt =
+        serde_json::from_slice(bytes).map_err(|_| "install receipt is malformed")?;
+    receipt.validate()?;
+    Ok(receipt)
 }
 
 #[cfg(test)]
@@ -373,6 +526,102 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_owned_nat_is_replaced_rather_than_refused() {
+        let owned = "wg-basic-1";
+        assert_eq!(
+            decide_nat(
+                &[ObservedNat {
+                    name: owned.into(),
+                    internal_prefix: "10.9.0.0/24".into(),
+                }],
+                owned,
+                "10.8.0.0/24",
+            ),
+            NatDecision::Replace {
+                name: owned.into(),
+                previous_prefix: "10.9.0.0/24".into(),
+                prefix: "10.8.0.0/24".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn forwarding_plan_keeps_ownership_and_never_writes_a_no_op() {
+        let turned_on = plan_forwarding(None, false, true);
+        assert_eq!(
+            turned_on.record,
+            ForwardingRecord {
+                previous_enabled: false,
+                changed_by_us: true,
+            }
+        );
+        assert_eq!(turned_on.set_to, Some(true));
+
+        let already_on = plan_forwarding(None, true, true);
+        assert_eq!(
+            already_on.record,
+            ForwardingRecord {
+                previous_enabled: true,
+                changed_by_us: false,
+            }
+        );
+        assert_eq!(already_on.set_to, None);
+
+        let owned = ForwardingRecord {
+            previous_enabled: false,
+            changed_by_us: true,
+        };
+        let repeated = plan_forwarding(Some(owned), true, true);
+        assert_eq!(repeated.record, owned);
+        assert_eq!(repeated.set_to, None);
+        let retoggled = plan_forwarding(Some(owned), false, true);
+        assert_eq!(retoggled.record, owned);
+        assert_eq!(retoggled.set_to, Some(true));
+
+        let restored = plan_forwarding(Some(owned), true, false);
+        assert_eq!(
+            restored.record,
+            ForwardingRecord {
+                previous_enabled: false,
+                changed_by_us: false,
+            }
+        );
+        assert_eq!(restored.set_to, Some(false));
+        let drifted = plan_forwarding(Some(owned), false, false);
+        assert_eq!(
+            drifted.record,
+            ForwardingRecord {
+                previous_enabled: false,
+                changed_by_us: false,
+            }
+        );
+        assert_eq!(drifted.set_to, None);
+
+        let fresh = plan_forwarding(None, true, false);
+        assert_eq!(
+            fresh.record,
+            ForwardingRecord {
+                previous_enabled: true,
+                changed_by_us: false,
+            }
+        );
+        assert_eq!(fresh.set_to, None);
+        let unowned = ForwardingRecord {
+            previous_enabled: false,
+            changed_by_us: false,
+        };
+        let kept = plan_forwarding(Some(unowned), true, false);
+        assert_eq!(
+            kept.record,
+            ForwardingRecord {
+                previous_enabled: true,
+                changed_by_us: false,
+            }
+        );
+        assert_eq!(kept.set_to, None);
+    }
+
+    #[test]
     fn egress_refuses_zero_or_several_default_routes_and_skips_the_tunnel() {
         assert!(select_egress(&[]).is_err());
         assert_eq!(
@@ -407,5 +656,85 @@ mod tests {
         assert!(SUPPORT_SENTENCE.contains("windows-2025"));
         assert!(!SUPPORT_SENTENCE.contains("Windows support"));
         assert!(SUPPORT_SENTENCE.contains("not part of this claim"));
+    }
+
+    fn receipt() -> InstallReceipt {
+        let digest = sha256_hex(b"wg-basic test");
+        InstallReceipt {
+            schema: INSTALL_RECEIPT_SCHEMA,
+            product: crate::release::PRODUCT_ID.to_owned(),
+            version: "0.1.0".to_owned(),
+            binary_sha256: digest.clone(),
+            dll_sha256: digest.clone(),
+            license_sha256: Some(digest),
+        }
+    }
+
+    #[test]
+    fn sha256_hex_matches_the_known_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn install_receipt_roundtrips_with_and_without_a_license() {
+        let receipt = receipt();
+        let encoded = serde_json::to_vec(&receipt).unwrap();
+        assert_eq!(parse_install_receipt(&encoded).unwrap(), receipt);
+        assert_eq!(
+            receipt.file_sha256(BINARY_NAME),
+            Some(receipt.binary_sha256.as_str())
+        );
+        assert_eq!(
+            receipt.file_sha256(LICENSE_NAME),
+            Some(receipt.license_sha256.as_deref().unwrap())
+        );
+        let mut without_license = receipt;
+        without_license.license_sha256 = None;
+        let encoded = serde_json::to_vec(&without_license).unwrap();
+        let parsed = parse_install_receipt(&encoded).unwrap();
+        assert_eq!(parsed, without_license);
+        assert_eq!(parsed.file_sha256(LICENSE_NAME), None);
+    }
+
+    #[test]
+    fn install_receipt_rejects_wrong_schema_product_version_and_digests() {
+        let mut wrong_schema = receipt();
+        wrong_schema.schema = INSTALL_RECEIPT_SCHEMA + 1;
+        assert!(wrong_schema.validate().is_err());
+
+        let mut wrong_product = receipt();
+        wrong_product.product = "other".into();
+        assert!(wrong_product.validate().is_err());
+
+        let mut wrong_version = receipt();
+        wrong_version.version = "0.1".into();
+        assert!(wrong_version.validate().is_err());
+
+        for digest in [
+            "abc".to_owned(),
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD".to_owned(),
+        ] {
+            let mut wrong_binary = receipt();
+            wrong_binary.binary_sha256 = digest.clone();
+            assert!(wrong_binary.validate().is_err());
+            let mut wrong_dll = receipt();
+            wrong_dll.dll_sha256 = digest.clone();
+            assert!(wrong_dll.validate().is_err());
+            let mut wrong_license = receipt();
+            wrong_license.license_sha256 = Some(digest);
+            assert!(wrong_license.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn install_receipt_rejects_unknown_fields_and_oversized_bytes() {
+        let mut value = serde_json::to_value(receipt()).unwrap();
+        value["extra"] = serde_json::Value::Bool(true);
+        let encoded = serde_json::to_vec(&value).unwrap();
+        assert!(parse_install_receipt(&encoded).is_err());
+        assert!(parse_install_receipt(&vec![b' '; MAX_INSTALL_RECEIPT_BYTES + 1]).is_err());
     }
 }

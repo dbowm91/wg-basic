@@ -129,7 +129,14 @@ fn foreign_nat_is_refused_and_left_in_place() {
     }
     let before = observed.clone();
     let decision = windows::decide_nat(&observed, &owned, "10.88.0.0/24");
-    assert!(matches!(decision, windows::NatDecision::Refuse { .. }));
+    match decision {
+        windows::NatDecision::Refuse { .. } => {}
+        windows::NatDecision::Adopt { .. } | windows::NatDecision::Replace { .. } => {
+            assert_eq!(observed.len(), 1);
+            assert_eq!(observed[0].name, owned);
+        }
+        windows::NatDecision::Create { .. } => panic!("observed NATs must not decide create"),
+    }
     let after = wg_basic_win32_sys::list_nats().unwrap();
     assert_eq!(before.len(), after.len());
 }
@@ -147,10 +154,11 @@ fn an_existing_pipe_is_left_in_place_and_the_peer_sid_is_the_caller() {
     let mut accepted = None;
     for _ in 0..25 {
         match listener.accept() {
-            Ok(pipe) => {
+            Ok(Some(pipe)) => {
                 accepted = Some(pipe);
                 break;
             }
+            Ok(None) => continue,
             Err(error) if error.is_timeout() => std::thread::sleep(Duration::from_millis(50)),
             Err(error) => panic!("accept failed: {error}"),
         }

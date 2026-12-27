@@ -144,7 +144,15 @@ pub enum OwnerClaim {
     /// already carrying this owner tag.
     Live,
     /// A receipt claims it, but the live host does not prove it.
-    Stale(ManagedRuntime),
+    ///
+    /// `device_present` distinguishes a device that still exists (but lacks
+    /// provable ownership) from one that is already gone: only a present device
+    /// still needs a helper stop and bounded teardown wait before the receipt
+    /// can be dropped.
+    Stale {
+        runtime: ManagedRuntime,
+        device_present: bool,
+    },
     /// A receipt claims it and the host's device inventory could not be
     /// read, so the claim is neither proven nor disproven. It is not stale
     /// either, and a stale claim is dropped: dropping a receipt because of a
@@ -161,7 +169,7 @@ impl RuntimeRegistry {
     /// durable ownership proof when nobody else can rewrite it.
     pub fn open(root: &Path) -> Result<Self, RegistryError> {
         ensure_protected_directory(root)?;
-        let mut entries = BTreeMap::new();
+        let mut entries: BTreeMap<String, ManagedRuntime> = BTreeMap::new();
         let directory = std::fs::read_dir(root).map_err(|_| RegistryError::Io)?;
         for entry in directory {
             let entry = entry.map_err(|_| RegistryError::Io)?;
@@ -170,6 +178,13 @@ impl RuntimeRegistry {
                 continue;
             }
             let runtime = read_protected_receipt(&path)?;
+            if entries.contains_key(&runtime.interface)
+                || entries
+                    .values()
+                    .any(|existing| existing.owner_tag() == runtime.owner_tag())
+            {
+                return Err(RegistryError::ReceiptRejected);
+            }
             entries.insert(runtime.interface.clone(), runtime);
         }
         Ok(Self {
@@ -196,10 +211,16 @@ impl RuntimeRegistry {
                 if prove_ownership(&runtime, true).is_proven() {
                     OwnerClaim::Live
                 } else {
-                    OwnerClaim::Stale(runtime)
+                    OwnerClaim::Stale {
+                        runtime,
+                        device_present: true,
+                    }
                 }
             }
-            DeviceObservation::Absent => OwnerClaim::Stale(runtime),
+            DeviceObservation::Absent => OwnerClaim::Stale {
+                runtime,
+                device_present: false,
+            },
             // The inventory could not be read. The claim is not proven, and it
             // is not disproven either, so it is not stale and it is not
             // dropped: the caller refuses to act and retries.
@@ -233,32 +254,63 @@ impl RuntimeRegistry {
     }
 
     /// Writes (or replaces) the receipt for one managed tunnel.
+    ///
+    /// One logical interface may only ever be claimed by one owner, and one
+    /// owner tag may only ever back one logical interface. Replacing is
+    /// limited to the identical owner; a conflicting receipt is refused so a
+    /// reload cannot silently drop one of two claims.
     pub fn insert(&self, runtime: ManagedRuntime) -> Result<(), RegistryError> {
         let name = receipt_name(&runtime.installation_id, &runtime.interface_id);
         let encoded = serde_json::to_vec_pretty(&runtime).map_err(|_| RegistryError::Io)?;
+        let mut entries = self.entries.lock().map_err(|_| RegistryError::Io)?;
+        if let Some(existing) = entries.get(&runtime.interface) {
+            if existing.installation_id != runtime.installation_id
+                || existing.interface_id != runtime.interface_id
+            {
+                return Err(RegistryError::ReceiptRejected);
+            }
+        }
+        let owner_tag = runtime.owner_tag();
+        if entries
+            .iter()
+            .any(|(key, existing)| key != &runtime.interface && existing.owner_tag() == owner_tag)
+        {
+            return Err(RegistryError::ReceiptRejected);
+        }
         let temporary = self.root.join(format!(".{name}.tmp"));
         std::fs::write(&temporary, &encoded).map_err(|_| RegistryError::Io)?;
-        set_owner_only_permissions(&temporary)?;
-        std::fs::rename(&temporary, self.root.join(&name)).map_err(|_| RegistryError::Io)?;
-        let mut entries = self.entries.lock().map_err(|_| RegistryError::Io)?;
+        if let Err(error) = set_owner_only_permissions(&temporary) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+        if std::fs::rename(&temporary, self.root.join(&name)).is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(RegistryError::Io);
+        }
         entries.insert(runtime.interface.clone(), runtime);
         Ok(())
     }
 
     /// Removes the receipt for one managed tunnel.
+    ///
+    /// The in-memory entry is forgotten only after the durable receipt is
+    /// gone: a failed removal must not make a stale claim disappear from the
+    /// registry while its file can still be reloaded.
     pub fn remove(&self, interface: &InterfaceName) -> Result<(), RegistryError> {
-        let runtime = self
-            .entries
-            .lock()
-            .map_err(|_| RegistryError::Io)?
-            .remove(interface.as_str());
-        if let Some(runtime) = runtime {
-            let path = self.root.join(receipt_name(
-                &runtime.installation_id,
-                &runtime.interface_id,
-            ));
-            let _ = std::fs::remove_file(path);
+        let mut entries = self.entries.lock().map_err(|_| RegistryError::Io)?;
+        let Some(runtime) = entries.get(interface.as_str()).cloned() else {
+            return Ok(());
+        };
+        let path = self.root.join(receipt_name(
+            &runtime.installation_id,
+            &runtime.interface_id,
+        ));
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(RegistryError::Io),
         }
+        entries.remove(interface.as_str());
         Ok(())
     }
 }
@@ -402,6 +454,22 @@ fn same_file(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Whether a recorded helper pid still names the recorded executable.
+///
+/// A pid is reused by the kernel, so the pid alone is never evidence that the
+/// process is ours: signalling a reused pid would hit an unrelated process.
+/// Pid zero is rejected explicitly because `kill(0, ...)` signals the whole
+/// process group and `process_executable_path(0)` names no process.
+pub fn recorded_helper_matches(runtime: &ManagedRuntime) -> bool {
+    if runtime.helper_pid == 0 {
+        return false;
+    }
+    let Some(executable) = wg_basic_darwin_sys::process_executable_path(runtime.helper_pid) else {
+        return false;
+    };
+    same_file(&executable, Path::new(&runtime.helper_path))
+}
+
 /// Proves that a recorded tunnel still exists and is still ours.
 ///
 /// The proof is joint: the recorded helper pid must still be alive *and* still
@@ -413,11 +481,7 @@ pub fn prove_ownership(runtime: &ManagedRuntime, device_present: bool) -> Owners
     if !device_present {
         return OwnershipOutcome::InterfaceAbsent;
     }
-    let executable = match wg_basic_darwin_sys::process_executable_path(runtime.helper_pid) {
-        Some(path) => path,
-        None => return OwnershipOutcome::HelperMismatch,
-    };
-    if !same_file(&executable, Path::new(&runtime.helper_path)) {
+    if !recorded_helper_matches(runtime) {
         return OwnershipOutcome::HelperMismatch;
     }
     if super::darwin::verify_helper_sha256(Path::new(&runtime.helper_path), &runtime.helper_sha256)
@@ -886,12 +950,14 @@ pub fn parse_uapi_device(
     if let Some(peer) = current.take() {
         peers.push(peer.build());
     }
-    Ok(ObservedWireGuardDevice {
+    let device = ObservedWireGuardDevice {
         interface: interface.clone(),
         public_key,
         listen_port,
         peers,
-    })
+    };
+    super::validate_observed_bounds(&device).map_err(|_| HelperError::UapiMalformed)?;
+    Ok(device)
 }
 
 /// One peer's observation while the dump is being parsed.
@@ -1132,6 +1198,16 @@ mod tests {
     }
 
     #[test]
+    fn a_receipt_without_a_helper_pid_never_matches() {
+        let runtime = receipt_runtime(InstallationId::new(), InterfaceId::new(), "wg-zero");
+        assert_eq!(runtime.helper_pid, 0);
+        assert!(
+            !recorded_helper_matches(&runtime),
+            "pid zero names no process and would signal the process group"
+        );
+    }
+
+    #[test]
     fn an_unreadable_inventory_is_not_an_absent_device() {
         // The observation failed. It did not come back empty, and the two
         // must never be the same value: a teardown that concluded "the
@@ -1309,5 +1385,90 @@ mod tests {
         assert_eq!(encoded, "AP8Q");
         assert!(hex_to_base64("0g").is_err());
         assert!(hex_to_base64("").is_err());
+    }
+
+    fn receipt_runtime(
+        installation_id: InstallationId,
+        interface_id: InterfaceId,
+        interface: &str,
+    ) -> ManagedRuntime {
+        ManagedRuntime {
+            installation_id,
+            interface_id,
+            interface: interface.to_owned(),
+            utun_name: "utun7".to_owned(),
+            helper_pid: 0,
+            helper_path: "/nonexistent/helper".to_owned(),
+            helper_sha256: "0".repeat(64),
+            uapi_socket: "/nonexistent/utun7.sock".to_owned(),
+            created_unix_ms: 0,
+        }
+    }
+
+    fn protected_registry_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "wg-registry-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("the registry root");
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .expect("an owner-only registry root");
+        root
+    }
+
+    #[test]
+    fn duplicate_receipts_are_rejected_and_insert_does_not_overwrite_another_owner() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = protected_registry_root("duplicate-load");
+        let installation = InstallationId::new();
+        let first = receipt_runtime(installation, InterfaceId::new(), "wg-dup");
+        let second = receipt_runtime(installation, InterfaceId::new(), "wg-dup");
+        for runtime in [&first, &second] {
+            let path = root.join(receipt_name(
+                &runtime.installation_id,
+                &runtime.interface_id,
+            ));
+            std::fs::write(&path, serde_json::to_vec(runtime).unwrap()).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(matches!(
+            RuntimeRegistry::open(&root),
+            Err(RegistryError::ReceiptRejected)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let root = protected_registry_root("duplicate-insert");
+        let registry = RuntimeRegistry::open(&root).expect("open the registry");
+        registry
+            .insert(first.clone())
+            .expect("insert the first owner");
+        let conflicting_interface =
+            receipt_runtime(first.installation_id, InterfaceId::new(), "wg-dup");
+        assert!(matches!(
+            registry.insert(conflicting_interface),
+            Err(RegistryError::ReceiptRejected)
+        ));
+        let conflicting_tag =
+            receipt_runtime(first.installation_id, first.interface_id, "wg-other");
+        assert!(matches!(
+            registry.insert(conflicting_tag),
+            Err(RegistryError::ReceiptRejected)
+        ));
+        let mut replacement = first.clone();
+        replacement.utun_name = "utun8".to_owned();
+        registry
+            .insert(replacement.clone())
+            .expect("the identical owner replaces its own receipt");
+        let entries = registry.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0], replacement);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -2,7 +2,8 @@
 //!
 //! Ownership is the adapter GUID derived from the installation and the
 //! interface, plus the runtime receipt. A matching name with a different GUID
-//! is left in place. Default routes are not tunnel routes.
+//! is left in place and reported as a conflict. Default routes are not tunnel
+//! routes.
 
 use super::{
     Mutation, ObservedLinkKind, ObservedManagedInterface, ObservedRoute, ReconcileBackend,
@@ -25,16 +26,19 @@ impl ReconcileBackend for WindowsNetworkBackend {
     ) -> Result<ObservedManagedInterface, ReconcileError> {
         let guid = adapter_guid(owner_tag.installation_id(), owner_tag.interface_id());
         match nt::probe(interface, guid) {
-            Ok(nt::Presence::Absent)
-            | Err(crate::wireguard::WireGuardValidationError::UnsupportedBackend) => {
-                return absent(interface);
-            }
-            Ok(nt::Presence::Foreign) => return Ok(unowned(interface)),
+            Ok(nt::Presence::Absent) => return absent(interface),
+            // A same-name adapter with a foreign GUID or receipt is left in
+            // place; the name contention is a typed conflict, not absence.
+            Ok(nt::Presence::Foreign) => return Err(ReconcileError::Conflict),
             Ok(nt::Presence::Owned) => {}
+            // A missing or unpinned DLL is a backend failure, not proof that
+            // the adapter is absent: disabling on a broken backend would
+            // falsely converge to "no interface".
             Err(_) => return Err(ReconcileError::BackendFailure),
         }
         let luid = nt::luid(interface).map_err(map_wg)?;
-        let index = luid_index(luid);
+        let index = wg_basic_win32_sys::interface_index(luid)
+            .map_err(|_| ReconcileError::BackendFailure)?;
         let addresses = wg_basic_win32_sys::addresses_on(luid)
             .map_err(|_| ReconcileError::BackendFailure)?
             .into_iter()
@@ -53,7 +57,8 @@ impl ReconcileBackend for WindowsNetworkBackend {
                 })
             })
             .collect();
-        let wireguard = nt::observe_device(interface).ok();
+        let wireguard =
+            Some(nt::observe_device(interface).map_err(|_| ReconcileError::BackendFailure)?);
         let admin_up = nt::is_up(interface).ok();
         Ok(ObservedManagedInterface {
             interface: interface.clone(),
@@ -152,31 +157,6 @@ fn absent(interface: &InterfaceName) -> Result<ObservedManagedInterface, Reconci
         duplicate_owner_tag: false,
         wireguard: None,
     })
-}
-
-fn unowned(interface: &InterfaceName) -> ObservedManagedInterface {
-    ObservedManagedInterface {
-        interface: interface.clone(),
-        ifindex: None,
-        link_kind: Some(ObservedLinkKind::Other),
-        admin_up: None,
-        link_mtu: None,
-        addresses: Vec::new(),
-        routes: Vec::new(),
-        unsupported_route_count: 0,
-        interface_alias: None,
-        duplicate_owner_tag: false,
-        wireguard: None,
-    }
-}
-
-fn luid_index(luid: u64) -> u32 {
-    let low = luid as u32;
-    if low == 0 {
-        1
-    } else {
-        low
-    }
 }
 
 fn map_wg(error: crate::wireguard::WireGuardValidationError) -> ReconcileError {

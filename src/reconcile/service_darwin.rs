@@ -53,7 +53,7 @@ impl ReconciliationService {
         desired: &DesiredManagedInterface,
     ) -> Result<ReconcilePlanSummary, ReconcileError> {
         desired.validate()?;
-        plan_with_backend(desired, &self.backend, None)
+        plan_with_backend(desired, &self.backend, Some(self.backend.psk_cache()))
     }
 
     /// Applies the plan and verifies the result.

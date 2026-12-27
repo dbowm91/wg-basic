@@ -52,6 +52,9 @@ pub use origin::{
 pub use ratelimit::{Admission, Bucket, LoginLimiter};
 pub use readiness::{Dependency, Readiness};
 pub use response::{Liveness, MAX_MANAGEMENT_BODY_BYTES};
-pub use serve::{run, run_blocking, run_publishing, ServeConfig, ServeError, ServeReport};
+pub use serve::{
+    run, run_blocking, run_blocking_publishing, run_publishing, ServeConfig, ServeError,
+    ServeReport,
+};
 pub use service::ManagementService;
 pub use session_cookie::{CookieProfile, SessionCookieError};

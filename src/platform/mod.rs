@@ -124,19 +124,18 @@ pub enum OsLocator {
 }
 
 impl OsLocator {
-    /// The logical managed name this locator was observed for.
-    pub fn logical_name(&self) -> &InterfaceName {
+    /// The logical managed name this locator was observed for, when it
+    /// carries one.
+    ///
+    /// Darwin locators carry only the ephemeral kernel-assigned `utunN` name;
+    /// the logical name lives in `LogicalTunnel`. Returning `None` keeps the
+    /// enum exhaustive without inventing a name or panicking.
+    pub fn logical_name(&self) -> Option<&InterfaceName> {
         match self {
-            Self::Linux { name, .. } => name,
-            Self::Windows { name, .. } => name,
-            Self::Darwin { .. } => {
-                // Darwin locators carry only the ephemeral utun name; the
-                // logical name lives in `LogicalTunnel`. This branch is
-                // unreachable in practice and exists so the enum stays
-                // exhaustive without inventing a name.
-                unreachable!("Darwin utun locators do not carry the logical name")
-            }
-            Self::Absent { name } => name,
+            Self::Linux { name, .. } => Some(name),
+            Self::Windows { name, .. } => Some(name),
+            Self::Darwin { .. } => None,
+            Self::Absent { name } => Some(name),
         }
     }
 }
@@ -256,6 +255,26 @@ mod tests {
         assert_eq!(
             observed.interface_alias.as_deref(),
             Some("wg-basic:v1:test")
+        );
+    }
+
+    #[test]
+    fn logical_name_is_absent_for_darwin_locators() {
+        let darwin = OsLocator::Darwin {
+            utun_name: Some("utun4".into()),
+        };
+        assert!(darwin.logical_name().is_none());
+        let linux = OsLocator::Linux {
+            name: "wg0".parse().unwrap(),
+            ifindex: Some(7),
+        };
+        assert_eq!(linux.logical_name().map(InterfaceName::as_str), Some("wg0"));
+        let absent = OsLocator::Absent {
+            name: "wg1".parse().unwrap(),
+        };
+        assert_eq!(
+            absent.logical_name().map(InterfaceName::as_str),
+            Some("wg1")
         );
     }
 }

@@ -160,7 +160,7 @@ fn malformed_frames_do_not_crash_or_bypass_auth() {
         match index % 3 {
             0 => stream.write_all(&0_u32.to_be_bytes()).unwrap(),
             1 => stream
-                .write_all(&((64 * 1024 + 1) as u32).to_be_bytes())
+                .write_all(&((wg_basic::protocol::MAX_FRAME_SIZE + 1) as u32).to_be_bytes())
                 .unwrap(),
             _ => write_frame(&mut stream, b"{ malformed json").unwrap(),
         }

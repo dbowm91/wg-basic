@@ -82,7 +82,7 @@ following a moving `latest` URL when you care about reproducibility.
 
 ```bash
 VERSION=0.1.0
-curl --proto '=https' --tlsv1.2 -fsSL \
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
   "https://github.com/dbowm91/wg-basic/releases/download/v${VERSION}/install.sh" \
   -o /tmp/wg-basic-install.sh
 # review /tmp/wg-basic-install.sh, then:
@@ -168,9 +168,11 @@ When the updater cannot run, upgrade by replacing the installed binary with a
    wg-basic system install --candidate /usr/local/bin/wg-basic
    ```
 
-   When a receipt already exists, `system install` accepts only a **newer**
-   SemVer and refreshes the owned binary and unit definitions. Downgrades are
-   refused.
+   When a receipt already exists, `system install` accepts a **newer**
+   SemVer, or the **same** SemVer only when the candidate binary is
+   byte-identical to the installed one (a repair/refresh of the owned files).
+   A downgrade, or a different binary under the same version, is refused.
+   Existing owned files are verified against the receipt before replacement.
 
 5. Start services and confirm:
 

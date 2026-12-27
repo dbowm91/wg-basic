@@ -376,15 +376,18 @@ impl<'a> ProductService<'a> {
         let committed =
             self.store
                 .mutate_product(expected_generation, None, |state, product| {
-                    let interface = state
+                    let primary_id = state
                         .interfaces
                         .first()
-                        .ok_or(StateError::Corrupt("server is not configured"))?;
-                    let operational = product
-                        .network_operational_enabled
-                        .get_mut(&interface.id)
-                        .ok_or(StateError::Corrupt("server operational state is missing"))?;
-                    *operational = enabled;
+                        .ok_or(StateError::Corrupt("server is not configured"))?
+                        .id;
+                    for interface in &state.interfaces {
+                        let operational = product
+                            .network_operational_enabled
+                            .get_mut(&interface.id)
+                            .ok_or(StateError::Corrupt("server operational state is missing"))?;
+                        *operational = enabled;
+                    }
                     Ok((
                         state.clone(),
                         ProductAudit::server(
@@ -393,7 +396,7 @@ impl<'a> ProductService<'a> {
                             } else {
                                 AuditAction::NetworkDisable
                             },
-                            interface.id,
+                            primary_id,
                         ),
                     ))
                 })?;
@@ -737,6 +740,13 @@ pub struct ClientCreateCommand {
     pub label: ClientLabel,
     /// Requested address, or `None` to allocate the lowest usable free one.
     pub requested_address: Option<IpAddr>,
+    /// Requested IPv6 address, or `None` to allocate the lowest usable free one.
+    ///
+    /// Requested independently of `requested_address`: an operator may request
+    /// an exact address in either family or both. A value in
+    /// `requested_address` must be IPv4 unless it is the only address given,
+    /// which keeps the historical IPv6-in-`address` request working.
+    pub requested_ipv6_address: Option<std::net::Ipv6Addr>,
     /// Overrides the interface's default client route policy when set.
     pub route_policy: Option<ClientRoutePolicy>,
     pub dns_servers: Vec<IpAddr>,
@@ -837,11 +847,20 @@ impl<'a> ProductService<'a> {
             return Err(ProductError::ServerNotConfigured);
         }
 
-        let (requested, requested_ipv6) = match command.requested_address {
-            Some(IpAddr::V4(v4)) => (AddressRequest::Requested(v4), None),
-            Some(IpAddr::V6(v6)) => (AddressRequest::Automatic, Some(v6)),
-            None => (AddressRequest::Automatic, None),
-        };
+        let (requested, requested_ipv6) =
+            match (command.requested_address, command.requested_ipv6_address) {
+                (Some(IpAddr::V4(v4)), ipv6) => (AddressRequest::Requested(v4), ipv6),
+                (Some(IpAddr::V6(v6)), None) => (AddressRequest::Automatic, Some(v6)),
+                // Two IPv6 requests would be ambiguous: the separate field is
+                // the per-family request, so an IPv6 primary address cannot
+                // also carry a separate one.
+                (Some(IpAddr::V6(_)), Some(_)) => {
+                    return Err(ProductError::State(StateError::Validation(
+                        crate::domain::StateValidationError::ClientPrimaryAddressNotIpv4,
+                    )));
+                }
+                (None, ipv6) => (AddressRequest::Automatic, ipv6),
+            };
         let client_id = ClientId::new();
         let peer_id = PeerId::new();
         let (client_key, client_public, held_on_device) = match command.client_public_key.clone() {
@@ -1026,6 +1045,18 @@ impl<'a> ProductService<'a> {
             Some(PresharedKeyRequest::Clear) | None => None,
         };
         let client_id = command.client_id;
+        let loaded = self.store.load_product().map_err(ProductError::State)?;
+        if !loaded.state.clients.contains_key(&client_id) {
+            return Err(ProductError::UnknownClient(client_id));
+        }
+        if command
+            .requested_address
+            .is_some_and(|address| !address.is_ipv4())
+        {
+            return Err(ProductError::State(StateError::Validation(
+                crate::domain::StateValidationError::ClientPrimaryAddressNotIpv4,
+            )));
+        }
         let committed = self.store.mutate_product(
             command.expected_generation,
             Some(command.principal_id),
@@ -1093,7 +1124,9 @@ impl<'a> ProductService<'a> {
                 // uniqueness violation can never land between them.
                 if let Some(requested) = command.requested_address {
                     let IpAddr::V4(v4) = requested else {
-                        return Err(StateError::Corrupt("IPv6 assignment is out of scope"));
+                        return Err(StateError::Validation(
+                            crate::domain::StateValidationError::ClientPrimaryAddressNotIpv4,
+                        ));
                     };
                     let current = next
                         .interfaces
@@ -1242,12 +1275,12 @@ impl<'a> ProductService<'a> {
                 actual: loaded.generation.to_storage() as u64,
             }));
         }
+        let record = loaded
+            .state
+            .clients
+            .get(&command.client_id)
+            .ok_or(ProductError::UnknownClient(command.client_id))?;
         if command.enabled.is_enabled() {
-            let record = loaded
-                .state
-                .clients
-                .get(&command.client_id)
-                .ok_or(ProductError::UnknownClient(command.client_id))?;
             let effective = match command.expires_at {
                 Some(replacement) => replacement,
                 None => record.expires_at,
@@ -1297,11 +1330,17 @@ impl<'a> ProductService<'a> {
         command: ClientDeleteCommand,
     ) -> Result<ProductMutationReceipt, ProductError> {
         let client_id = command.client_id;
+        let loaded = self.store.load_product().map_err(ProductError::State)?;
+        if !loaded.state.clients.contains_key(&client_id) {
+            return Err(ProductError::UnknownClient(client_id));
+        }
         let committed = self.store.mutate_product(
             command.expected_generation,
             Some(command.principal_id),
             |state, product| {
-                product.clients.remove(&client_id);
+                if product.clients.remove(&client_id).is_none() {
+                    return Err(StateError::Corrupt("no such managed client"));
+                }
                 let mut next = state.clone();
                 for interface in &mut next.interfaces {
                     // The peer identifiers have to be captured before the client

@@ -432,8 +432,10 @@ impl ManagementService {
                 // Both checks run before anything is revoked. A logout without a
                 // CSRF token is an attacker's request, and revoking on it would
                 // turn a cross-site request into a working denial of service.
-                let Some(session) = self.api.authenticate(head).await else {
-                    return refusal(RequestRejection::NotAuthenticated);
+                let session = match self.api.authenticate(head).await {
+                    Ok(Some(session)) => session,
+                    Ok(None) => return refusal(RequestRejection::NotAuthenticated),
+                    Err(error) => return response_for_worker_error(error),
                 };
                 if let Err(rejection) = guard.check_csrf(head, &session) {
                     return refusal(rejection);
@@ -443,17 +445,24 @@ impl ManagementService {
                 let presented = guard
                     .presented_token(head)
                     .expect("authentication resolved only from a presented cookie");
-                self.api.logout(&presented).await
+                match self.api.logout(&presented).await {
+                    Ok(response) => response,
+                    Err(error) => response_for_worker_error(error),
+                }
             }
             Route::Session => {
-                let Some(session) = self.api.authenticate(head).await else {
-                    return refusal(RequestRejection::NotAuthenticated);
+                let session = match self.api.authenticate(head).await {
+                    Ok(Some(session)) => session,
+                    Ok(None) => return refusal(RequestRejection::NotAuthenticated),
+                    Err(error) => return response_for_worker_error(error),
                 };
                 self.api.session(&session)
             }
             Route::ApiHealth => {
-                if self.api.authenticate(head).await.is_none() {
-                    return refusal(RequestRejection::NotAuthenticated);
+                match self.api.authenticate(head).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return refusal(RequestRejection::NotAuthenticated),
+                    Err(error) => return response_for_worker_error(error),
                 }
                 match self.api.health().await {
                     Ok(response) => response,
@@ -461,8 +470,10 @@ impl ManagementService {
                 }
             }
             Route::ClientTelemetry => {
-                if self.api.authenticate(head).await.is_none() {
-                    return refusal(RequestRejection::NotAuthenticated);
+                match self.api.authenticate(head).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return refusal(RequestRejection::NotAuthenticated),
+                    Err(error) => return response_for_worker_error(error),
                 }
                 match self.api.worker().client_telemetry().await {
                     Ok(snapshot) => json_response(eggserve_primitives::StatusCode::OK, &snapshot),
@@ -470,8 +481,10 @@ impl ManagementService {
                 }
             }
             Route::NetworkPrerequisites => {
-                if self.api.authenticate(head).await.is_none() {
-                    return refusal(RequestRejection::NotAuthenticated);
+                match self.api.authenticate(head).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return refusal(RequestRejection::NotAuthenticated),
+                    Err(error) => return response_for_worker_error(error),
                 }
                 match self.api.worker().network_prerequisites().await {
                     Ok(snapshot) => json_response(eggserve_primitives::StatusCode::OK, &snapshot),
@@ -479,8 +492,10 @@ impl ManagementService {
                 }
             }
             Route::Audit(cursor) => {
-                if self.api.authenticate(head).await.is_none() {
-                    return refusal(RequestRejection::NotAuthenticated);
+                match self.api.authenticate(head).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return refusal(RequestRejection::NotAuthenticated),
+                    Err(error) => return response_for_worker_error(error),
                 }
                 match self.api.worker().audit_page(cursor).await {
                     Ok(page) => json_response(eggserve_primitives::StatusCode::OK, &page),
@@ -488,8 +503,10 @@ impl ManagementService {
                 }
             }
             Route::Product(route, id) => {
-                let Some(session) = self.api.authenticate(head).await else {
-                    return refusal(RequestRejection::NotAuthenticated);
+                let session = match self.api.authenticate(head).await {
+                    Ok(Some(session)) => session,
+                    Ok(None) => return refusal(RequestRejection::NotAuthenticated),
+                    Err(error) => return response_for_worker_error(error),
                 };
                 if matches!(head.method().as_str(), "POST" | "PATCH" | "DELETE") {
                     if let Err(rejection) = guard.check_csrf(head, &session) {
@@ -508,8 +525,10 @@ impl ManagementService {
                 None => response::not_found(),
             },
             Route::EnrollmentRevoke(id) => {
-                let Some(session) = self.api.authenticate(head).await else {
-                    return refusal(RequestRejection::NotAuthenticated);
+                let session = match self.api.authenticate(head).await {
+                    Ok(Some(session)) => session,
+                    Ok(None) => return refusal(RequestRejection::NotAuthenticated),
+                    Err(error) => return response_for_worker_error(error),
                 };
                 if let Err(rejection) = guard.check_csrf(head, &session) {
                     return refusal(rejection);
@@ -598,6 +617,10 @@ impl ManagementService {
                 if !self.metrics_enabled {
                     return response::not_found();
                 }
+                match self.api.admit_metrics(peer) {
+                    super::Admission::Refused { .. } => return response::unavailable(),
+                    super::Admission::Allowed { .. } => {}
+                }
                 let snapshot = self.aggregate_metrics().await;
                 json_response(
                     eggserve_primitives::StatusCode::OK,
@@ -612,6 +635,10 @@ impl ManagementService {
             Route::MetricsPrometheus => {
                 if !self.metrics_enabled {
                     return response::not_found();
+                }
+                match self.api.admit_metrics(peer) {
+                    super::Admission::Refused { .. } => return response::unavailable(),
+                    super::Admission::Allowed { .. } => {}
                 }
                 let snapshot = self.aggregate_metrics().await;
                 let body = format_prometheus_exposition(snapshot, crate::release::PACKAGE_VERSION);
@@ -677,11 +704,15 @@ impl ManagementService {
                     let Some(generation) = DesiredGeneration::new(input.expected_generation) else {
                         return product_status(422, "invalid request");
                     };
-                    if input.address.is_some() && input.ipv6_address.is_some() {
-                        return product_status(422, "invalid request");
-                    }
-                    let requested_address = match input.address.or(input.ipv6_address) {
+                    let requested_address = match input.address {
                         Some(value) => match IpAddr::from_str(&value) {
+                            Ok(address) => Some(address),
+                            Err(_) => return product_status(422, "invalid request"),
+                        },
+                        None => None,
+                    };
+                    let requested_ipv6_address = match input.ipv6_address {
+                        Some(value) => match value.parse::<std::net::Ipv6Addr>() {
                             Ok(address) => Some(address),
                             Err(_) => return product_status(422, "invalid request"),
                         },
@@ -696,6 +727,7 @@ impl ManagementService {
                             Err(_) => return product_status(422, "invalid request"),
                         },
                         requested_address,
+                        requested_ipv6_address,
                         route_policy: input.route_policy,
                         dns_servers: match parse_ips(input.dns_servers) {
                             Some(v) => v,
@@ -1106,33 +1138,53 @@ fn response_for_worker_error(error: WorkerError) -> Response {
         WorkerError::Rejected | WorkerError::Unavailable | WorkerError::Storage => {
             response::unavailable()
         }
+        // State unavailability is retryable and documented as 503 on every
+        // management route, including the read-only ones.
+        WorkerError::Product(ProductFailure::StateUnavailable) => response::unavailable(),
         // A refused product command that reaches a read-only path has no
         // request-specific projection and stays a bounded internal failure.
         WorkerError::Product(_) => response::internal_error(),
     }
 }
 
+/// Whether a request is refused by a check that needs no body.
+///
+/// The transport asks this when choosing a body policy and `call` asks it again
+/// before reading; keeping one predicate means a refused request cannot be
+/// buffered and an accepted one cannot skip its body.
+fn head_is_refused(api: &AuthenticatedApi, head: &RequestHead, matched: Route) -> bool {
+    let guard = api.guard();
+    guard.check_host(head).is_err()
+        || !matched.accepts(head.method().as_str())
+        || guard.check_origin(head).is_err()
+}
+
 impl Service for ManagementService {
     /// Only login and the explicitly bounded product mutation routes carry bodies.
     ///
-    /// The runtime consults this before routing, so a body on any other route is
-    /// refused by the transport rather than by application code. Each permitted
-    /// route has its own bound, checked again by its handler.
+    /// The runtime consults this before reading anything, so a body on any other
+    /// route is refused by the transport rather than by application code. A
+    /// request a body-independent check already refuses is streamed, letting
+    /// `call` deliver the refusal without consuming (or waiting for) the
+    /// attacker-supplied body. Accepted requests stay on the transport's
+    /// pre-buffer so its body deadline keeps its bounded `408` answer. Each
+    /// permitted route has its own bound, checked again by its handler.
     fn request_body_policy(&self, head: &RequestHead) -> RequestBodyPolicy {
         let matched = route(head.target().path());
-        match matched {
-            matched if request_has_body(matched, head.method().as_str()) => {
-                RequestBodyPolicy::Buffer {
-                    max_bytes: (if matches!(matched, Route::Login) {
-                        LOGIN_BODY_LIMIT
-                    } else if matches!(matched, Route::EnrollmentConsume(_)) {
-                        super::api::ENROLLMENT_BODY_LIMIT
-                    } else {
-                        PRODUCT_BODY_LIMIT
-                    }) as u64,
-                }
-            }
-            _ => RequestBodyPolicy::Reject,
+        if !request_has_body(matched, head.method().as_str()) {
+            return RequestBodyPolicy::Reject;
+        }
+        let max_bytes = (if matches!(matched, Route::Login) {
+            LOGIN_BODY_LIMIT
+        } else if matches!(matched, Route::EnrollmentConsume(_)) {
+            super::api::ENROLLMENT_BODY_LIMIT
+        } else {
+            PRODUCT_BODY_LIMIT
+        }) as u64;
+        if head_is_refused(&self.api, head, matched) {
+            RequestBodyPolicy::Stream { max_bytes }
+        } else {
+            RequestBodyPolicy::Buffer { max_bytes }
         }
     }
 
@@ -1157,6 +1209,12 @@ impl Service for ManagementService {
         let accepts_body = request_has_body(matched, head.method().as_str());
         let service = self.clone();
         Box::pin(async move {
+            // Host, route/method, and Origin are pure checks that need no body.
+            // Refusing before reading the body keeps an unaccepted request from
+            // consuming the buffered body budget or stalling on a slow sender.
+            if head_is_refused(&service.api, &head, matched) {
+                return Ok(service.dispatch(&head, &[], peer).await);
+            }
             // The body is read only for routes whose body policy allows
             // it. Every other route is `Reject`, so the runtime never hands one
             // bytes to buffer.
@@ -1178,21 +1236,30 @@ impl Service for ManagementService {
 async fn collect_bounded_body(mut body: eggserve_primitives::RequestBody, limit: usize) -> Vec<u8> {
     let mut collected = Vec::new();
     while let Some(chunk) = body.next().await {
-        let Ok(chunk) = chunk else {
-            // A transport error mid-body is indistinguishable from an empty body
-            // to the route, which will refuse it as malformed.
-            break;
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(eggserve_primitives::RequestBodyError::LimitExceeded { .. })
+            | Err(eggserve_primitives::RequestBodyError::DeclaredLengthTooLarge { .. }) => {
+                return overflow_marker(limit);
+            }
+            Err(_) => {
+                // A transport error mid-body is indistinguishable from an empty body
+                // to the route, which will refuse it as malformed.
+                break;
+            }
         };
         if collected.len().saturating_add(chunk.len()) > limit {
-            // Pad to exactly the limit so the route's own bound is the one that
-            // rejects it. Truncating below the limit would turn an oversized
-            // request into a well-formed smaller one.
-            collected.resize(limit, 0);
-            return collected;
+            return overflow_marker(limit);
         }
         collected.extend_from_slice(&chunk);
     }
     collected
+}
+
+/// Returns one byte more than the route bound so the route's `> limit` check
+/// refuses the request instead of parsing a silently truncated body.
+fn overflow_marker(limit: usize) -> Vec<u8> {
+    vec![0; limit.saturating_add(1)]
 }
 
 #[derive(serde::Deserialize)]
@@ -1357,21 +1424,17 @@ fn mutation_response<T: serde::Serialize>(
     value: &T,
     receipt: crate::product::ProductMutationReceipt,
 ) -> Response {
-    let (enforcement, degraded) = match receipt.enforcement {
-        crate::product::EnforcementState::Converged => ("converged", None),
-        crate::product::EnforcementState::Pending => ("pending", None),
+    let (enforcement, degraded, code) = match receipt.enforcement {
+        crate::product::EnforcementState::Converged => ("converged", None, converged_status),
+        crate::product::EnforcementState::Pending => ("pending", None, degraded_status),
         crate::product::EnforcementState::Degraded(category) => {
-            ("degraded", Some(category.as_str()))
+            ("degraded", Some(category.as_str()), degraded_status)
         }
     };
-    let code = if degraded.is_some() {
-        degraded_status
-    } else {
-        converged_status
-    };
+    let revocation_confirmed = receipt.enforcement.is_converged();
     json_response(
         status(code),
-        &serde_json::json!({"data":value,"generation":receipt.generation,"enforcement":enforcement,"degraded_category":degraded,"revocation_confirmed":degraded.is_none()}),
+        &serde_json::json!({"data":value,"generation":receipt.generation,"enforcement":enforcement,"degraded_category":degraded,"revocation_confirmed":revocation_confirmed}),
     )
 }
 fn product_error(error: WorkerError) -> Response {
@@ -1690,6 +1753,26 @@ mod tests {
         assert!(parse_preshared(&value, true).is_none());
     }
 
+    #[tokio::test]
+    async fn an_oversized_body_is_reported_instead_of_truncated_to_the_limit() {
+        let exact = eggserve_primitives::RequestBody::from_bytes(vec![b'a'; 8], 64);
+        assert_eq!(collect_bounded_body(exact, 8).await.len(), 8);
+
+        let over_within_transport = eggserve_primitives::RequestBody::from_bytes(vec![b'a'; 9], 64);
+        assert_eq!(
+            collect_bounded_body(over_within_transport, 8).await.len(),
+            9,
+            "the route must see one byte past its bound so its 413 check fires"
+        );
+
+        let transport_enforced = eggserve_primitives::RequestBody::from_bytes(vec![b'a'; 9], 8);
+        assert_eq!(
+            collect_bounded_body(transport_enforced, 8).await.len(),
+            9,
+            "a transport limit error is an overflow, not an empty truncated body"
+        );
+    }
+
     #[test]
     fn prometheus_exposition_is_low_cardinality_text() {
         let body = format_prometheus_exposition(
@@ -1705,5 +1788,84 @@ mod tests {
         assert!(body.contains("wg_basic_netd_reachable 1\n"));
         assert!(body.contains("wg_basic_info{version=\"0.1.2\"} 1\n"));
         assert!(!body.contains("client_id"));
+    }
+
+    fn json_parts(mut response: Response) -> (u16, serde_json::Value) {
+        let code = response.status().as_u16();
+        let body = response
+            .take_body()
+            .expect("response has a body")
+            .into_bytes()
+            .expect("json body is bytes");
+        (code, serde_json::from_slice(&body).expect("json body"))
+    }
+
+    #[test]
+    fn mutation_receipts_distinguish_converged_pending_and_degraded() {
+        let generation = DesiredGeneration::new(4).unwrap();
+        let value = serde_json::json!({"ok": true});
+
+        let (code, body) = json_parts(mutation_response(
+            201,
+            202,
+            &value,
+            crate::product::ProductMutationReceipt::converged(generation),
+        ));
+        assert_eq!(code, 201);
+        assert_eq!(body["enforcement"], "converged");
+        assert_eq!(body["degraded_category"], serde_json::Value::Null);
+        assert_eq!(body["revocation_confirmed"], true);
+
+        let (code, body) = json_parts(mutation_response(
+            201,
+            202,
+            &value,
+            crate::product::ProductMutationReceipt::pending(generation),
+        ));
+        assert_eq!(code, 202);
+        assert_eq!(body["enforcement"], "pending");
+        assert_eq!(body["degraded_category"], serde_json::Value::Null);
+        assert_eq!(body["revocation_confirmed"], false);
+
+        let (code, body) = json_parts(mutation_response(
+            200,
+            202,
+            &value,
+            crate::product::ProductMutationReceipt::degraded(
+                generation,
+                crate::product::DegradedCategory::ReconcileUnavailable,
+            ),
+        ));
+        assert_eq!(code, 202);
+        assert_eq!(body["enforcement"], "degraded");
+        assert_eq!(body["degraded_category"], "reconcile_unavailable");
+        assert_eq!(body["revocation_confirmed"], false);
+    }
+
+    #[test]
+    fn read_routes_report_unavailable_state_as_503() {
+        let response =
+            response_for_worker_error(WorkerError::Product(ProductFailure::StateUnavailable));
+        assert_eq!(response.status().as_u16(), 503);
+    }
+
+    #[test]
+    fn client_lists_beyond_the_old_ceiling_are_still_serialized() {
+        let payload = serde_json::json!({
+            "generation": 1,
+            "clients": vec!["x".repeat(1024); 400],
+        });
+        let response = json_response(eggserve_primitives::StatusCode::OK, &payload);
+        assert_eq!(response.status().as_u16(), 200);
+
+        let oversized = serde_json::json!({
+            "data": "x".repeat(super::response::MAX_MANAGEMENT_BODY_BYTES),
+        });
+        let response = json_response(eggserve_primitives::StatusCode::OK, &oversized);
+        assert_eq!(
+            response.status().as_u16(),
+            500,
+            "a body over the raised ceiling still fails closed"
+        );
     }
 }

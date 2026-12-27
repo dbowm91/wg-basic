@@ -98,6 +98,35 @@ impl DesiredInterface {
             if !keys.insert(peer.public_key.expose()) {
                 return Err(StateValidationError::DuplicatePeerKey);
             }
+            if peer.persistent_keepalive_seconds == Some(0) {
+                return Err(StateValidationError::PeerKeepaliveZero);
+            }
+            if peer.endpoint.is_some_and(|endpoint| endpoint.port() == 0) {
+                return Err(StateValidationError::PeerEndpointPortZero);
+            }
+            if peer.allowed_ips.len() > 256 {
+                return Err(StateValidationError::PeerTooManyAllowedIps);
+            }
+            for (index, prefix) in peer.allowed_ips.iter().enumerate() {
+                if peer.allowed_ips[index + 1..]
+                    .iter()
+                    .any(|other| prefix.network() == other.network())
+                {
+                    return Err(StateValidationError::DuplicatePeerAllowedIp);
+                }
+            }
+        }
+        for (index, peer) in self.peers.iter().enumerate() {
+            for other in &self.peers[index + 1..] {
+                if peer.allowed_ips.iter().any(|prefix| {
+                    other
+                        .allowed_ips
+                        .iter()
+                        .any(|other| prefixes_overlap(prefix.network(), other.network()))
+                }) {
+                    return Err(StateValidationError::ConflictingPeerAllowedIps);
+                }
+            }
         }
         let peer_ids = self
             .peers
@@ -203,6 +232,12 @@ pub enum NetworkPolicyMode {
 /// pair, so it is bounded rather than open-ended.
 pub const MAX_ROUTED_LAN_DESTINATIONS: usize = 16;
 
+/// Largest number of tunnel interfaces a gateway policy may bind to.
+pub const MAX_TUNNEL_INGRESS_INTERFACES: usize = 16;
+
+/// Largest total number of source prefixes carried by tunnel ingress entries.
+pub const MAX_TUNNEL_INGRESS_PREFIXES: usize = 64;
+
 /// One tunnel interface that contributes client source prefixes to gateway forward rules.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -268,6 +303,16 @@ pub enum StateValidationError {
     AdminUpNotAllowedForAbsentLink,
     #[error("peer public key appears more than once")]
     DuplicatePeerKey,
+    #[error("peer keepalive must be between 1 and 65535 when set")]
+    PeerKeepaliveZero,
+    #[error("peer endpoint port must be nonzero when set")]
+    PeerEndpointPortZero,
+    #[error("peer allowed IPs exceed the 256-prefix bound")]
+    PeerTooManyAllowedIps,
+    #[error("peer allowed IPs contain a duplicate network")]
+    DuplicatePeerAllowedIp,
+    #[error("peer allowed IPs overlap another peer's allowed IPs")]
+    ConflictingPeerAllowedIps,
     #[error("client address {0} is assigned more than once")]
     DuplicateClientAddress(IpAddr),
     #[error("client address {0} is outside the managed tunnel prefixes")]
@@ -336,6 +381,30 @@ pub enum StateValidationError {
     NetworkPolicyRoutedLanDestinationFamilyUnreachable { family: &'static str },
     #[error("a routed-LAN network policy source prefix is outside its managed tunnel prefix")]
     NetworkPolicyRoutedLanSourceNotManaged,
+    #[error("tunnel ingress is only valid for a gateway network policy")]
+    TunnelIngressNotGateway,
+    #[error("a network policy may name at most {MAX_TUNNEL_INGRESS_INTERFACES} tunnel ingress interfaces")]
+    TunnelIngressTooManyInterfaces,
+    #[error("tunnel ingress lists interface {0} more than once")]
+    TunnelIngressDuplicateInterface(InterfaceName),
+    #[error("tunnel ingress references {0}, which is not a managed interface")]
+    TunnelIngressUnknownInterface(InterfaceName),
+    #[error("a tunnel ingress entry requires at least one source prefix")]
+    TunnelIngressEmptySourcePrefixes,
+    #[error("tunnel ingress source prefixes must be valid unicast prefixes")]
+    TunnelIngressInvalidPrefix,
+    #[error("a tunnel ingress entry lists a source prefix more than once")]
+    TunnelIngressDuplicatePrefix,
+    #[error(
+        "tunnel ingress carries at most {MAX_TUNNEL_INGRESS_PREFIXES} source prefixes in total"
+    )]
+    TunnelIngressTooManyPrefixes,
+    #[error("tunnel ingress source prefix is outside its interface's managed tunnel prefixes")]
+    TunnelIngressPrefixNotManaged,
+    #[error("tunnel ingress source prefix is not declared in the policy source prefixes")]
+    TunnelIngressPrefixNotDeclared,
+    #[error("IPv6 tunnel ingress requires IPv6 forwarding")]
+    TunnelIngressIpv6ForwardingRequired,
     #[error("peer identifier {0} is declared more than once")]
     DuplicatePeerId(String),
     #[error("client identifier {0} is declared more than once")]
@@ -420,6 +489,79 @@ pub fn validate_desired_state(state: &DesiredState) -> Result<(), StateValidatio
             return Err(StateValidationError::NetworkPolicyIpv6PrefixNotManaged);
         }
         validate_policy_mode(policy, interface)?;
+        validate_tunnel_ingress(policy, state)?;
+    }
+    Ok(())
+}
+
+/// Validates the optional multi-interface gateway ingress binding.
+///
+/// When `tunnel_ingress` is empty the legacy single-interface shape applies and
+/// nothing here is constrained. A non-empty list must be a bounded, deduplicated
+/// set of managed interfaces whose prefixes are individually valid, belong to
+/// the referenced interface's managed tunnel pool, and declare every family
+/// whose forwarding the policy enables.
+fn validate_tunnel_ingress(
+    policy: &DesiredNetworkPolicy,
+    state: &DesiredState,
+) -> Result<(), StateValidationError> {
+    if policy.tunnel_ingress.is_empty() {
+        return Ok(());
+    }
+    if policy.mode != NetworkPolicyMode::Gateway {
+        return Err(StateValidationError::TunnelIngressNotGateway);
+    }
+    if policy.tunnel_ingress.len() > MAX_TUNNEL_INGRESS_INTERFACES {
+        return Err(StateValidationError::TunnelIngressTooManyInterfaces);
+    }
+    let mut ingress_interfaces = std::collections::HashSet::new();
+    let mut total_prefixes = 0usize;
+    for entry in &policy.tunnel_ingress {
+        if !ingress_interfaces.insert(&entry.interface) {
+            return Err(StateValidationError::TunnelIngressDuplicateInterface(
+                entry.interface.clone(),
+            ));
+        }
+        let Some(interface) = state
+            .interfaces
+            .iter()
+            .find(|interface| interface.name == entry.interface)
+        else {
+            return Err(StateValidationError::TunnelIngressUnknownInterface(
+                entry.interface.clone(),
+            ));
+        };
+        if entry.source_prefixes.is_empty() {
+            return Err(StateValidationError::TunnelIngressEmptySourcePrefixes);
+        }
+        total_prefixes = total_prefixes.saturating_add(entry.source_prefixes.len());
+        if total_prefixes > MAX_TUNNEL_INGRESS_PREFIXES {
+            return Err(StateValidationError::TunnelIngressTooManyPrefixes);
+        }
+        let mut prefixes = std::collections::HashSet::new();
+        for prefix in &entry.source_prefixes {
+            let network = prefix.network();
+            let addr = network.addr();
+            if addr.is_unspecified()
+                || addr.is_multicast()
+                || addr.is_loopback()
+                || is_link_local(addr)
+            {
+                return Err(StateValidationError::TunnelIngressInvalidPrefix);
+            }
+            if !prefixes.insert(prefix) {
+                return Err(StateValidationError::TunnelIngressDuplicatePrefix);
+            }
+            if addr.is_ipv6() && !policy.ipv6_forwarding_required {
+                return Err(StateValidationError::TunnelIngressIpv6ForwardingRequired);
+            }
+            if !interface.tunnel_prefixes.contains(prefix) {
+                return Err(StateValidationError::TunnelIngressPrefixNotManaged);
+            }
+            if !policy.source_prefixes.contains(prefix) {
+                return Err(StateValidationError::TunnelIngressPrefixNotDeclared);
+            }
+        }
     }
     Ok(())
 }
@@ -629,6 +771,65 @@ mod tests {
     }
 
     #[test]
+    fn peer_fields_are_validated_before_persisting() {
+        let desired = interface();
+        assert!(desired.validate().is_ok());
+
+        let mut keepalive = desired.clone();
+        keepalive.peers[0].persistent_keepalive_seconds = Some(0);
+        assert_eq!(
+            keepalive.validate(),
+            Err(StateValidationError::PeerKeepaliveZero)
+        );
+
+        let mut endpoint = desired.clone();
+        endpoint.peers[0].endpoint = Some("192.0.2.1:0".parse().unwrap());
+        assert_eq!(
+            endpoint.validate(),
+            Err(StateValidationError::PeerEndpointPortZero)
+        );
+
+        let mut too_many = desired.clone();
+        too_many.peers[0].allowed_ips = (0..257)
+            .map(|index| {
+                NetworkPrefix::new(
+                    format!("10.9.{}.{}/32", index / 256, index % 256)
+                        .parse()
+                        .unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            too_many.validate(),
+            Err(StateValidationError::PeerTooManyAllowedIps)
+        );
+
+        let mut duplicate = desired.clone();
+        let first_allowed = duplicate.peers[0].allowed_ips[0].clone();
+        duplicate.peers[0].allowed_ips.push(first_allowed);
+        assert_eq!(
+            duplicate.validate(),
+            Err(StateValidationError::DuplicatePeerAllowedIp)
+        );
+
+        let mut overlap = desired.clone();
+        overlap.peers.push(DesiredPeer {
+            id: PeerId::new(),
+            public_key: PublicKey::new("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into())
+                .unwrap(),
+            private_key: None,
+            preshared_key: None,
+            allowed_ips: vec![NetworkPrefix::new("10.8.0.0/24".parse().unwrap())],
+            persistent_keepalive_seconds: None,
+            endpoint: None,
+        });
+        assert_eq!(
+            overlap.validate(),
+            Err(StateValidationError::ConflictingPeerAllowedIps)
+        );
+    }
+
+    #[test]
     fn global_ipv6_routes_require_a_managed_server_ipv6_pool() {
         let mut desired = DesiredState {
             interfaces: vec![interface()],
@@ -830,6 +1031,192 @@ mod tests {
             NetworkPrefix::new("2001:db8:9::/64".parse().unwrap()),
         ];
         assert_eq!(validate_desired_state(&both), Ok(()));
+    }
+
+    #[test]
+    fn tunnel_ingress_is_validated_against_managed_interfaces_and_policy() {
+        let mut desired = policy_state(NetworkPolicyMode::Gateway);
+        let policy = desired.network_policy.as_mut().unwrap();
+        policy.tunnel_ingress = vec![TunnelIngressPolicy {
+            interface: "wg0".parse().unwrap(),
+            source_prefixes: vec!["10.8.0.0/24".parse().unwrap()],
+        }];
+        assert_eq!(validate_desired_state(&desired), Ok(()));
+
+        let mut non_gateway = desired.clone();
+        non_gateway.network_policy.as_mut().unwrap().mode = NetworkPolicyMode::HostOnly;
+        assert_eq!(
+            validate_desired_state(&non_gateway),
+            Err(StateValidationError::TunnelIngressNotGateway)
+        );
+
+        let mut duplicate_interface = desired.clone();
+        duplicate_interface
+            .network_policy
+            .as_mut()
+            .unwrap()
+            .tunnel_ingress
+            .push(TunnelIngressPolicy {
+                interface: "wg0".parse().unwrap(),
+                source_prefixes: vec!["10.8.0.0/24".parse().unwrap()],
+            });
+        assert_eq!(
+            validate_desired_state(&duplicate_interface),
+            Err(StateValidationError::TunnelIngressDuplicateInterface(
+                "wg0".parse().unwrap()
+            ))
+        );
+
+        let mut unknown_interface = desired.clone();
+        unknown_interface
+            .network_policy
+            .as_mut()
+            .unwrap()
+            .tunnel_ingress[0]
+            .interface = "wg9".parse().unwrap();
+        assert_eq!(
+            validate_desired_state(&unknown_interface),
+            Err(StateValidationError::TunnelIngressUnknownInterface(
+                "wg9".parse().unwrap()
+            ))
+        );
+
+        let mut empty_prefixes = desired.clone();
+        empty_prefixes
+            .network_policy
+            .as_mut()
+            .unwrap()
+            .tunnel_ingress[0]
+            .source_prefixes
+            .clear();
+        assert_eq!(
+            validate_desired_state(&empty_prefixes),
+            Err(StateValidationError::TunnelIngressEmptySourcePrefixes)
+        );
+
+        let mut invalid_prefix = desired.clone();
+        invalid_prefix
+            .network_policy
+            .as_mut()
+            .unwrap()
+            .tunnel_ingress[0]
+            .source_prefixes = vec!["224.0.0.1/32".parse().unwrap()];
+        assert_eq!(
+            validate_desired_state(&invalid_prefix),
+            Err(StateValidationError::TunnelIngressInvalidPrefix)
+        );
+
+        let mut duplicate_prefix = desired.clone();
+        duplicate_prefix
+            .network_policy
+            .as_mut()
+            .unwrap()
+            .tunnel_ingress[0]
+            .source_prefixes
+            .push("10.8.0.0/24".parse().unwrap());
+        assert_eq!(
+            validate_desired_state(&duplicate_prefix),
+            Err(StateValidationError::TunnelIngressDuplicatePrefix)
+        );
+
+        let mut unmanaged_prefix = desired.clone();
+        unmanaged_prefix
+            .network_policy
+            .as_mut()
+            .unwrap()
+            .tunnel_ingress[0]
+            .source_prefixes = vec!["10.9.0.0/24".parse().unwrap()];
+        assert_eq!(
+            validate_desired_state(&unmanaged_prefix),
+            Err(StateValidationError::TunnelIngressPrefixNotManaged)
+        );
+
+        let mut undeclared_prefix = desired.clone();
+        undeclared_prefix.interfaces[0]
+            .tunnel_prefixes
+            .push("10.10.0.0/24".parse().unwrap());
+        undeclared_prefix
+            .network_policy
+            .as_mut()
+            .unwrap()
+            .tunnel_ingress[0]
+            .source_prefixes = vec!["10.10.0.0/24".parse().unwrap()];
+        assert_eq!(
+            validate_desired_state(&undeclared_prefix),
+            Err(StateValidationError::TunnelIngressPrefixNotDeclared)
+        );
+
+        let mut ipv6 = desired.clone();
+        ipv6.interfaces[0]
+            .tunnel_prefixes
+            .push("fd77::/64".parse().unwrap());
+        let policy = ipv6.network_policy.as_mut().unwrap();
+        policy.source_prefixes.push("fd77::/64".parse().unwrap());
+        policy.tunnel_ingress[0]
+            .source_prefixes
+            .push("fd77::/64".parse().unwrap());
+        assert_eq!(
+            validate_desired_state(&ipv6),
+            Err(StateValidationError::TunnelIngressIpv6ForwardingRequired)
+        );
+        ipv6.network_policy
+            .as_mut()
+            .unwrap()
+            .ipv6_forwarding_required = true;
+        assert_eq!(validate_desired_state(&ipv6), Ok(()));
+    }
+
+    #[test]
+    fn tunnel_ingress_is_bounded_in_entries_and_prefixes() {
+        let mut too_many_interfaces = policy_state(NetworkPolicyMode::Gateway);
+        too_many_interfaces.interfaces.clear();
+        too_many_interfaces
+            .network_policy
+            .as_mut()
+            .unwrap()
+            .tunnel_ingress
+            .clear();
+        for index in 0..=MAX_TUNNEL_INGRESS_INTERFACES {
+            let name = format!("wg{index}");
+            let mut interface = interface();
+            interface.id = InterfaceId::new();
+            interface.name = name.parse().unwrap();
+            interface.peers.clear();
+            interface.clients.clear();
+            too_many_interfaces.interfaces.push(interface);
+            too_many_interfaces
+                .network_policy
+                .as_mut()
+                .unwrap()
+                .tunnel_ingress
+                .push(TunnelIngressPolicy {
+                    interface: name.parse().unwrap(),
+                    source_prefixes: vec!["10.8.0.0/24".parse().unwrap()],
+                });
+        }
+        assert_eq!(
+            validate_desired_state(&too_many_interfaces),
+            Err(StateValidationError::TunnelIngressTooManyInterfaces)
+        );
+
+        let mut too_many_prefixes = policy_state(NetworkPolicyMode::Gateway);
+        let mut prefixes = vec![NetworkPrefix::new("10.8.0.0/24".parse::<IpNet>().unwrap())];
+        for index in 0..MAX_TUNNEL_INGRESS_PREFIXES {
+            prefixes.push(NetworkPrefix::new(
+                format!("10.0.{index}.0/24").parse::<IpNet>().unwrap(),
+            ));
+        }
+        too_many_prefixes.interfaces[0].tunnel_prefixes = prefixes.clone();
+        let policy = too_many_prefixes.network_policy.as_mut().unwrap();
+        policy.source_prefixes = prefixes.clone();
+        policy.tunnel_ingress = vec![TunnelIngressPolicy {
+            interface: "wg0".parse().unwrap(),
+            source_prefixes: prefixes,
+        }];
+        assert_eq!(
+            validate_desired_state(&too_many_prefixes),
+            Err(StateValidationError::TunnelIngressTooManyPrefixes)
+        );
     }
 
     #[test]

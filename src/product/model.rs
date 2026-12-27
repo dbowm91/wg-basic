@@ -655,6 +655,9 @@ pub enum DegradedCategory {
     BackendUnreachable,
     BackendRefused,
     BackendTimeout,
+    /// The committed generation could not even be projected or recorded as an
+    /// attempted apply, so no backend answer exists yet.
+    ReconcileUnavailable,
 }
 
 impl DegradedCategory {
@@ -663,6 +666,7 @@ impl DegradedCategory {
             DegradedCategory::BackendUnreachable => "backend_unreachable",
             DegradedCategory::BackendRefused => "backend_refused",
             DegradedCategory::BackendTimeout => "backend_timeout",
+            DegradedCategory::ReconcileUnavailable => "reconcile_unavailable",
         }
     }
 }
@@ -865,5 +869,21 @@ mod tests {
             Some(DegradedCategory::BackendUnreachable)
         );
         assert!(ProductMutationReceipt::converged(receipt.generation).is_enforced());
+    }
+
+    #[test]
+    fn reconcile_faults_have_their_own_degraded_category() {
+        let category = DegradedCategory::ReconcileUnavailable;
+        assert_eq!(category.as_str(), "reconcile_unavailable");
+        assert_eq!(
+            serde_json::to_string(&category).unwrap(),
+            "\"reconcile_unavailable\""
+        );
+        let receipt =
+            ProductMutationReceipt::degraded(DesiredGeneration::new(3).unwrap(), category);
+        assert_eq!(
+            receipt.enforcement.degraded_category(),
+            Some(DegradedCategory::ReconcileUnavailable)
+        );
     }
 }

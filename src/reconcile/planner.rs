@@ -20,7 +20,7 @@ use crate::{
 use ipnet::IpNet;
 use std::net::{IpAddr, Ipv4Addr};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Mutation {
     CreateWireGuardLink { owner_tag: OwnerTag },
     CreateAmneziaWireGuardLink { owner_tag: OwnerTag },
@@ -217,13 +217,20 @@ pub(crate) fn plan_execution(
             plan_wireguard(desired, observed, created, psk_cache, &mut mutations)?;
             if desired.dataplane_protocol == DataplaneProtocol::AmneziaWireGuard {
                 if let Some(profile) = &desired.amnezia_profile {
-                    mutations.push(Mutation::ConfigureAmneziaProfile(profile.clone()));
+                    let satisfied = !created
+                        && psk_cache.is_some_and(|cache| {
+                            cache.profile_satisfied(&desired.interface, profile)
+                        });
+                    if !satisfied {
+                        mutations.push(Mutation::ConfigureAmneziaProfile(profile.clone()));
+                    }
                 }
             }
             #[cfg(target_os = "linux")]
             plan_link_mtu(desired, observed, &mut mutations);
             plan_addresses(desired, observed, &mut mutations)?;
             plan_routes(desired, observed, &mut mutations)?;
+            let mut forced_up_for_routes = false;
             if mutations
                 .iter()
                 .any(|mutation| matches!(mutation, Mutation::AddRoute(_)))
@@ -234,6 +241,7 @@ pub(crate) fn plan_execution(
                     .position(|mutation| matches!(mutation, Mutation::AddRoute(_)))
                     .unwrap_or(mutations.len());
                 mutations.insert(route_index, Mutation::SetLinkUp(true));
+                forced_up_for_routes = true;
             }
             if let Some(admin_up) = desired.admin_up {
                 let already_scheduled = mutations.iter().any(
@@ -245,6 +253,19 @@ pub(crate) fn plan_execution(
                 {
                     mutations.push(Mutation::SetLinkUp(admin_up));
                 }
+            }
+            // Routes need the link up while they are installed, but the desired
+            // administrative state still wins after them. This sits outside the
+            // `(admin_up || !created)` guard so a link created down with routes
+            // is brought back down too.
+            if forced_up_for_routes
+                && desired.admin_up == Some(false)
+                && mutations.iter().rev().find_map(|mutation| match mutation {
+                    Mutation::SetLinkUp(state) => Some(*state),
+                    _ => None,
+                }) == Some(true)
+            {
+                mutations.push(Mutation::SetLinkUp(false));
             }
         }
     }
@@ -609,6 +630,56 @@ mod tests {
     }
 
     #[test]
+    fn a_route_forced_up_link_is_returned_down_when_admin_up_is_false() {
+        let mut wanted = desired();
+        wanted.admin_up = Some(false);
+        let plan = plan_execution(&wanted, &observed(), None).unwrap();
+        assert!(matches!(
+            plan.mutations.as_slice(),
+            [
+                Mutation::AddAddress(_),
+                Mutation::SetLinkUp(true),
+                Mutation::AddRoute(_),
+                Mutation::SetLinkUp(false),
+            ]
+        ));
+    }
+
+    #[test]
+    fn a_created_link_that_must_stay_down_is_brought_down_after_routes() {
+        let mut wanted = desired();
+        wanted.admin_up = Some(false);
+        let mut state = observed();
+        state.ifindex = None;
+        state.link_kind = None;
+        state.admin_up = None;
+        let plan = plan_execution(&wanted, &state, None).unwrap();
+        assert!(matches!(
+            plan.mutations.as_slice(),
+            [
+                Mutation::CreateWireGuardLink { .. },
+                Mutation::AddAddress(_),
+                Mutation::SetLinkUp(true),
+                Mutation::AddRoute(_),
+                Mutation::SetLinkUp(false),
+            ]
+        ));
+    }
+
+    #[test]
+    fn admin_up_true_keeps_a_route_forced_link_up() {
+        let plan = plan_execution(&desired(), &observed(), None).unwrap();
+        assert!(matches!(
+            plan.mutations.as_slice(),
+            [
+                Mutation::AddAddress(_),
+                Mutation::SetLinkUp(true),
+                Mutation::AddRoute(_),
+            ]
+        ));
+    }
+
+    #[test]
     fn wrong_kind_and_unlisted_delete_resources_fail_closed() {
         let mut wrong_kind = observed();
         wrong_kind.link_kind = Some(ObservedLinkKind::Other);
@@ -828,6 +899,78 @@ mod tests {
             .unwrap()
             .mutations
             .is_empty());
+    }
+
+    #[test]
+    fn a_failed_unconfirmable_write_is_not_converged_but_other_leftovers_are() {
+        let wanted = desired();
+        let unconfirmable = Mutation::ConfigureAmneziaProfile(
+            crate::domain::AmneziaInterfaceProfile::recommended(),
+        );
+        let plan = super::execution_plan(&wanted, vec![unconfirmable.clone()]);
+        assert!(super::super::apply::plan_reached(&plan, None));
+        assert!(!super::super::apply::plan_reached(
+            &plan,
+            Some(&unconfirmable)
+        ));
+        let other = Mutation::SetLinkUp(true);
+        assert!(super::super::apply::plan_reached(&plan, Some(&other)));
+
+        let confirmable = super::execution_plan(&wanted, vec![Mutation::SetLinkUp(true)]);
+        let failed = Mutation::SetLinkUp(true);
+        assert!(!super::super::apply::plan_reached(&confirmable, None));
+        assert!(!super::super::apply::plan_reached(
+            &confirmable,
+            Some(&failed)
+        ));
+    }
+
+    /// AmneziaWG desired state is Linux-only; other platforms refuse it in
+    /// validation before planning starts.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_applied_amnezia_profile_is_not_replanned_while_the_link_persists() {
+        let mut wanted = desired();
+        wanted.dataplane_protocol = DataplaneProtocol::AmneziaWireGuard;
+        wanted.amnezia_profile = Some(crate::domain::AmneziaInterfaceProfile::recommended());
+        let mut state = observed();
+        state.link_kind = Some(ObservedLinkKind::AmneziaWireGuard);
+        state.admin_up = Some(true);
+        state.addresses = vec!["10.0.0.1/24".parse().unwrap()];
+        state.routes = vec![ObservedRoute {
+            destination: "10.1.0.0/16".parse().unwrap(),
+            gateway: None,
+            output_interface: Some(7),
+        }];
+        let planned = plan_execution(&wanted, &state, None).unwrap();
+        assert!(matches!(
+            planned.mutations.as_slice(),
+            [Mutation::ConfigureAmneziaProfile(profile)]
+                if Some(profile) == wanted.amnezia_profile.as_ref()
+        ));
+
+        let cache = super::super::psk_cache::PresharedKeyApplyCache::default();
+        cache.record_desired_interface(&wanted);
+        let planned = plan_execution(&wanted, &state, Some(&cache)).unwrap();
+        assert!(planned.mutations.is_empty());
+        assert!(super::super::apply::plan_reached(&planned, None));
+
+        let mut recreated = state.clone();
+        recreated.ifindex = None;
+        recreated.link_kind = None;
+        recreated.admin_up = None;
+        recreated.addresses.clear();
+        recreated.routes.clear();
+        recreated.interface_alias = None;
+        let planned = plan_execution(&wanted, &recreated, Some(&cache)).unwrap();
+        assert!(planned
+            .mutations
+            .iter()
+            .any(|mutation| matches!(mutation, Mutation::CreateAmneziaWireGuardLink { .. })));
+        assert!(planned
+            .mutations
+            .iter()
+            .any(|mutation| matches!(mutation, Mutation::ConfigureAmneziaProfile(_))));
     }
 
     fn owned(desired: &DesiredManagedInterface) -> ObservedManagedInterface {

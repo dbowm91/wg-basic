@@ -77,6 +77,26 @@ pub struct DesiredManagedInterface {
 
 impl DesiredManagedInterface {
     pub fn validate(&self) -> Result<(), ReconcileError> {
+        match self.dataplane_protocol {
+            DataplaneProtocol::WireGuard => {
+                if self.amnezia_profile.is_some() {
+                    return Err(ReconcileError::InvalidDesiredState);
+                }
+            }
+            DataplaneProtocol::AmneziaWireGuard => {
+                let profile = self
+                    .amnezia_profile
+                    .as_ref()
+                    .ok_or(ReconcileError::InvalidDesiredState)?;
+                profile
+                    .validate()
+                    .map_err(|_| ReconcileError::InvalidDesiredState)?;
+                #[cfg(not(target_os = "linux"))]
+                return Err(ReconcileError::WireGuard(
+                    WireGuardValidationError::UnsupportedBackend,
+                ));
+            }
+        }
         match self.lifecycle {
             LinkLifecycle::Present if self.admin_up.is_none() => {
                 return Err(ReconcileError::InvalidDesiredState)

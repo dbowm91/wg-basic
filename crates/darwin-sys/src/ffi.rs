@@ -865,10 +865,13 @@ fn sockaddr_ip(bytes: &[u8]) -> Option<IpAddr> {
 /// bits in those bytes.
 fn compact_mask_prefix(bytes: &[u8], family: u8) -> Option<u8> {
     let overhead = if family == AF_INET6 { 8 } else { 4 };
+    // A compact mask carrying only its header has no leading one bits, which
+    // is a /0 default route. This check must precede the slice: a shorter
+    // entry would otherwise slice past its own end.
     if bytes.len() <= overhead {
-        return None;
+        return Some(0);
     }
-    let significant = &bytes[bytes.len() - (bytes.len() - overhead)..];
+    let significant = &bytes[overhead..];
     let mut prefix = 0u8;
     for byte in significant {
         if *byte == 0xff {
@@ -951,7 +954,15 @@ fn parse_route(header: &libc::rt_msghdr, payload: &[u8]) -> Option<RouteInfo> {
         }
     }
     let address = destination?;
-    let network = IpNet::new(address, prefix.unwrap_or(max_prefix_len(address))).ok()?;
+    // A route without a netmask attribute is a default route unless the
+    // kernel marked it as a host route. Treating a missing mask as a full
+    // prefix would turn every default route into a /32 or /128.
+    let prefix = prefix.unwrap_or(if header.rtm_flags & RTF_HOST != 0 {
+        max_prefix_len(address)
+    } else {
+        0
+    });
+    let network = IpNet::new(address, prefix).ok()?;
     Some(RouteInfo {
         destination: network,
         gateway,
@@ -1300,6 +1311,72 @@ mod tests {
             ),
             Some(64)
         );
+    }
+
+    #[test]
+    fn a_compact_netmask_without_significant_bytes_encodes_a_default_route() {
+        assert_eq!(compact_mask_prefix(&[0x04, 0, 0, 0], AF_INET), Some(0));
+        assert_eq!(
+            compact_mask_prefix(&[0x08, 0, 0, 0, 0, 0, 0, 0], AF_INET6),
+            Some(0)
+        );
+        assert_eq!(
+            compact_mask_prefix(&[0x02, AF_INET], AF_INET),
+            Some(0),
+            "a zero-length mask is the shortest compact entry"
+        );
+        assert_eq!(compact_mask_prefix(&[], AF_INET), Some(0));
+    }
+
+    /// Parses one route message with the given flags and attributes.
+    fn parsed_route(flags: i32, addrs: i32, payload: &[u8]) -> Option<RouteInfo> {
+        // SAFETY: every field of this kernel structure is a plain integer or a
+        // byte array, so an all-zero bit pattern is a valid, fully initialised
+        // value for it.
+        let mut header: libc::rt_msghdr = unsafe { std::mem::zeroed() };
+        header.rtm_msglen =
+            (std::mem::size_of::<libc::rt_msghdr>() + payload.len()) as libc::c_ushort;
+        header.rtm_version = RTM_VERSION;
+        header.rtm_type = RTM_GET;
+        header.rtm_flags = flags;
+        header.rtm_addrs = addrs;
+        parse_route(&header, payload)
+    }
+
+    #[test]
+    fn a_route_with_a_zero_compact_netmask_is_a_default_route() {
+        let mut payload = sockaddr_for(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        payload.extend_from_slice(&[0x04, 0, 0, 0]);
+        let route =
+            parsed_route(0, RTA_DST | RTA_NETMASK, &payload).expect("an IPv4 default route");
+        assert_eq!(route.destination.to_string(), "0.0.0.0/0");
+        assert_eq!(route.destination.prefix_len(), 0);
+
+        let mut payload = sockaddr_for(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+        payload.extend_from_slice(&[0x08, 0, 0, 0, 0, 0, 0, 0]);
+        let route =
+            parsed_route(0, RTA_DST | RTA_NETMASK, &payload).expect("an IPv6 default route");
+        assert_eq!(route.destination.to_string(), "::/0");
+        assert_eq!(route.destination.prefix_len(), 0);
+    }
+
+    #[test]
+    fn a_route_without_a_netmask_defaults_by_its_host_flag() {
+        let v4 = IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3));
+        let payload = sockaddr_for(v4);
+        let host = parsed_route(RTF_HOST, RTA_DST, &payload).expect("an IPv4 host route");
+        assert_eq!(host.destination.to_string(), "10.1.2.3/32");
+        let network = parsed_route(0, RTA_DST, &payload).expect("an IPv4 route without a mask");
+        assert_eq!(network.destination.prefix_len(), 0);
+        assert_eq!(network.destination.addr(), v4);
+
+        let v6 = IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap());
+        let payload = sockaddr_for(v6);
+        let host = parsed_route(RTF_HOST, RTA_DST, &payload).expect("an IPv6 host route");
+        assert_eq!(host.destination.to_string(), "2001:db8::1/128");
+        let network = parsed_route(0, RTA_DST, &payload).expect("an IPv6 route without a mask");
+        assert_eq!(network.destination.prefix_len(), 0);
+        assert_eq!(network.destination.addr(), v6);
     }
 
     #[test]

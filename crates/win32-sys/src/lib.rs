@@ -13,8 +13,9 @@ use std::fs::File;
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::time::Duration;
 
-pub use ffi::{OsFacts, SysError};
+pub use ffi::{OsFacts, ServiceControl, SysError};
 
 /// Canonical SID string, for example `S-1-5-21-...`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -87,13 +88,20 @@ impl PipeListener {
         ffi::disconnect_pipe(&self.inner);
     }
 
-    pub fn accept(&self) -> Result<AcceptedPipe, SysError> {
-        let accepted = ffi::accept_pipe(&self.inner)?;
-        Ok(AcceptedPipe {
+    /// Accepts one connection.
+    ///
+    /// `None` means a peer connected but its process identity could not be
+    /// read. The connection was disconnected and the pipe is reusable, so the
+    /// caller rejects that request without terminating the listener.
+    pub fn accept(&self) -> Result<Option<AcceptedPipe>, SysError> {
+        let Some(accepted) = ffi::accept_pipe(&self.inner)? else {
+            return Ok(None);
+        };
+        Ok(Some(AcceptedPipe {
             io: accepted.io,
             peer_sid: Sid(accepted.peer_sid),
             high_integrity: accepted.high_integrity,
-        })
+        }))
     }
 }
 
@@ -113,7 +121,20 @@ fn crate_pipe_name_ok(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
+/// Bytes currently readable from `pipe`.
+///
+/// `None` means the peer closed the pipe. Polling this before a blocking read
+/// lets the protocol layer keep its inactivity timeout without consuming a
+/// partial message.
+pub fn peek_pipe(pipe: &File) -> Result<Option<u32>, SysError> {
+    ffi::peek_pipe(pipe)
+}
+
 /// Connects to a pipe this product is allowed to name.
+///
+/// The returned handle is opened for overlapped I/O, so reads and writes must
+/// go through [`read_pipe`] and [`write_pipe`] instead of blocking handle
+/// operations.
 pub fn connect_pipe(name: &str) -> io::Result<File> {
     if !crate_pipe_name_ok(name) {
         return Err(io::Error::new(
@@ -122,6 +143,18 @@ pub fn connect_pipe(name: &str) -> io::Result<File> {
         ));
     }
     ffi::connect_pipe(name)
+}
+
+/// Reads from a connected pipe, waiting at most `timeout` for the read.
+///
+/// A closed write end is reported as `Ok(0)`, matching a stream at EOF.
+pub fn read_pipe(file: &File, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
+    ffi::read_pipe(file, buffer, timeout)
+}
+
+/// Writes to a connected pipe, waiting at most `timeout` for the write.
+pub fn write_pipe(file: &File, buffer: &[u8], timeout: Duration) -> io::Result<usize> {
+    ffi::write_pipe(file, buffer, timeout)
 }
 
 /// True when a pipe instance already exists. Does not close it.
@@ -157,6 +190,15 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
     let path =
         path_string(path).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     ffi::create_private_file(&path)
+}
+
+/// Atomically replaces `destination` with `source` on the same volume.
+///
+/// Both paths are host paths the caller derived, never protocol input.
+pub fn replace_file(source: &Path, destination: &Path) -> Result<(), SysError> {
+    let source = path_string(source)?;
+    let destination = path_string(destination)?;
+    ffi::replace_file(&source, &destination)
 }
 
 fn path_string(path: &Path) -> Result<String, SysError> {
@@ -300,6 +342,16 @@ impl Drop for Adapter {
     }
 }
 
+/// Removes an existing adapter through SetupAPI by its adapter name.
+///
+/// An adopted adapter (opened with `Adapter::open` when this process did not
+/// create it) is not removed by closing its handle, so teardown removes the
+/// device instance explicitly. An absent adapter is success.
+pub fn remove_adapter(name: &str) -> Result<(), SysError> {
+    validate_adapter_name(name)?;
+    ffi::remove_adapter(name)
+}
+
 fn validate_adapter_name(name: &str) -> Result<(), SysError> {
     if name.is_empty()
         || name.len() > 40
@@ -325,6 +377,10 @@ pub struct HostRoute {
     pub gateway: Option<std::net::IpAddr>,
     pub luid: u64,
     pub metric: u32,
+}
+
+pub fn interface_index(luid: u64) -> Result<u32, SysError> {
+    ffi::interface_index(luid)
 }
 
 pub fn addresses_on(luid: u64) -> Result<Vec<HostAddress>, SysError> {
@@ -444,43 +500,67 @@ pub struct ServiceSpec {
     pub account: Option<(String, String)>,
 }
 
-pub fn install_service(spec: &ServiceSpec) -> Result<(), SysError> {
-    if spec.name != "wg-basic" && spec.name != "wg-basic-netd" {
-        return Err(SysError::invalid("service name"));
+fn owned_service_name(name: &str) -> Result<(), SysError> {
+    if name == "wg-basic" || name == "wg-basic-netd" {
+        Ok(())
+    } else {
+        Err(SysError::invalid("service name"))
     }
+}
+
+pub fn install_service(spec: &ServiceSpec) -> Result<(), SysError> {
+    owned_service_name(spec.name)?;
     ffi::install_service(spec)
 }
 
 pub fn service_exists(name: &str) -> Result<bool, SysError> {
-    if name != "wg-basic" && name != "wg-basic-netd" {
-        return Err(SysError::invalid("service name"));
-    }
+    owned_service_name(name)?;
     ffi::service_exists(name)
 }
 
+/// Whether the named service is in any state other than stopped.
+///
+/// A service that is stopping still holds its executable open, so only
+/// `SERVICE_STOPPED` counts as not running.
+pub fn service_running(name: &str) -> Result<bool, SysError> {
+    owned_service_name(name)?;
+    ffi::service_running(name)
+}
+
 pub fn delete_service(name: &str) -> Result<(), SysError> {
-    if name != "wg-basic" && name != "wg-basic-netd" {
-        return Err(SysError::invalid("service name"));
-    }
+    owned_service_name(name)?;
     ffi::delete_service(name)
 }
 
+/// Starts the named service and waits for it to report running.
 pub fn start_service(name: &str) -> Result<(), SysError> {
-    if name != "wg-basic" && name != "wg-basic-netd" {
-        return Err(SysError::invalid("service name"));
-    }
+    owned_service_name(name)?;
     ffi::start_service(name)
 }
 
+/// Stops the named service and waits for it to report stopped.
 pub fn stop_service(name: &str) -> Result<(), SysError> {
-    if name != "wg-basic" && name != "wg-basic-netd" {
-        return Err(SysError::invalid("service name"));
-    }
+    owned_service_name(name)?;
     ffi::stop_service(name)
 }
 
-/// Creates a local user that is not added to Administrators.
-pub fn create_local_user(name: &str, password: &str) -> Result<(), SysError> {
+/// Runs one product role under the SCM, or in the console fallback.
+///
+/// `name` must be one of this product's two service names; a foreign name is
+/// refused before the dispatcher is called.
+pub fn run_service_or_interactive(
+    name: &str,
+    work: impl FnOnce(ServiceControl) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    owned_service_name(name).map_err(|error| error.to_string())?;
+    ffi::run_service_or_interactive(name, work)
+}
+
+/// Creates a local user that is not added to Administrators, or converges an
+/// existing account with the given password and flags.
+///
+/// Returns `true` only when the account was created by this call.
+pub fn create_local_user(name: &str, password: &str) -> Result<bool, SysError> {
     if name != "wg-basic" || password.len() < 16 || password.len() > 64 {
         return Err(SysError::invalid("local user"));
     }
@@ -496,4 +576,18 @@ pub fn delete_local_user(name: &str) -> Result<(), SysError> {
 
 pub fn account_in_administrators(account: &str) -> Result<bool, SysError> {
     ffi::account_in_administrators(account)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreign_service_names_are_refused_before_the_scm_is_called() {
+        let error = run_service_or_interactive("wg-basic-other", |_| Ok(()))
+            .expect_err("a name outside the product's services is refused");
+        assert!(error.contains("service name"), "{error}");
+        let error = service_running("WinNat").expect_err("a foreign service name is refused");
+        assert!(error.to_string().contains("service name"), "{error}");
+    }
 }

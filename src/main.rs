@@ -348,6 +348,7 @@ fn run_darwin(command: Option<Command>) -> Result<(), String> {
             canonical_origin,
             allow_non_loopback,
             metrics,
+            ServeShutdown::Signals,
         ),
         Some(Command::Reconcile { state, socket }) => {
             let runtime = wg_basic::management::ManagementRuntime::open(&state, &socket)
@@ -579,7 +580,8 @@ fn darwin_system_install(
 /// Darwin `system status`: the owned layout and the launchd registration.
 #[cfg(target_os = "macos")]
 fn darwin_system_status() -> Result<(), String> {
-    let status = wg_basic::launchd_install::status(std::path::Path::new("/"));
+    let status = wg_basic::launchd_install::status(std::path::Path::new("/"))
+        .map_err(|error| error.to_string())?;
     println!(
         "layout_verified={} netd_registered={} serve_registered={} version={} target={}",
         status.layout.layout_verified,
@@ -721,7 +723,7 @@ fn run_darwin_doctor(
     if let Some(bind) = http_bind {
         use wg_basic::http::ServeConfig;
         let valid = match (canonical_origin.as_deref(), allow_non_loopback) {
-            (Some(origin), false) if origin.starts_with("https://") => {
+            (Some(origin), false) => {
                 ServeConfig::behind_https_proxy(state.clone(), socket.clone(), &bind, origin)
                     .is_ok()
             }
@@ -771,12 +773,7 @@ fn run_darwin_doctor(
     } else {
         print!("{}", report.render_human());
     }
-    let exit_code = if allow_warnings && report.overall == wg_basic::doctor::DoctorDisposition::Warn
-    {
-        0
-    } else {
-        report.exit_code()
-    };
+    let exit_code = report.exit_code_allowing_warnings(allow_warnings);
     std::process::exit(exit_code);
 }
 
@@ -807,6 +804,7 @@ fn run_linux(command: Option<Command>) -> Result<(), String> {
             canonical_origin,
             allow_non_loopback,
             metrics,
+            ServeShutdown::Signals,
         ),
         Some(Command::Reconcile { state, socket }) => {
             let runtime = wg_basic::management::ManagementRuntime::open(&state, &socket)
@@ -973,15 +971,13 @@ fn run_linux(command: Option<Command>) -> Result<(), String> {
             if let Some(bind) = http_bind {
                 use wg_basic::http::ServeConfig;
                 let valid = match (canonical_origin.as_deref(), allow_non_loopback) {
-                    (Some(origin), false) if origin.starts_with("https://") => {
-                        ServeConfig::behind_https_proxy(
-                            state.clone(),
-                            socket.clone(),
-                            &bind,
-                            origin,
-                        )
-                        .is_ok()
-                    }
+                    (Some(origin), false) => ServeConfig::behind_https_proxy(
+                        state.clone(),
+                        socket.clone(),
+                        &bind,
+                        origin,
+                    )
+                    .is_ok(),
                     (Some(origin), true) => ServeConfig::acknowledged_off_host(
                         state.clone(),
                         socket.clone(),
@@ -1031,12 +1027,7 @@ fn run_linux(command: Option<Command>) -> Result<(), String> {
             } else {
                 print!("{}", report.render_human());
             }
-            let exit_code =
-                if allow_warnings && report.overall == wg_basic::doctor::DoctorDisposition::Warn {
-                    0
-                } else {
-                    report.exit_code()
-                };
+            let exit_code = report.exit_code_allowing_warnings(allow_warnings);
             std::process::exit(exit_code);
         }
         Some(Command::Netd {
@@ -1306,13 +1297,13 @@ fn append_network_plan_checks(
     use wg_basic::doctor::{DoctorCheck, DoctorCheckId as Id, DoctorDisposition as D};
     use wg_basic::protocol::{RequestOperation, ResponseBody};
 
-    let intent = match wg_basic::management::project_diagnostic_intent(
+    let intents = match wg_basic::management::project_diagnostic_intents(
         snapshot.metadata.installation_id,
         snapshot.desired.generation,
         &snapshot.desired.state,
         &snapshot.product,
     ) {
-        Ok(intent) => intent,
+        Ok(intents) => intents,
         Err(_) => {
             checks.push(DoctorCheck::new(
                 Id::NetworkOwnership,
@@ -1324,7 +1315,7 @@ fn append_network_plan_checks(
             return;
         }
     };
-    let Some(intent) = intent else {
+    if intents.is_empty() {
         for (id, name) in [
             (Id::NetworkOwnership, "network ownership"),
             (Id::Rtnetlink, "RTNETLINK"),
@@ -1342,46 +1333,49 @@ fn append_network_plan_checks(
         return;
     };
 
-    let interface = intent.desired_interface.interface.clone();
-    let intended_port = intent
-        .desired_interface
-        .wireguard
-        .as_ref()
-        .map(|wireguard| wireguard.listen_port);
-    match wg_basic::protocol::request(
-        socket,
-        RequestOperation::PlanInstallationNetworkIntent { intent },
-        3,
-    ) {
-        Ok(ResponseBody::InstallationNetworkPlanned(plan)) => {
-            append_plan_outcome(checks, &plan);
-            #[cfg(target_os = "macos")]
-            append_routed_lan_check(checks, &plan);
-            #[cfg(target_os = "macos")]
-            append_gateway_check(checks, &plan);
-            checks.push(DoctorCheck::new(
-                Id::Rtnetlink,
-                D::Pass,
-                "bounded RTNETLINK observation completed through the aggregate plan",
-                "plan-only request observed managed link/address/route state",
-                "none",
-            ));
-            checks.push(DoctorCheck::new(
-                Id::Nftables,
-                D::Pass,
-                "read-only nftables plan completed",
-                "the aggregate planner completed its table observation without applying",
-                "none",
-            ));
-        }
-        Err(error) => {
-            let protocol_error = error
-                .get_ref()
-                .and_then(|source| source.downcast_ref::<wg_basic::protocol::ProtocolError>())
-                .copied();
-            let conflict = protocol_error == Some(wg_basic::protocol::ProtocolError::Conflict);
-            let invalid = protocol_error == Some(wg_basic::protocol::ProtocolError::InvalidInput);
-            checks.push(DoctorCheck::new(
+    for (index, intent) in intents.into_iter().enumerate() {
+        let request_base = 3 + (index as u64) * 2;
+        let interface = intent.desired_interface.interface.clone();
+        let intended_port = intent
+            .desired_interface
+            .wireguard
+            .as_ref()
+            .map(|wireguard| wireguard.listen_port);
+        match wg_basic::protocol::request(
+            socket,
+            RequestOperation::PlanInstallationNetworkIntent { intent },
+            request_base,
+        ) {
+            Ok(ResponseBody::InstallationNetworkPlanned(plan)) => {
+                append_plan_outcome(checks, &plan);
+                #[cfg(target_os = "macos")]
+                append_routed_lan_check(checks, &plan);
+                #[cfg(target_os = "macos")]
+                append_gateway_check(checks, &plan);
+                checks.push(DoctorCheck::new(
+                    Id::Rtnetlink,
+                    D::Pass,
+                    "bounded RTNETLINK observation completed through the aggregate plan",
+                    "plan-only request observed managed link/address/route state",
+                    "none",
+                ));
+                checks.push(DoctorCheck::new(
+                    Id::Nftables,
+                    D::Pass,
+                    "read-only nftables plan completed",
+                    "the aggregate planner completed its table observation without applying",
+                    "none",
+                ));
+            }
+            Err(error) => {
+                let protocol_error = error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<wg_basic::protocol::ProtocolError>())
+                    .copied();
+                let conflict = protocol_error == Some(wg_basic::protocol::ProtocolError::Conflict);
+                let invalid =
+                    protocol_error == Some(wg_basic::protocol::ProtocolError::InvalidInput);
+                checks.push(DoctorCheck::new(
                 Id::NetworkOwnership,
                 if conflict || invalid { D::Fail } else { D::Unknown },
                 if conflict {
@@ -1406,51 +1400,52 @@ fn append_network_plan_checks(
                     "check netd availability and permissions, then rerun doctor"
                 },
             ));
-            for id in [Id::Rtnetlink, Id::Nftables] {
-                checks.push(DoctorCheck::new(
-                    id,
-                    D::Unknown,
-                    "read-only backend probe did not complete",
-                    "aggregate plan request returned no successful plan",
-                    "resolve the network plan issue and rerun doctor",
-                ));
+                for id in [Id::Rtnetlink, Id::Nftables] {
+                    checks.push(DoctorCheck::new(
+                        id,
+                        D::Unknown,
+                        "read-only backend probe did not complete",
+                        "aggregate plan request returned no successful plan",
+                        "resolve the network plan issue and rerun doctor",
+                    ));
+                }
             }
-        }
-        _ => checks.push(DoctorCheck::new(
-            Id::NetworkOwnership,
-            D::Unknown,
-            "netd returned an unexpected plan response",
-            "response did not match the requested aggregate plan operation",
-            "check protocol compatibility and rerun doctor",
-        )),
-    }
-    match wg_basic::protocol::request(
-        socket,
-        RequestOperation::ObserveWireGuardDevice { interface },
-        4,
-    ) {
-        Ok(ResponseBody::WireGuardDevice(device)) => {
-            checks.push(DoctorCheck::new(
-                Id::WireGuard,
-                D::Pass,
-                "WireGuard Generic Netlink observation succeeded",
-                format!(
-                    "managed interface observed; listen port {:?}",
-                    device.listen_port
-                ),
-                "none",
-            ));
-            append_listen_port_check(checks, intended_port, device.listen_port);
-        }
-        _ => {
-            checks.push(DoctorCheck::new(
-                Id::WireGuard,
+            _ => checks.push(DoctorCheck::new(
+                Id::NetworkOwnership,
                 D::Unknown,
-                "WireGuard device observation is unavailable",
-                "the interface is absent or the Generic Netlink probe did not complete",
-                "check netd and kernel WireGuard support; ownership planning remains read-only",
-            ));
-            append_listen_port_check(checks, intended_port, None);
+                "netd returned an unexpected plan response",
+                "response did not match the requested aggregate plan operation",
+                "check protocol compatibility and rerun doctor",
+            )),
+        }
+        match wg_basic::protocol::request(
+            socket,
+            RequestOperation::ObserveWireGuardDevice { interface },
+            request_base + 1,
+        ) {
+            Ok(ResponseBody::WireGuardDevice(device)) => {
+                checks.push(DoctorCheck::new(
+                    Id::WireGuard,
+                    D::Pass,
+                    "WireGuard Generic Netlink observation succeeded",
+                    format!(
+                        "managed interface observed; listen port {:?}",
+                        device.listen_port
+                    ),
+                    "none",
+                ));
+                append_listen_port_check(checks, intended_port, device.listen_port);
+            }
+            _ => {
+                checks.push(DoctorCheck::new(
+                    Id::WireGuard,
+                    D::Unknown,
+                    "WireGuard device observation is unavailable",
+                    "the interface is absent or the Generic Netlink probe did not complete",
+                    "check netd and kernel WireGuard support; ownership planning remains read-only",
+                ));
+                append_listen_port_check(checks, intended_port, None);
+            }
         }
     }
 }
@@ -1973,13 +1968,19 @@ fn run_windows(command: Option<Command>) -> Result<(), String> {
             canonical_origin,
             allow_non_loopback,
             metrics,
-        }) => serve(
-            state,
-            socket,
-            http_bind,
-            canonical_origin,
-            allow_non_loopback,
-            metrics,
+        }) => wg_basic_win32_sys::run_service_or_interactive(
+            wg_basic::platform::windows::SERVE_SERVICE,
+            move |control| {
+                serve(
+                    state,
+                    socket,
+                    http_bind,
+                    canonical_origin,
+                    allow_non_loopback,
+                    metrics,
+                    ServeShutdown::Service(control),
+                )
+            },
         ),
         Some(Command::Reconcile { state, socket }) => {
             let runtime = wg_basic::management::ManagementRuntime::open(&state, &socket)
@@ -2015,22 +2016,26 @@ fn run_windows(command: Option<Command>) -> Result<(), String> {
                 })?;
                 let status = wg_basic::windows_install::install(&candidate, &dll)?;
                 println!(
-                    "sku_ok={} serve_registered={} netd_registered={} serve_is_administrator={}",
+                    "sku_ok={} serve_registered={} netd_registered={} serve_is_administrator={} receipt_valid={} receipt_version={}",
                     status.sku_ok,
                     status.serve_registered,
                     status.netd_registered,
-                    status.serve_is_administrator
+                    status.serve_is_administrator,
+                    status.receipt_valid,
+                    status.receipt_version.as_deref().unwrap_or("none")
                 );
                 Ok(())
             }
             SystemCommand::Status => {
                 let status = wg_basic::windows_install::status()?;
                 println!(
-                    "sku_ok={} serve_registered={} netd_registered={} serve_is_administrator={}",
+                    "sku_ok={} serve_registered={} netd_registered={} serve_is_administrator={} receipt_valid={} receipt_version={}",
                     status.sku_ok,
                     status.serve_registered,
                     status.netd_registered,
-                    status.serve_is_administrator
+                    status.serve_is_administrator,
+                    status.receipt_valid,
+                    status.receipt_version.as_deref().unwrap_or("none")
                 );
                 Ok(())
             }
@@ -2055,22 +2060,27 @@ fn run_windows(command: Option<Command>) -> Result<(), String> {
             socket,
             json,
             allow_warnings,
-            http_bind: _,
-            canonical_origin: _,
-            allow_non_loopback: _,
+            http_bind,
+            canonical_origin,
+            allow_non_loopback,
         }) => {
             use wg_basic::protocol::{request, RequestOperation, ResponseBody};
             let (mut checks, state_snapshot) = doctor_state_checks(&state);
             match request(&socket, RequestOperation::InspectCapabilities, 2) {
                 Ok(ResponseBody::Capabilities(snapshot)) => {
+                    let netd_ready = snapshot.runtime_directory_safe;
                     checks.push(wg_basic::doctor::DoctorCheck::new(
                         wg_basic::doctor::DoctorCheckId::Netd,
-                        if snapshot.runtime_directory_safe {
+                        if netd_ready {
                             wg_basic::doctor::DoctorDisposition::Pass
                         } else {
-                            wg_basic::doctor::DoctorDisposition::Warn
+                            wg_basic::doctor::DoctorDisposition::Fail
                         },
-                        "netd answered a capability request",
+                        if netd_ready {
+                            "netd answered and its runtime-directory check passed"
+                        } else {
+                            "netd answered but its runtime-directory check failed"
+                        },
                         format!(
                             "runtime directory {}; wireguard {:?}; kernel {}",
                             if snapshot.runtime_directory_safe {
@@ -2081,7 +2091,11 @@ fn run_windows(command: Option<Command>) -> Result<(), String> {
                             snapshot.wireguard_control,
                             snapshot.kernel_release.as_deref().unwrap_or("unknown"),
                         ),
-                        "none",
+                        if netd_ready {
+                            "none"
+                        } else {
+                            "review netd runtime-directory ownership and ACL"
+                        },
                     ));
                 }
                 _ => checks.push(wg_basic::doctor::DoctorCheck::new(
@@ -2097,6 +2111,37 @@ fn run_windows(command: Option<Command>) -> Result<(), String> {
                 append_forwarding_check(&mut checks, snapshot);
                 append_ipv6_forwarding_check(&mut checks, snapshot);
             }
+            if let Some(bind) = http_bind {
+                use wg_basic::http::ServeConfig;
+                let valid = match (canonical_origin.as_deref(), allow_non_loopback) {
+                    (Some(origin), false) => {
+                        ServeConfig::behind_https_proxy(state.clone(), socket.clone(), &bind, origin)
+                            .is_ok()
+                    }
+                    (Some(origin), true) => {
+                        ServeConfig::acknowledged_off_host(state.clone(), socket.clone(), &bind, origin)
+                            .is_ok()
+                    }
+                    (None, false) => ServeConfig::new(state.clone(), socket.clone(), &bind).is_ok(),
+                    _ => false,
+                };
+                checks.push(match valid {
+                    true => wg_basic::doctor::DoctorCheck::new(
+                        wg_basic::doctor::DoctorCheckId::HttpPolicy,
+                        wg_basic::doctor::DoctorDisposition::Pass,
+                        "HTTP bind and origin policy are valid",
+                        "same ServeConfig policy as serve",
+                        "none",
+                    ),
+                    false => wg_basic::doctor::DoctorCheck::new(
+                        wg_basic::doctor::DoctorCheckId::HttpPolicy,
+                        wg_basic::doctor::DoctorDisposition::Fail,
+                        "HTTP bind and origin policy are invalid",
+                        "ServeConfig rejected the supplied policy",
+                        "correct the bind/origin and exposure acknowledgement",
+                    ),
+                });
+            }
             let report = wg_basic::doctor::DoctorReport::new(checks);
             if json {
                 println!(
@@ -2107,12 +2152,7 @@ fn run_windows(command: Option<Command>) -> Result<(), String> {
             } else {
                 print!("{}", report.render_human());
             }
-            let exit_code =
-                if allow_warnings && report.overall == wg_basic::doctor::DoctorDisposition::Warn {
-                    0
-                } else {
-                    report.exit_code()
-                };
+            let exit_code = report.exit_code_allowing_warnings(allow_warnings);
             std::process::exit(exit_code);
         }
         Some(Command::Netd {
@@ -2132,39 +2172,50 @@ fn run_windows_netd(
     allowed_uids: Vec<u32>,
     allowed_users: Vec<String>,
 ) -> Result<(), String> {
-    use std::sync::{atomic::AtomicBool, Arc};
-    if !allowed_uids.is_empty() {
-        return Err("--allow-uid is rejected on Windows; pass --allow-user".into());
-    }
-    let account = match allowed_users.as_slice() {
-        [only] => only.as_str(),
-        _ => {
-            return Err("netd requires exactly one --allow-user, the serve account".into());
-        }
-    };
-    let policy = wg_basic::protocol::AuthorizationPolicy::for_account(account)
-        .map_err(|error| error.to_string())?;
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let signal_shutdown = shutdown.clone();
-    ctrlc::set_handler(move || {
-        signal_shutdown.store(true, std::sync::atomic::Ordering::Release);
-    })
-    .map_err(|_| "could not install graceful shutdown handler".to_owned())?;
-    let server = wg_basic::protocol::SocketServer::bind(&socket, policy)
-        .map_err(|error| error.to_string())?;
-    wg_basic::operational::emit(
-        "netd.started",
-        wg_basic::operational::Severity::Info,
-        "netd",
-        "startup",
-        "ready",
-        None,
-        None,
-        Some("pipe_listener"),
-    );
-    server
-        .run_until_shutdown(&shutdown)
-        .map_err(|_| "netd listener stopped after a runtime error".to_owned())
+    wg_basic_win32_sys::run_service_or_interactive(
+        wg_basic::platform::windows::NETD_SERVICE,
+        move |control| {
+            use std::sync::atomic::Ordering;
+            use std::sync::Arc;
+            if !allowed_uids.is_empty() {
+                return Err("--allow-uid is rejected on Windows; pass --allow-user".into());
+            }
+            let account = match allowed_users.as_slice() {
+                [only] => only.as_str(),
+                _ => {
+                    return Err("netd requires exactly one --allow-user, the serve account".into());
+                }
+            };
+            let policy = wg_basic::protocol::AuthorizationPolicy::for_account(account)
+                .map_err(|error| error.to_string())?;
+            let shutdown = control.stop_flag();
+            if !control.is_service() {
+                let signal_shutdown = Arc::clone(&shutdown);
+                ctrlc::set_handler(move || {
+                    signal_shutdown.store(true, Ordering::Release);
+                })
+                .map_err(|_| "could not install graceful shutdown handler".to_owned())?;
+            }
+            let server = wg_basic::protocol::SocketServer::bind(&socket, policy)
+                .map_err(|error| error.to_string())?;
+            // A service reports ready only after the pipe is bound, so an SCM
+            // start that returns has a listener behind it.
+            control.mark_running();
+            wg_basic::operational::emit(
+                "netd.started",
+                wg_basic::operational::Severity::Info,
+                "netd",
+                "startup",
+                "ready",
+                None,
+                None,
+                Some("pipe_listener"),
+            );
+            server
+                .run_until_shutdown(&shutdown)
+                .map_err(|_| "netd listener stopped after a runtime error".to_owned())
+        },
+    )
 }
 
 /// Reads a password from standard input, trimming exactly one trailing newline.
@@ -2193,11 +2244,38 @@ fn read_password_from_stdin() -> Result<String, String> {
         .map_err(|_| "the password on standard input is not valid UTF-8".to_owned())
 }
 
+/// How `serve` learns that it should stop.
+///
+/// Unix roles install the console signal handler. A Windows role runs under
+/// the Service Control Manager (or its interactive fallback), whose stop flag
+/// the SCM control handler sets.
+#[cfg(not(target_os = "windows"))]
+enum ServeShutdown {
+    Signals,
+}
+
+#[cfg(target_os = "windows")]
+enum ServeShutdown {
+    Service(wg_basic_win32_sys::ServiceControl),
+}
+
+/// Installs the process's console-signal shutdown handler.
+///
+/// The architecture guard counts handler installations in this file: the
+/// portable serve role and the two privileged netd roles. A Windows service is
+/// stopped by the SCM instead, so only its interactive fallback and the Unix
+/// roles install this handler.
+fn install_shutdown_handler(on_signal: impl Fn() + Send + 'static) -> Result<(), String> {
+    ctrlc::set_handler(on_signal)
+        .map_err(|_| "could not install graceful shutdown handler".to_owned())
+}
+
 /// Runs the unprivileged management service role.
 ///
-/// The signal is delivered by a one-shot rather than an `AtomicBool` so the
-/// ordering — stop accepting, drain, stop the worker, release the store — lives
-/// in one place instead of being re-implemented here.
+/// The Unix signal is delivered by a one-shot rather than an `AtomicBool` so
+/// the ordering — stop accepting, drain, stop the worker, release the store —
+/// lives in one place instead of being re-implemented here. A Windows service
+/// polls the SCM stop flag instead; the lifecycle ordering is the same.
 ///
 /// Portable: the same loopback management surface runs on Darwin;
 /// startup reconciliation reports backend-unavailable degradation instead of
@@ -2209,6 +2287,7 @@ fn serve(
     canonical_origin: Option<String>,
     allow_non_loopback: bool,
     metrics: bool,
+    shutdown: ServeShutdown,
 ) -> Result<(), String> {
     use wg_basic::http::ServeConfig;
 
@@ -2223,20 +2302,22 @@ fn serve(
     //   * neither → the default loopback deployment, which is the only shape
     //     that is correct without anyone having to decide anything.
     let config = match (canonical_origin.as_deref(), allow_non_loopback) {
-        (Some(origin), false) if origin.starts_with("https://") => {
+        (Some(origin), false) => {
+            let parsed = wg_basic::http::CanonicalOrigin::parse(origin)
+                .map_err(|error| error.to_string())?;
+            if !parsed.scheme.is_secure() {
+                return Err(format!(
+                    "`{origin}` is not an https origin, and the listener is loopback. Either drop \
+                     --canonical-origin to use the loopback origin, or pass \
+                     --allow-non-loopback to say the bind is routable."
+                ));
+            }
             ServeConfig::behind_https_proxy(state, socket, &http_bind, origin)
                 .map_err(|error| error.to_string())?
         }
         (Some(origin), true) => {
             ServeConfig::acknowledged_off_host(state, socket, &http_bind, origin)
                 .map_err(|error| error.to_string())?
-        }
-        (Some(origin), false) => {
-            return Err(format!(
-                "`{origin}` is not an https origin, and the listener is loopback. Either drop \
-                 --canonical-origin to use the loopback origin, or pass \
-                 --allow-non-loopback to say the bind is routable."
-            ));
         }
         (None, true) => {
             return Err(
@@ -2252,22 +2333,54 @@ fn serve(
     .with_metrics_enabled(metrics);
     let _lease = wg_basic::state::ServiceLease::acquire(&config.state_path)
         .map_err(|error| error.to_string())?;
-    let (signal, wait) = tokio::sync::oneshot::channel::<()>();
-    // The handler may fire more than once, so the sender lives behind a mutex:
-    // the first Ctrl-C consumes it, and later ones find nothing to do.
-    let signal = std::sync::Mutex::new(Some(signal));
-    ctrlc::set_handler(move || {
-        if let Ok(mut slot) = signal.lock() {
-            if let Some(sender) = slot.take() {
-                let _ = sender.send(());
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = shutdown;
+        let (signal, wait) = tokio::sync::oneshot::channel::<()>();
+        // The handler may fire more than once, so the sender lives behind a
+        // mutex: the first Ctrl-C consumes it, and later ones find nothing to
+        // do.
+        let signal = std::sync::Mutex::new(Some(signal));
+        install_shutdown_handler(move || {
+            if let Ok(mut slot) = signal.lock() {
+                if let Some(sender) = slot.take() {
+                    let _ = sender.send(());
+                }
             }
+        })?;
+        wg_basic::http::run_blocking_publishing(
+            config,
+            async move {
+                wait.await.ok();
+            },
+            |_| {},
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let ServeShutdown::Service(control) = shutdown;
+        if !control.is_service() {
+            // A console Ctrl-C is not an SCM stop request, so the interactive
+            // fallback still hears it through the signal handler.
+            let stop = control.stop_flag();
+            install_shutdown_handler(move || {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+            })?;
         }
-    })
-    .map_err(|_| "could not install graceful shutdown handler".to_owned())?;
-    wg_basic::http::run_blocking(config, async {
-        wait.await.ok();
-    })
-    .map_err(|error| error.to_string())?;
+        let stop = control.stop_flag();
+        let ready = control.clone();
+        wg_basic::http::run_blocking_publishing(
+            config,
+            async move {
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            },
+            move |_report| ready.mark_running(),
+        )
+        .map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 
@@ -2518,7 +2631,7 @@ fn purge_state(
     dry_run: bool,
 ) -> Result<(), String> {
     use wg_basic::{
-        management::project_diagnostic_intent,
+        management::project_diagnostic_intents,
         protocol::{request, RequestOperation, ResponseBody},
         state::{inspect_readonly, MaintenanceLease, ServiceLease},
     };
@@ -2529,19 +2642,17 @@ fn purge_state(
         return Err("installation ID confirmation does not match this state".to_owned());
     }
     let mut unmet = Vec::new();
-    match snapshot.desired.state.interfaces.first() {
-        Some(interface)
-            if snapshot
-                .product
-                .network_operational_enabled
-                .get(&interface.id)
-                .copied()
-                .unwrap_or(true) =>
-        {
-            unmet.push("network must be disabled")
-        }
-        Some(_) => {}
-        None => unmet.push("a configured server is required"),
+    if snapshot.desired.state.interfaces.is_empty() {
+        unmet.push("a configured server is required");
+    } else if snapshot.desired.state.interfaces.iter().any(|interface| {
+        snapshot
+            .product
+            .network_operational_enabled
+            .get(&interface.id)
+            .copied()
+            .unwrap_or(true)
+    }) {
+        unmet.push("network must be disabled");
     }
     if snapshot.convergence.last_converged_generation != Some(snapshot.desired.generation) {
         unmet.push("the current desired generation must be recorded as converged");
@@ -2553,39 +2664,43 @@ fn purge_state(
         }
         return Err(unmet.join("; "));
     }
-    let intent = project_diagnostic_intent(
+    let intents = project_diagnostic_intents(
         snapshot.metadata.installation_id,
         snapshot.desired.generation,
         &snapshot.desired.state,
         &snapshot.product,
     )
-    .map_err(|_| "disabled desired state could not be projected".to_owned())?
-    .ok_or_else(|| "disabled network intent is unavailable".to_owned())?;
-    let planned = request(
-        &socket,
-        RequestOperation::PlanInstallationNetworkIntent { intent },
-        19,
-    );
-    let plan = match planned {
-        Ok(ResponseBody::InstallationNetworkPlanned(plan)) => plan,
-        Ok(_) | Err(_) => {
-            let unmet = ["netd did not prove owned network resources are absent"];
+    .map_err(|_| "disabled desired state could not be projected".to_owned())?;
+    if intents.is_empty() {
+        return Err("disabled network intent is unavailable".to_owned());
+    }
+    for (index, intent) in intents.into_iter().enumerate() {
+        let planned = request(
+            &socket,
+            RequestOperation::PlanInstallationNetworkIntent { intent },
+            19 + index as u64,
+        );
+        let plan = match planned {
+            Ok(ResponseBody::InstallationNetworkPlanned(plan)) => plan,
+            Ok(_) | Err(_) => {
+                let unmet = ["netd did not prove owned network resources are absent"];
+                if dry_run {
+                    let paths = purge_paths(&state, snapshot.schema_version)?;
+                    print_purge_report(&state, snapshot.metadata.installation_id, &paths, &unmet);
+                }
+                return Err(unmet[0].to_owned());
+            }
+        };
+        if !plan.interface_plan.actions.is_empty() || !plan.firewall_plan.actions.is_empty() {
+            let unmet = ["the fresh netd plan still contains owned network changes"];
             if dry_run {
                 let paths = purge_paths(&state, snapshot.schema_version)?;
                 print_purge_report(&state, snapshot.metadata.installation_id, &paths, &unmet);
             }
-            return Err(unmet[0].to_owned());
+            return Err(
+                "netd plan still contains owned network changes; reconcile and retry".to_owned(),
+            );
         }
-    };
-    if !plan.interface_plan.actions.is_empty() || !plan.firewall_plan.actions.is_empty() {
-        let unmet = ["the fresh netd plan still contains owned network changes"];
-        if dry_run {
-            let paths = purge_paths(&state, snapshot.schema_version)?;
-            print_purge_report(&state, snapshot.metadata.installation_id, &paths, &unmet);
-        }
-        return Err(
-            "netd plan still contains owned network changes; reconcile and retry".to_owned(),
-        );
     }
     let paths = purge_paths(&state, snapshot.schema_version)?;
     print_purge_report(&state, snapshot.metadata.installation_id, &paths, &[]);
@@ -2705,27 +2820,47 @@ fn run_network_action(action: NetworkCommand) -> Result<(), String> {
         NetworkCommand::Status { state } => {
             let snapshot =
                 wg_basic::state::inspect_readonly(&state).map_err(|error| error.to_string())?;
-            let Some(interface) = snapshot.desired.state.interfaces.first() else {
+            if snapshot.desired.state.interfaces.is_empty() {
                 println!("no managed server is configured");
                 return Ok(());
+            }
+            let enabled_states: Vec<bool> = snapshot
+                .desired
+                .state
+                .interfaces
+                .iter()
+                .map(|interface| {
+                    snapshot
+                        .product
+                        .network_operational_enabled
+                        .get(&interface.id)
+                        .copied()
+                        .unwrap_or(true)
+                })
+                .collect();
+            let network = if enabled_states.iter().all(|enabled| *enabled) {
+                "enabled"
+            } else if enabled_states.iter().all(|enabled| !*enabled) {
+                "disabled"
+            } else {
+                "mixed"
             };
-            let enabled = snapshot
-                .product
-                .network_operational_enabled
-                .get(&interface.id)
-                .copied()
-                .unwrap_or(true);
             let lease = match ServiceLease::is_held(&state) {
                 Ok(true) => "active",
                 Ok(false) => "free",
                 Err(_) => "unknown",
             };
+            let names = snapshot
+                .desired
+                .state
+                .interfaces
+                .iter()
+                .map(|interface| interface.name.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
             println!("installation id:    {}", snapshot.metadata.installation_id);
             println!("desired generation: {}", snapshot.desired.generation);
-            println!(
-                "network:            {}",
-                if enabled { "enabled" } else { "disabled" }
-            );
+            println!("network:            {network}");
             println!(
                 "last converged:     {}",
                 snapshot
@@ -2734,7 +2869,7 @@ fn run_network_action(action: NetworkCommand) -> Result<(), String> {
                     .map_or_else(|| "none".to_owned(), |value| value.to_string())
             );
             println!("serve lease:        {lease}");
-            println!("server interface:   {}", interface.name);
+            println!("server interface:   {names}");
             println!("configured clients: {}", snapshot.product.clients.len());
             Ok(())
         }
@@ -2758,18 +2893,19 @@ fn set_network_enabled(state: PathBuf, socket: PathBuf, enabled: bool) -> Result
         .map_err(|error| error.to_string())?;
     let desired = store.load().map_err(|error| error.to_string())?;
     let product = store.load_product().map_err(|error| error.to_string())?;
-    let interface = desired
-        .state
-        .interfaces
-        .first()
-        .ok_or_else(|| "no managed server is configured".to_owned())?;
-    let was_enabled = product
-        .state
-        .network_operational_enabled
-        .get(&interface.id)
-        .copied()
-        .unwrap_or(true);
-    if was_enabled == enabled {
+    if desired.state.interfaces.is_empty() {
+        return Err("no managed server is configured".to_owned());
+    }
+    let was_enabled = desired.state.interfaces.iter().all(|interface| {
+        product
+            .state
+            .network_operational_enabled
+            .get(&interface.id)
+            .copied()
+            .unwrap_or(true)
+            == enabled
+    });
+    if was_enabled {
         println!(
             "network is already {}; no mutation was committed",
             if enabled { "enabled" } else { "disabled" }

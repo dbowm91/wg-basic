@@ -73,7 +73,7 @@ pub use auth::{
 pub use coordinator::{CoordinatorAction, ReconcileCoordinator};
 pub use error::{FailureClass, ManagementError, ProjectionFailure};
 pub use health::{BackendProbe, ConvergenceState, ManagementHealth};
-pub use runtime::project_diagnostic_intent;
+pub use runtime::{project_diagnostic_intent, project_diagnostic_intents};
 pub use runtime::{
     ForwardingObservation, ManagementRuntime, NetworkPrerequisites, OperatorAttachmentView,
     PrerequisiteRefusal, ReconcileOutcome,

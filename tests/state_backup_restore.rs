@@ -560,6 +560,45 @@ fn a_file_that_is_not_sqlite_is_refused() {
 }
 
 #[test]
+fn a_restore_refuses_a_backup_with_invalid_product_state() {
+    let temp = TempDir::new();
+    let (store, destination) = seed_and_backup(&temp, 2);
+    drop(store);
+
+    let connection = rusqlite_open(&destination);
+    let client_id: String = connection
+        .query_row("SELECT id FROM clients LIMIT 1", [], |row| row.get(0))
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO client_product_settings
+                 (client_id, label, enabled, client_keepalive_seconds, created_at, updated_at)
+             VALUES (?1, 'bad-dns', 1, NULL, 1, 1)",
+            rusqlite::params![client_id],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO client_dns_servers (client_id, position, address)
+             VALUES (?1, 0, '0.0.0.0')",
+            rusqlite::params![client_id],
+        )
+        .unwrap();
+    drop(connection);
+
+    let target = TempDir::new();
+    let error = restore(&destination, target.db()).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StateError::Corrupt("client DNS list contains an unusable address")
+        ),
+        "restore must validate product state before promotion: {error:?}"
+    );
+    assert!(!target.db().exists(), "a refused restore leaves no target");
+}
+
+#[test]
 fn a_truncated_database_is_refused_by_the_integrity_check() {
     let temp = TempDir::new();
     let (store, destination) = seed_and_backup(&temp, 2);

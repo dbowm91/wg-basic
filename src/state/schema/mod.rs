@@ -89,7 +89,14 @@ pub fn open_connection(
         starting_version,
         supported_version(),
     )?;
-    migrations::run_migrations(&mut connection)?;
+    // A fresh database (including a zero-byte file left by an interrupted
+    // initialization) gets its singleton rows in the same transaction as the
+    // migrations. A database already at a schema version is never re-seeded;
+    // missing singletons there are corruption and fail closed below.
+    let installation_id = crate::domain::InstallationId::new();
+    let seed = (starting_version == 0)
+        .then_some((&installation_id, crate::domain::INITIAL_DESIRED_GENERATION));
+    migrations::run_migrations(&mut connection, seed)?;
     Ok(connection)
 }
 
@@ -431,6 +438,39 @@ mod tests {
                 .unwrap();
             assert_eq!(exists, 1, "the schema at head must create {table}");
         }
+    }
+
+    #[test]
+    fn an_empty_database_file_is_initialized_atomically_on_reopen() {
+        let temp = TempDir::new();
+        fs::write(temp.db(), b"").unwrap();
+        let connection = open_inspection(&temp.db()).unwrap();
+        assert_eq!(
+            user_version_of(&connection),
+            migrations::supported_version()
+        );
+        for table in ["installation", "convergence_state"] {
+            let rows: i64 = connection
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                rows, 1,
+                "the empty file must be seeded with one {table} row"
+            );
+        }
+        drop(connection);
+
+        let store = StateStore::open(temp.db()).unwrap();
+        assert_eq!(
+            store.schema_version().unwrap(),
+            migrations::supported_version()
+        );
+        assert_eq!(
+            store.installation_metadata().unwrap().desired_generation,
+            DesiredGeneration::new(1).unwrap()
+        );
     }
 
     #[test]

@@ -4,15 +4,12 @@
 //! version and the request id, so a stale or mismatched reply is refused rather
 //! than accepted. Protocol errors are projected onto typed `io` errors.
 
-use super::framing::{read_frame, write_frame};
+use super::framing::{read_frame, write_frame, CLIENT_IO_TIMEOUT};
 use super::wire::{
     ProtocolError, RequestEnvelope, RequestOperation, ResponseBody, ResponseEnvelope,
     PROTOCOL_VERSION,
 };
-use std::{io, os::unix::net::UnixStream, path::Path, time::Duration};
-
-/// Per-connection read and write bound.
-const IO_TIMEOUT: Duration = Duration::from_secs(2);
+use std::{io, os::unix::net::UnixStream, path::Path};
 
 pub fn request(
     path: impl AsRef<Path>,
@@ -20,8 +17,8 @@ pub fn request(
     request_id: u64,
 ) -> io::Result<ResponseBody> {
     let mut stream = UnixStream::connect(path)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
     let request = RequestEnvelope {
         protocol_version: PROTOCOL_VERSION,
         request_id,

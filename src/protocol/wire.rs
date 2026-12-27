@@ -326,4 +326,112 @@ mod tests {
         assert!(!raw.contains("nft -f"));
         assert!(!raw.contains("sysctl_path"));
     }
+
+    #[test]
+    fn worst_case_observed_state_fits_the_protocol_frame() {
+        use crate::domain::{NetworkPrefix, PublicKey};
+        use crate::reconcile::{
+            ApplyStatus, ObservedLinkKind, ObservedManagedInterface, ObservedRoute,
+        };
+        use crate::wireguard::ObservedWireGuardPeer;
+        use std::io::Cursor;
+
+        let interface: InterfaceName = "wg0".parse().unwrap();
+        let public_key =
+            PublicKey::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()).unwrap();
+        let addresses = (0..4096)
+            .map(|index| {
+                format!("10.{}.{}.1/32", index / 256, index % 256)
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        let routes = (0..65_536)
+            .map(|index| ObservedRoute {
+                destination: format!("10.{}.{}.0/24", (index / 256) % 256, index % 256)
+                    .parse()
+                    .unwrap(),
+                gateway: None,
+                output_interface: Some(7),
+            })
+            .collect();
+        let allowed_ip: NetworkPrefix = "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff/128"
+            .parse()
+            .unwrap();
+        let peers = (0..4096)
+            .map(|_| ObservedWireGuardPeer {
+                public_key: public_key.clone(),
+                allowed_ips: vec![allowed_ip.clone(); 16],
+                persistent_keepalive_seconds: Some(25),
+                endpoint: Some("198.51.100.8:51820".parse().unwrap()),
+                latest_handshake: Some(std::time::Duration::from_secs(123)),
+                rx_bytes: Some(u64::MAX),
+                tx_bytes: Some(u64::MAX),
+                preshared_key_configured: true,
+            })
+            .collect();
+        let observed = ObservedManagedInterface {
+            interface: interface.clone(),
+            ifindex: Some(7),
+            link_kind: Some(ObservedLinkKind::WireGuard),
+            admin_up: Some(true),
+            link_mtu: Some(1420),
+            addresses,
+            routes,
+            unsupported_route_count: 0,
+            interface_alias: Some("00000000-0000-4000-8000-0000000000a1".to_owned()),
+            duplicate_owner_tag: false,
+            wireguard: Some(ObservedWireGuardDevice {
+                interface: interface.clone(),
+                public_key: Some(public_key),
+                listen_port: Some(51820),
+                peers,
+            }),
+        };
+        let body = InstallationNetworkApplyBody {
+            installation_id: InstallationId::new(),
+            generation: DesiredGeneration::new(1).unwrap(),
+            status: AggregateStatus::Applied,
+            interface: ApplyReceipt {
+                interface: interface.clone(),
+                status: ApplyStatus::Applied,
+                planned_actions: Vec::new(),
+                completed_actions: 0,
+                failed_action: None,
+                failure: None,
+                observed_after: Some(observed),
+            },
+            firewall: FirewallApplyReceipt {
+                wireguard_interface: interface,
+                status: ApplyStatus::NoChange,
+                actions: Vec::new(),
+                forwarding_changed: false,
+                table_changed: false,
+                failure: None,
+                warnings: Vec::new(),
+            },
+            failed_layer: None,
+            observed_after: true,
+        };
+        let response = ResponseEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 1,
+            result: Ok(ResponseBody::InstallationNetworkApplied(body)),
+        };
+        let encoded = serde_json::to_vec(&response).unwrap();
+        assert!(
+            encoded.len() > 64 * 1024,
+            "the fixture must exceed the old 64 KiB frame limit"
+        );
+        assert!(
+            encoded.len() <= crate::protocol::framing::MAX_FRAME_SIZE,
+            "worst-case response {} exceeds frame limit {}",
+            encoded.len(),
+            crate::protocol::framing::MAX_FRAME_SIZE
+        );
+        let mut framed = Vec::new();
+        crate::protocol::framing::write_frame(&mut framed, &encoded).unwrap();
+        let decoded = crate::protocol::framing::read_frame(&mut Cursor::new(framed)).unwrap();
+        assert_eq!(decoded, encoded);
+    }
 }

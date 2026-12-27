@@ -199,8 +199,9 @@ impl SupervisedHelper {
     /// Spawns the pinned helper in the foreground with exactly
     /// `[helper, "utun"]` and `WG_PROCESS_FOREGROUND=1`. No shell, no PATH
     /// lookup, no caller flags, no inherited environment beyond the marker:
-    /// `env_clear` + the single foreground entry. Stdout/stderr are piped
-    /// with bounded drains owned by the caller.
+    /// `env_clear` + the single foreground entry. Stdout and stderr are
+    /// `/dev/null`: nothing drains a child pipe here, and a pipe that fills
+    /// would wedge the helper.
     pub fn spawn(argv: &HelperArgv) -> Result<Self, HelperError> {
         use std::process::{Command, Stdio};
 
@@ -210,8 +211,8 @@ impl SupervisedHelper {
             .env_clear()
             .env(HELPER_FOREGROUND_ENV.0, HELPER_FOREGROUND_ENV.1)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         let mut child = command.spawn().map_err(|_| HelperError::StartupFailed)?;
         let pid = child.id();
         // Fail fast when the helper exits immediately (bad binary, missing

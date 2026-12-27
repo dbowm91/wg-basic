@@ -22,9 +22,9 @@ use wg_basic::{
     },
     management::set_password_at,
     product::{
-        AddressRequest, AllocationContext, AllocationError, ClientCreateCommand,
-        ClientDeleteCommand, ClientLabel, ClientUpdateCommand, ProductError, ProductService,
-        ServerSetupCommand, SetClientEnabledCommand,
+        AddressRequest, AllocationContext, AllocationError, AmneziaServerSetupCommand,
+        ClientCreateCommand, ClientDeleteCommand, ClientLabel, ClientUpdateCommand, ProductError,
+        ProductService, ServerSetupCommand, SetClientEnabledCommand,
     },
     state::{StateError, StateStore},
 };
@@ -249,6 +249,7 @@ fn create(service: &ProductService<'_>, label: &str) -> wg_basic::product::Produ
             interface_id: server.interface_id,
             label: ClientLabel::new(label).unwrap(),
             requested_address: None,
+            requested_ipv6_address: None,
             route_policy: None,
             dns_servers: Vec::new(),
             client_keepalive_seconds: None,
@@ -418,6 +419,7 @@ fn a_stale_expected_generation_is_refused_and_commits_nothing() {
         interface_id: server.interface_id,
         label: ClientLabel::new("stale").unwrap(),
         requested_address: None,
+        requested_ipv6_address: None,
         route_policy: None,
         dns_servers: Vec::new(),
         client_keepalive_seconds: None,
@@ -466,6 +468,7 @@ fn concurrent_same_generation_creates_have_exactly_one_winner() {
                     interface_id,
                     label: ClientLabel::new(label).unwrap(),
                     requested_address: Some(address),
+                    requested_ipv6_address: None,
                     route_policy: None,
                     dns_servers: Vec::new(),
                     client_keepalive_seconds: None,
@@ -570,6 +573,7 @@ fn a_requested_address_is_honoured_and_a_conflict_is_refused() {
             interface_id: server.interface_id,
             label: ClientLabel::new("chosen").unwrap(),
             requested_address: Some(IpAddr::V4(Ipv4Addr::new(10, 8, 0, 50))),
+            requested_ipv6_address: None,
             route_policy: None,
             dns_servers: Vec::new(),
             client_keepalive_seconds: None,
@@ -588,6 +592,7 @@ fn a_requested_address_is_honoured_and_a_conflict_is_refused() {
         interface_id: server.interface_id,
         label: ClientLabel::new("conflict").unwrap(),
         requested_address: Some(IpAddr::V4(Ipv4Addr::new(10, 8, 0, 50))),
+        requested_ipv6_address: None,
         route_policy: None,
         dns_servers: Vec::new(),
         client_keepalive_seconds: None,
@@ -605,6 +610,144 @@ fn a_requested_address_is_honoured_and_a_conflict_is_refused() {
         ),
         "a requested address already in use must be refused before anything commits: {conflict:?}"
     );
+}
+
+#[test]
+fn create_honours_exact_addresses_in_both_families() {
+    let Setup {
+        scratch: _scratch,
+        store,
+        ..
+    } = setup(|command| {
+        command.ipv6_tunnel_prefix = Some(NetworkPrefix::new("2001:db8:42::/64".parse().unwrap()));
+        command.ipv6_forwarding_required = true;
+    });
+    let service = service(&store);
+    let server = service.server().unwrap().unwrap();
+    let generation = service.store().current_generation().unwrap();
+    let (client, _) = service
+        .create_client(ClientCreateCommand {
+            principal_id: admin(&service),
+            expected_generation: generation,
+            interface_id: server.interface_id,
+            label: ClientLabel::new("exact-dual").unwrap(),
+            requested_address: Some(IpAddr::V4(Ipv4Addr::new(10, 8, 0, 40))),
+            requested_ipv6_address: Some("2001:db8:42::40".parse().unwrap()),
+            route_policy: None,
+            dns_servers: Vec::new(),
+            client_keepalive_seconds: None,
+            expires_at: None,
+            preshared_key: None,
+            mtu: None,
+            client_public_key: None,
+        })
+        .unwrap();
+    assert_eq!(client.assigned_address.to_string(), "10.8.0.40/32");
+    assert_eq!(
+        client.assigned_ipv6_address.unwrap().to_string(),
+        "2001:db8:42::40/128"
+    );
+}
+
+#[test]
+fn create_with_an_ipv6_request_but_no_ipv6_pool_is_refused_before_commit() {
+    let Setup {
+        scratch: _scratch,
+        store,
+        ..
+    } = setup(|_| {});
+    let service = service(&store);
+    let server = service.server().unwrap().unwrap();
+    let generation = store.current_generation().unwrap();
+    let before_events = store.audit_events(100).unwrap().len();
+    let refused = service.create_client(ClientCreateCommand {
+        principal_id: admin(&service),
+        expected_generation: generation,
+        interface_id: server.interface_id,
+        label: ClientLabel::new("no-v6-pool").unwrap(),
+        requested_address: None,
+        requested_ipv6_address: Some("2001:db8:42::40".parse().unwrap()),
+        route_policy: None,
+        dns_servers: Vec::new(),
+        client_keepalive_seconds: None,
+        expires_at: None,
+        preshared_key: None,
+        mtu: None,
+        client_public_key: None,
+    });
+    assert!(
+        matches!(
+            refused,
+            Err(ProductError::Allocation(AllocationError::Ipv6NotConfigured))
+        ),
+        "an IPv6 request without a pool must fail before commit: {refused:?}"
+    );
+    assert_eq!(store.current_generation().unwrap(), generation);
+    assert_eq!(store.audit_events(100).unwrap().len(), before_events);
+}
+
+#[test]
+fn create_keeps_legacy_ipv6_primary_and_rejects_an_ambiguous_second_ipv6() {
+    let Setup {
+        scratch: _scratch,
+        store,
+        ..
+    } = setup(|command| {
+        command.ipv6_tunnel_prefix = Some(NetworkPrefix::new("2001:db8:42::/64".parse().unwrap()));
+        command.ipv6_forwarding_required = true;
+    });
+    let service = service(&store);
+    let server = service.server().unwrap().unwrap();
+    let generation = service.store().current_generation().unwrap();
+    let (legacy, _) = service
+        .create_client(ClientCreateCommand {
+            principal_id: admin(&service),
+            expected_generation: generation,
+            interface_id: server.interface_id,
+            label: ClientLabel::new("legacy-v6").unwrap(),
+            requested_address: Some(IpAddr::V6("2001:db8:42::55".parse().unwrap())),
+            requested_ipv6_address: None,
+            route_policy: None,
+            dns_servers: Vec::new(),
+            client_keepalive_seconds: None,
+            expires_at: None,
+            preshared_key: None,
+            mtu: None,
+            client_public_key: None,
+        })
+        .unwrap();
+    assert_eq!(legacy.assigned_address.to_string(), "10.8.0.2/32");
+    assert_eq!(
+        legacy.assigned_ipv6_address.unwrap().to_string(),
+        "2001:db8:42::55/128"
+    );
+
+    let generation = service.store().current_generation().unwrap();
+    let ambiguous = service.create_client(ClientCreateCommand {
+        principal_id: admin(&service),
+        expected_generation: generation,
+        interface_id: server.interface_id,
+        label: ClientLabel::new("ambiguous-v6").unwrap(),
+        requested_address: Some(IpAddr::V6("2001:db8:42::56".parse().unwrap())),
+        requested_ipv6_address: Some("2001:db8:42::57".parse().unwrap()),
+        route_policy: None,
+        dns_servers: Vec::new(),
+        client_keepalive_seconds: None,
+        expires_at: None,
+        preshared_key: None,
+        mtu: None,
+        client_public_key: None,
+    });
+    assert!(
+        matches!(
+            ambiguous,
+            Err(ProductError::State(StateError::Validation(
+                wg_basic::domain::StateValidationError::ClientPrimaryAddressNotIpv4
+            )))
+        ),
+        "an IPv6 primary with a separate IPv6 request must be refused: {ambiguous:?}"
+    );
+    assert_eq!(store.current_generation().unwrap(), generation);
 }
 
 #[test]
@@ -803,6 +946,37 @@ fn invalid_ipv6_client_route_is_rejected_without_advancing_generation() {
         .route_policy
         .prefixes
         .is_empty());
+}
+
+#[test]
+fn an_ipv6_primary_requested_address_is_refused_as_validation_before_mutation() {
+    let Setup { store, .. } = setup(|_| {});
+    let service = service(&store);
+    let client = create(&service, "ipv4-primary");
+    let generation = store.current_generation().unwrap();
+    let before_events = store.audit_events(100).unwrap().len();
+    let result = service.update_client(ClientUpdateCommand {
+        principal_id: admin(&service),
+        expected_generation: generation,
+        client_id: client.client_id,
+        requested_address: Some(IpAddr::V6("fd00::5".parse().unwrap())),
+        ..Default::default()
+    });
+    assert!(
+        matches!(
+            result,
+            Err(ProductError::State(StateError::Validation(
+                wg_basic::domain::StateValidationError::ClientPrimaryAddressNotIpv4
+            )))
+        ),
+        "a primary address must be IPv4, and the refusal is validation rather than corruption"
+    );
+    assert_eq!(store.current_generation().unwrap(), generation);
+    assert_eq!(
+        store.audit_events(100).unwrap().len(),
+        before_events,
+        "a refused address validation must not append audit evidence"
+    );
 }
 
 #[test]
@@ -1091,6 +1265,78 @@ fn whole_network_disable_preserves_configuration_and_enable_restores_same_intent
 }
 
 #[test]
+fn whole_network_disable_and_enable_cover_both_managed_interfaces() {
+    let Setup { store, .. } = setup(|_| {});
+    let service = service(&store);
+    let principal = admin(&service);
+    let generation = store.current_generation().unwrap();
+    let _amnezia = service
+        .setup_amnezia_server(AmneziaServerSetupCommand {
+            principal_id: principal,
+            expected_generation: generation,
+            interface_name: "awg0".parse().unwrap(),
+            tunnel_prefix: NetworkPrefix::new("10.9.0.0/24".parse().unwrap()),
+            listen_port: 51821,
+            advertised_endpoint: wg_basic::product::AdvertisedEndpoint::new(
+                "vpn.example.com",
+                51821,
+            )
+            .unwrap(),
+            amnezia_profile: wg_basic::domain::AmneziaInterfaceProfile::recommended(),
+        })
+        .expect("AmneziaWG setup beside WireGuard");
+
+    let installation = store.installation_metadata().unwrap().installation_id;
+    let generation = store.current_generation().unwrap();
+    let state = store.load().unwrap().state;
+    let product = store.load_product().unwrap().state;
+    assert_eq!(state.interfaces.len(), 2);
+    assert_eq!(
+        state.network_policy.as_ref().unwrap().tunnel_ingress.len(),
+        2
+    );
+    let intents = wg_basic::management::project_diagnostic_intents(
+        installation,
+        generation,
+        &state,
+        &product,
+    )
+    .unwrap();
+    assert_eq!(intents.len(), 2);
+    assert_eq!(intents[1].desired_interface.interface.to_string(), "awg0");
+
+    let disabled_generation = service.set_network_enabled(generation, false).unwrap();
+    let disabled_product = store.load_product().unwrap().state;
+    assert_eq!(disabled_product.network_operational_enabled.len(), 2);
+    assert!(disabled_product
+        .network_operational_enabled
+        .values()
+        .all(|enabled| !*enabled));
+    let disabled_state = store.load().unwrap().state;
+    let disabled_intents = wg_basic::management::project_diagnostic_intents(
+        installation,
+        disabled_generation,
+        &disabled_state,
+        &disabled_product,
+    )
+    .unwrap();
+    assert_eq!(disabled_intents.len(), 2);
+    assert!(disabled_intents.iter().all(|intent| !intent.is_present()));
+
+    let enabled_generation = service
+        .set_network_enabled(disabled_generation, true)
+        .unwrap();
+    assert!(enabled_generation > disabled_generation);
+    assert!(store
+        .load_product()
+        .unwrap()
+        .state
+        .network_operational_enabled
+        .values()
+        .all(|enabled| *enabled));
+}
+
+#[test]
 fn disabling_one_client_leaves_the_others_and_their_addresses_alone() {
     let Setup {
         scratch: _scratch,
@@ -1234,6 +1480,7 @@ fn a_refused_mutation_appends_no_audit_row_and_does_not_advance_the_generation()
         interface_id: server.interface_id,
         label: ClientLabel::new("never").unwrap(),
         requested_address: None,
+        requested_ipv6_address: None,
         route_policy: None,
         dns_servers: Vec::new(),
         client_keepalive_seconds: None,
@@ -1250,6 +1497,57 @@ fn a_refused_mutation_appends_no_audit_row_and_does_not_advance_the_generation()
         "a mutation that never committed must leave no audit row"
     );
     let _ = scratch;
+}
+
+#[test]
+fn mutations_of_a_nonexistent_client_leave_generation_and_audit_untouched() {
+    let Setup {
+        scratch: _scratch,
+        store,
+        principal: _principal,
+        ..
+    } = setup(|_| {});
+    let service = service(&store);
+    let unknown = ClientId::new();
+    let before_generation = store.current_generation().unwrap();
+    let before_events = store.audit_events(100).unwrap().len();
+
+    let disabled = service.set_client_enabled(SetClientEnabledCommand {
+        principal_id: admin(&service),
+        expected_generation: before_generation,
+        client_id: unknown,
+        enabled: wg_basic::product::ClientEnabled::Disabled,
+        expires_at: None,
+    });
+    assert!(
+        matches!(disabled, Err(ProductError::UnknownClient(id)) if id == unknown),
+        "disabling an unknown client must be refused"
+    );
+    let deleted = service.delete_client(ClientDeleteCommand {
+        principal_id: admin(&service),
+        expected_generation: before_generation,
+        client_id: unknown,
+    });
+    assert!(
+        matches!(deleted, Err(ProductError::UnknownClient(id)) if id == unknown),
+        "deleting an unknown client must be refused"
+    );
+    let updated = service.update_client(ClientUpdateCommand {
+        principal_id: admin(&service),
+        expected_generation: before_generation,
+        client_id: unknown,
+        ..Default::default()
+    });
+    assert!(
+        matches!(updated, Err(ProductError::UnknownClient(id)) if id == unknown),
+        "updating an unknown client must report absence before touching the transaction"
+    );
+    assert_eq!(store.current_generation().unwrap(), before_generation);
+    assert_eq!(
+        store.audit_events(100).unwrap().len(),
+        before_events,
+        "a refused unknown-client mutation must not append audit evidence"
+    );
 }
 
 #[test]
@@ -1381,6 +1679,7 @@ fn an_exhausted_pool_is_reported_rather_than_wrapping() {
         interface_id: server.interface_id,
         label: ClientLabel::new("one too many").unwrap(),
         requested_address: None,
+        requested_ipv6_address: None,
         route_policy: None,
         dns_servers: Vec::new(),
         client_keepalive_seconds: None,
@@ -1466,6 +1765,7 @@ fn product_mutation_is_serialised_by_the_store_lock() {
                 interface_id,
                 label: ClientLabel::new(format!("racer-{index}")).unwrap(),
                 requested_address: None,
+                requested_ipv6_address: None,
                 route_policy: None,
                 dns_servers: Vec::new(),
                 client_keepalive_seconds: None,
@@ -1539,6 +1839,7 @@ fn create_with(
             interface_id: server.interface_id,
             label: ClientLabel::new(label).unwrap(),
             requested_address: None,
+            requested_ipv6_address: None,
             route_policy: None,
             dns_servers: Vec::new(),
             client_keepalive_seconds: None,

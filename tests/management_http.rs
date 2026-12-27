@@ -110,6 +110,14 @@ impl Harness {
     }
 
     async fn start_with_metrics(scratch: &Scratch, metrics_enabled: bool) -> Self {
+        Self::start_with_metrics_limiter(scratch, metrics_enabled, None).await
+    }
+
+    async fn start_with_metrics_limiter(
+        scratch: &Scratch,
+        metrics_enabled: bool,
+        metrics_limiter: Option<Arc<LoginLimiter>>,
+    ) -> Self {
         let startup = spawn(WorkerConfig::new(scratch.db(), scratch.absent_socket()))
             .expect("an empty store and an absent netd still start");
         let client = startup.client().clone();
@@ -127,8 +135,12 @@ impl Harness {
             .runtime(config)
             .build()
             .expect("valid runtime config");
+        let mut api = api_for(client);
+        if let Some(limiter) = metrics_limiter {
+            api = api.with_metrics_limiter(limiter);
+        }
         let handle = server
-            .start_with_service(ManagementService::new(api_for(client), metrics_enabled))
+            .start_with_service(ManagementService::new(api, metrics_enabled))
             .await
             .expect("loopback bind succeeds");
         let addr = handle.local_addr();
@@ -315,6 +327,37 @@ async fn aggregate_metrics_routes_are_gated_by_serve_flag() {
     assert!(prometheus.body.contains("wg_basic_netd_reachable"));
     assert!(!prometheus.body.contains("client_id"));
     enabled.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metrics_scrapes_share_a_bounded_admission_budget() {
+    let scratch = Scratch::new();
+    let limiter = Arc::new(LoginLimiter::new(
+        Bucket {
+            capacity: 1,
+            refill_per_second: 0.0,
+        },
+        Bucket {
+            capacity: 1,
+            refill_per_second: 0.0,
+        },
+        16,
+    ));
+    let instant = std::time::Instant::now();
+    let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+    assert!(limiter.check(peer, instant).is_allowed());
+    assert!(!limiter.check(peer, instant).is_allowed());
+
+    let harness = Harness::start_with_metrics_limiter(&scratch, true, Some(limiter)).await;
+    let limited = harness.get("/metrics/json");
+    assert_eq!(limited.status, 503);
+    assert_eq!(limited.body, "unavailable");
+    let also_limited = harness.get("/metrics/prometheus");
+    assert_eq!(also_limited.status, 503);
+
+    // Metrics admission is independent of the liveness budget.
+    assert_eq!(harness.get("/healthz").status, 200);
+    harness.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -530,6 +573,31 @@ fn assert_perimeter(reply: &Reply) {
     ] {
         assert_eq!(reply.header(name), None, "{name} must never be emitted");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_host_is_refused_before_the_request_body_is_read() {
+    let scratch = Scratch::new();
+    let harness = Harness::start(&scratch).await;
+    let mut stream = TcpStream::connect(harness.addr).expect("loopback connect succeeds");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let request = "POST /api/v1/login HTTP/1.1\r\nHost: evil.example.com\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n";
+    stream
+        .write_all(request.as_bytes())
+        .expect("headers are written");
+    stream.flush().unwrap();
+    let mut bytes = [0u8; 512];
+    let read = stream
+        .read(&mut bytes)
+        .expect("a refusal arrives without the body");
+    let response = String::from_utf8_lossy(&bytes[..read]);
+    assert!(
+        response.starts_with("HTTP/1.1 403"),
+        "expected a prompt host refusal, got {response:?}"
+    );
+    harness.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

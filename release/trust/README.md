@@ -3,8 +3,9 @@
 By maintainer decision (2026-10-11) there is no production Minisign public
 key and none is planned: releases are checksums-only. No placeholder key
 is committed or trusted by production code. Release verification tests inject a
-separate fixture public key. Production self-update is permanently
-unavailable; every release requires a fresh install.
+separate fixture public key. Transactional self-update is implemented, but it is
+checksums-only and therefore not signature-authenticated; Minisign production
+signing remains unavailable.
 
 The generated `install-exact.sh` is an integrity bootstrap: it is bound to one
 release tag and verifies the selected binary's exact size and SHA-256. The

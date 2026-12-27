@@ -25,8 +25,9 @@ Part of the [architecture overview](overview.md). Role internals live in
   per line; failure text goes through `operational::command_failure`
   (`src/operational.rs`). The binary writes no log files.
 - Any `Err(String)` from a role prints via `command_failure` and exits **2**.
-  Linux-only roles refuse to run off-Linux with
-  `network service roles require Linux` (exit 2).
+  Targets other than Linux, macOS, or Windows Server refuse with
+  `network service roles require Linux, macOS, or Windows Server` (exit 2);
+  a role a platform does not support returns its own refusal.
 - Defaults: `--state /var/lib/wg-basic/state.db`,
   `--socket /run/wg-basic/netd.sock`, `serve --http-bind 127.0.0.1:8000`,
   `admin set-password --username admin`.
@@ -54,16 +55,17 @@ Part of the [architecture overview](overview.md). Role internals live in
 | `system install` | `--candidate` (current executable by default) | root-owned system layout, sysusers, systemd units and services | automatic sudo, release discovery, signature claims |
 | `system status` | none | installation receipt, file ownership and systemd lifecycle inspection | state mutation, kernel mutation |
 | `system uninstall` | none | removes verified owned units, sysusers definition, receipt, and binary | state database, service identities, foreign/modified installation material |
-| `update check` | none | bounded authenticated release discovery when a production key exists | install mutation, service lifecycle |
-| `update run` | effective root | root-owned lock, signed artifact and transactional binary/state update | automatic sudo, arbitrary release URLs/keys |
+| `update check` | none | bounded release discovery with HTTPS and manifest-bound SHA-256 integrity (Minisign optional when a trust root is configured) | install mutation, service lifecycle |
+| `update run` | effective root | root-owned lock, integrity-verified artifact and transactional binary/state update | automatic sudo, arbitrary release URLs/keys |
 | `update recover` | effective root | root-owned journal reconciliation and compatibility/health checks | implicit downgrade, ambiguous service adoption |
 
 The canonical forms are `wg-basic update check`, `wg-basic update run`, and
-`wg-basic update recover`. `check` is read-only; the production trust-root
-check occurs before transport is constructed, so an unprovisioned key causes a
-fail-closed result without network access. `run` and `recover` never invoke
-sudo. The root-owned transaction lock serializes mutating operations; contention
-returns an error and leaves the active transaction for its owner to finish.
+`wg-basic update recover`. Production `check` and `run` authenticate releases
+with HTTPS plus manifest-bound SHA-256 integrity (checksums-only); Minisign
+verification remains optional and `PRODUCTION_PUBLIC_KEY` is unprovisioned.
+`check` is read-only. `run` and `recover` never invoke sudo. The root-owned
+transaction lock serializes mutating operations; contention returns an error
+and leaves the active transaction for its owner to finish.
 
 ## `system` (native installation)
 
