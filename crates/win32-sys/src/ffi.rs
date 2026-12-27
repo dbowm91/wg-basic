@@ -620,7 +620,7 @@ pub fn read_pipe(file: &File, buffer: &mut [u8], timeout: Duration) -> io::Resul
     let len = u32::try_from(buffer.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pipe buffer is too large"))?;
     let pointer = buffer.as_mut_ptr();
-    let result = overlapped_pipe_io(file, timeout, |overlapped| {
+    let result = overlapped_pipe_io(file, timeout, |overlapped| unsafe {
         let read = ReadFile(
             file.as_raw_handle() as HANDLE,
             pointer,
@@ -649,7 +649,7 @@ pub fn write_pipe(file: &File, buffer: &[u8], timeout: Duration) -> io::Result<u
     let len = u32::try_from(buffer.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pipe buffer is too large"))?;
     let pointer = buffer.as_ptr();
-    overlapped_pipe_io(file, timeout, |overlapped| {
+    overlapped_pipe_io(file, timeout, |overlapped| unsafe {
         let written = WriteFile(
             file.as_raw_handle() as HANDLE,
             pointer,
@@ -2001,7 +2001,9 @@ fn wait_for_state(
 ) -> Result<(), SysError> {
     let deadline = Instant::now() + SERVICE_WAIT_TIMEOUT;
     loop {
-        let mut status = std::mem::zeroed::<SERVICE_STATUS>();
+        // SAFETY: every field of the SCM status structure is an integer, so an
+        // all-zero bit pattern is a valid, fully initialised value.
+        let mut status = unsafe { std::mem::zeroed::<SERVICE_STATUS>() };
         if unsafe { QueryServiceStatus(service, &mut status) } == FALSE {
             return Err(SysError::last("QueryServiceStatus"));
         }
