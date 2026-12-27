@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::domain::{
     derive_public_key, InstallationId, InterfaceId, InterfaceName, NetworkPrefix, OwnerTag,
@@ -720,17 +721,17 @@ impl DarwinWireGuardBackend {
             report_helper_failure(interface, &error);
             classify_helper_error(error)
         })?;
-        let command = render_uapi_patch(&patch).map_err(|error| {
+        let command = Zeroizing::new(render_uapi_patch(&patch).map_err(|error| {
             report_helper_failure(interface, &error);
             classify_helper_error(error)
-        })?;
+        })?);
         let mut stream =
             std::os::unix::net::UnixStream::connect(&runtime.uapi_socket).map_err(|error| {
                 report_helper_failure(interface, &HelperError::UapiTransport);
                 let _ = error;
                 WireGuardValidationError::InterfaceUnavailable
             })?;
-        let response = uapi_round_trip(&mut stream, &command).map_err(|error| {
+        let response = uapi_round_trip(&mut stream, command.as_str()).map_err(|error| {
             report_helper_failure(interface, &error);
             classify_helper_error(error)
         })?;
@@ -1012,7 +1013,7 @@ pub fn hex_to_base64(hex: &str) -> Result<String, HelperError> {
         return Err(HelperError::UapiMalformed);
     }
     let raw = hex.as_bytes();
-    let mut bytes = Vec::with_capacity(raw.len() / 2);
+    let mut bytes = Zeroizing::new(Vec::with_capacity(raw.len() / 2));
     for pair in raw.chunks(2) {
         let high = (pair[0] as char)
             .to_digit(16)
@@ -1022,7 +1023,7 @@ pub fn hex_to_base64(hex: &str) -> Result<String, HelperError> {
             .ok_or(HelperError::UapiMalformed)?;
         bytes.push(((high << 4) | low) as u8);
     }
-    Ok(STANDARD.encode(bytes))
+    Ok(STANDARD.encode(&bytes[..]))
 }
 
 /// Renders one portable device patch as a UAPI `set` command.
@@ -1030,22 +1031,31 @@ pub fn hex_to_base64(hex: &str) -> Result<String, HelperError> {
 /// The wire form is the helper's own: `set=1`, then the device fields, then at
 /// most one peer section. Every value is typed and rendered here; no raw
 /// caller text reaches the socket.
+/// Writes one formatted line into a string without allocating an
+/// intermediate secret-bearing `format!` string.
+fn append_fmt(out: &mut String, args: std::fmt::Arguments<'_>) {
+    use std::fmt::Write as _;
+
+    out.write_fmt(args)
+        .expect("writing to a String cannot fail");
+}
+
 pub fn render_uapi_patch(patch: &WireGuardDevicePatch) -> Result<String, HelperError> {
-    let mut out = String::from("set=1\n");
+    let mut out = Zeroizing::new(String::from("set=1\n"));
     match &patch.private_key {
         FieldUpdate::Keep => {}
-        FieldUpdate::Clear => out.push_str(&format!("private_key={}\n", "0".repeat(64))),
+        FieldUpdate::Clear => {
+            append_fmt(&mut out, format_args!("private_key={}\n", "0".repeat(64)))
+        }
         FieldUpdate::Set(key) => {
-            out.push_str(&format!(
-                "private_key={}\n",
-                base64_key_to_hex(key.expose_secret())?
-            ));
+            let hex = Zeroizing::new(base64_key_to_hex(key.expose_secret())?);
+            append_fmt(&mut out, format_args!("private_key={}\n", hex.as_str()));
         }
     }
     match patch.listen_port {
         FieldUpdate::Keep => {}
         FieldUpdate::Clear => out.push_str("listen_port=0\n"),
-        FieldUpdate::Set(port) => out.push_str(&format!("listen_port={port}\n")),
+        FieldUpdate::Set(port) => append_fmt(&mut out, format_args!("listen_port={port}\n")),
     }
     if let Some(peer) = &patch.peer {
         render_peer_mutation(&mut out, peer)?;
@@ -1054,39 +1064,43 @@ pub fn render_uapi_patch(patch: &WireGuardDevicePatch) -> Result<String, HelperE
     if out.len() > super::darwin::MAX_UAPI_REQUEST {
         return Err(HelperError::UapiMalformed);
     }
-    Ok(out)
+    Ok(std::mem::take(&mut *out))
 }
 
 /// Renders one peer mutation into a UAPI peer section.
 fn render_peer_mutation(out: &mut String, mutation: &PeerMutation) -> Result<(), HelperError> {
     match mutation {
         PeerMutation::Add(peer) => {
-            out.push_str(&format!(
-                "public_key={}\n",
-                base64_key_to_hex(peer.public_key.expose())?
-            ));
+            append_fmt(
+                out,
+                format_args!(
+                    "public_key={}\n",
+                    base64_key_to_hex(peer.public_key.expose())?
+                ),
+            );
             if let Some(preshared) = &peer.preshared_key {
-                out.push_str(&format!(
-                    "preshared_key={}\n",
-                    base64_key_to_hex(preshared.expose_secret())?
-                ));
+                let hex = Zeroizing::new(base64_key_to_hex(preshared.expose_secret())?);
+                append_fmt(out, format_args!("preshared_key={}\n", hex.as_str()));
             }
             render_allowed_ips(out, &peer.allowed_ips);
             if let Some(keepalive) = peer.persistent_keepalive_seconds {
-                out.push_str(&format!("persistent_keepalive_interval={keepalive}\n"));
+                append_fmt(
+                    out,
+                    format_args!("persistent_keepalive_interval={keepalive}\n"),
+                );
             }
             if let Some(endpoint) = peer.endpoint {
-                out.push_str(&format!("endpoint={endpoint}\n"));
+                append_fmt(out, format_args!("endpoint={endpoint}\n"));
             }
         }
         PeerMutation::Update(peer) => {
             render_peer_update(out, peer)?;
         }
         PeerMutation::Remove { public_key } => {
-            out.push_str(&format!(
-                "public_key={}\n",
-                base64_key_to_hex(public_key.expose())?
-            ));
+            append_fmt(
+                out,
+                format_args!("public_key={}\n", base64_key_to_hex(public_key.expose())?),
+            );
             out.push_str("remove=true\n");
         }
     }
@@ -1095,18 +1109,19 @@ fn render_peer_mutation(out: &mut String, mutation: &PeerMutation) -> Result<(),
 
 /// Renders one partial peer update into a UAPI peer section.
 fn render_peer_update(out: &mut String, peer: &WireGuardPeerPatch) -> Result<(), HelperError> {
-    out.push_str(&format!(
-        "public_key={}\n",
-        base64_key_to_hex(peer.public_key.expose())?
-    ));
+    append_fmt(
+        out,
+        format_args!(
+            "public_key={}\n",
+            base64_key_to_hex(peer.public_key.expose())?
+        ),
+    );
     match &peer.preshared_key {
         FieldUpdate::Keep => {}
-        FieldUpdate::Clear => out.push_str(&format!("preshared_key={}\n", "0".repeat(64))),
+        FieldUpdate::Clear => append_fmt(out, format_args!("preshared_key={}\n", "0".repeat(64))),
         FieldUpdate::Set(key) => {
-            out.push_str(&format!(
-                "preshared_key={}\n",
-                base64_key_to_hex(key.expose_secret())?
-            ));
+            let hex = Zeroizing::new(base64_key_to_hex(key.expose_secret())?);
+            append_fmt(out, format_args!("preshared_key={}\n", hex.as_str()));
         }
     }
     match &peer.allowed_ips {
@@ -1118,13 +1133,16 @@ fn render_peer_update(out: &mut String, peer: &WireGuardPeerPatch) -> Result<(),
         FieldUpdate::Keep => {}
         FieldUpdate::Clear => out.push_str("persistent_keepalive_interval=0\n"),
         FieldUpdate::Set(seconds) => {
-            out.push_str(&format!("persistent_keepalive_interval={seconds}\n"))
+            append_fmt(
+                out,
+                format_args!("persistent_keepalive_interval={seconds}\n"),
+            );
         }
     }
     match peer.endpoint {
         FieldUpdate::Keep => {}
         FieldUpdate::Clear => out.push_str("endpoint=0.0.0.0:0\n"),
-        FieldUpdate::Set(endpoint) => out.push_str(&format!("endpoint={endpoint}\n")),
+        FieldUpdate::Set(endpoint) => append_fmt(out, format_args!("endpoint={endpoint}\n")),
     }
     Ok(())
 }
@@ -1133,7 +1151,7 @@ fn render_peer_update(out: &mut String, peer: &WireGuardPeerPatch) -> Result<(),
 fn render_allowed_ips(out: &mut String, prefixes: &[crate::domain::NetworkPrefix]) {
     out.push_str("replace_allowed_ips=true\n");
     for prefix in prefixes {
-        out.push_str(&format!("allowed_ip={}\n", prefix.network()));
+        append_fmt(out, format_args!("allowed_ip={}\n", prefix.network()));
     }
 }
 

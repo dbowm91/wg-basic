@@ -363,6 +363,12 @@ pub const PLIST_DIR_MODE: u32 = 0o755;
 pub const RECEIPT_MODE: u32 = 0o600;
 /// Maximum accepted size of the install receipt.
 const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
+/// The pending-upgrade manifest's file name inside the state directory.
+const PENDING_UPGRADE_NAME: &str = "pending-upgrade.json";
+/// Maximum number of candidate receipts retained in one pending manifest.
+const MAX_PENDING_CANDIDATES: usize = 8;
+/// Maximum accepted size of the pending-upgrade manifest.
+const MAX_PENDING_BYTES: u64 = 256 * 1024;
 
 /// Maps an absolute install path into an explicit root.
 fn owned_path(root: &Path, absolute: &str) -> PathBuf {
@@ -495,9 +501,9 @@ fn ensure_owned_log(path: &Path, mode: u32) -> Result<(), InstallError> {
     }
 }
 
-/// Checks an existing owned target against the expected bytes, leaving a
+/// Checks an existing owned target against the allowed digests, leaving a
 /// missing file available for repair after a state-preserving uninstall.
-fn verify_existing_owned_file(path: &Path, expected_sha256: &str) -> Result<(), InstallError> {
+fn verify_existing_owned_file(path: &Path, expected: &[String]) -> Result<(), InstallError> {
     use sha2::{Digest, Sha256};
 
     match std::fs::symlink_metadata(path) {
@@ -510,13 +516,409 @@ fn verify_existing_owned_file(path: &Path, expected_sha256: &str) -> Result<(), 
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect();
-            if digest != expected_sha256 {
+            if !expected.iter().any(|expected| expected == &digest) {
                 return Err(InstallError::Modified);
             }
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(InstallError::Io),
+    }
+}
+
+fn netd_plist_relative() -> String {
+    format!("{PLIST_DIR}/{NETD_LABEL}.plist")
+}
+
+fn serve_plist_relative() -> String {
+    format!("{PLIST_DIR}/{SERVE_LABEL}.plist")
+}
+
+fn receipt_relative() -> String {
+    format!("{STATE_DIR}/{RECEIPT_NAME}")
+}
+
+fn pending_relative() -> String {
+    format!("{STATE_DIR}/{PENDING_UPGRADE_NAME}")
+}
+
+/// The digest a receipt records for one owned layout file.
+fn receipt_digest<'a>(receipt: &'a DarwinInstallReceipt, relative: &str) -> Option<&'a str> {
+    if relative == BINARY_PATH {
+        Some(&receipt.binary_sha256)
+    } else if relative == HELPER_PATH {
+        Some(&receipt.helper_sha256)
+    } else if relative == netd_plist_relative().as_str() {
+        Some(&receipt.netd_plist_sha256)
+    } else if relative == serve_plist_relative().as_str() {
+        Some(&receipt.serve_plist_sha256)
+    } else {
+        None
+    }
+}
+
+/// A recoverable record of an in-progress layout replacement.
+///
+/// Written before any owned file is replaced and removed after the new
+/// receipt is committed. While the on-disk receipt is still the previous
+/// one, verification accepts files matching the previous receipt or any
+/// candidate, so an interrupted upgrade remains recognizable to retry,
+/// status, and uninstall instead of being refused as modified.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingUpgrade {
+    #[serde(default)]
+    previous: Option<DarwinInstallReceipt>,
+    candidates: Vec<DarwinInstallReceipt>,
+}
+
+fn validate_pending(pending: &PendingUpgrade) -> Result<(), InstallError> {
+    if pending.candidates.is_empty() || pending.candidates.len() > MAX_PENDING_CANDIDATES {
+        return Err(InstallError::ReceiptCorrupt);
+    }
+    for candidate in &pending.candidates {
+        validate_receipt(candidate)?;
+    }
+    match &pending.previous {
+        Some(previous) => {
+            validate_receipt(previous)?;
+            let previous_version = crate::release::parse_stable_version(&previous.version)
+                .map_err(|_| InstallError::ReceiptCorrupt)?;
+            for candidate in &pending.candidates {
+                if candidate.target != previous.target {
+                    return Err(InstallError::ReceiptCorrupt);
+                }
+                let candidate_version = crate::release::parse_stable_version(&candidate.version)
+                    .map_err(|_| InstallError::ReceiptCorrupt)?;
+                if candidate_version < previous_version {
+                    return Err(InstallError::ReceiptCorrupt);
+                }
+            }
+        }
+        None => {
+            let target = &pending.candidates[0].target;
+            if pending
+                .candidates
+                .iter()
+                .any(|candidate| &candidate.target != target)
+            {
+                return Err(InstallError::ReceiptCorrupt);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the manifest belongs to the installed receipt on disk.
+fn pending_covers(receipt: Option<&DarwinInstallReceipt>, pending: &PendingUpgrade) -> bool {
+    pending.previous.as_ref() == receipt
+}
+
+fn read_pending_upgrade(root: &Path) -> Result<Option<PendingUpgrade>, InstallError> {
+    use std::io::Read as _;
+
+    let path = owned_path(root, &pending_relative());
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(InstallError::Io),
+    };
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > MAX_PENDING_BYTES
+    {
+        return Err(InstallError::ReceiptCorrupt);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.mode() & 0o7777 != RECEIPT_MODE || metadata.nlink() != 1 {
+            return Err(InstallError::ReceiptCorrupt);
+        }
+    }
+    let file = std::fs::File::open(&path).map_err(|_| InstallError::ReceiptCorrupt)?;
+    let opened = file.metadata().map_err(|_| InstallError::ReceiptCorrupt)?;
+    if opened.file_type().is_symlink() || !opened.is_file() {
+        return Err(InstallError::ReceiptCorrupt);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
+            return Err(InstallError::ReceiptCorrupt);
+        }
+    }
+    let mut encoded = Vec::new();
+    let mut limited = file.take(MAX_PENDING_BYTES + 1);
+    limited
+        .read_to_end(&mut encoded)
+        .map_err(|_| InstallError::Io)?;
+    if encoded.len() as u64 > MAX_PENDING_BYTES {
+        return Err(InstallError::ReceiptCorrupt);
+    }
+    let pending: PendingUpgrade =
+        serde_json::from_slice(&encoded).map_err(|_| InstallError::ReceiptCorrupt)?;
+    validate_pending(&pending)?;
+    Ok(Some(pending))
+}
+
+fn write_pending_upgrade(root: &Path, pending: &PendingUpgrade) -> Result<(), InstallError> {
+    let encoded = serde_json::to_vec_pretty(pending).map_err(|_| InstallError::Io)?;
+    if encoded.len() as u64 > MAX_PENDING_BYTES {
+        return Err(InstallError::PendingUpgradeFull);
+    }
+    secure_file(
+        &owned_path(root, &pending_relative()),
+        &encoded,
+        RECEIPT_MODE,
+    )
+}
+
+fn remove_pending_upgrade(root: &Path) -> Result<(), InstallError> {
+    match std::fs::remove_file(owned_path(root, &pending_relative())) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(InstallError::Io),
+    }
+}
+
+/// Every digest an owned file may carry during a pending upgrade.
+fn allowed_owned_digests(
+    receipt: Option<&DarwinInstallReceipt>,
+    pending: Option<&PendingUpgrade>,
+    relative: &str,
+) -> Vec<String> {
+    let mut allowed = Vec::new();
+    let mut allow = |digest: &str| {
+        if !allowed
+            .iter()
+            .any(|existing: &String| existing.as_str() == digest)
+        {
+            allowed.push(digest.to_owned());
+        }
+    };
+    if let Some(digest) = receipt.and_then(|receipt| receipt_digest(receipt, relative)) {
+        allow(digest);
+    }
+    if let Some(pending) = pending.filter(|pending| pending_covers(receipt, pending)) {
+        if let Some(digest) = pending
+            .previous
+            .as_ref()
+            .and_then(|previous| receipt_digest(previous, relative))
+        {
+            allow(digest);
+        }
+        for candidate in &pending.candidates {
+            if let Some(digest) = receipt_digest(candidate, relative) {
+                allow(digest);
+            }
+        }
+    }
+    allowed
+}
+
+fn install_allowed_digests(
+    receipt: Option<&DarwinInstallReceipt>,
+    pending: Option<&PendingUpgrade>,
+    relative: &str,
+    candidate: &DarwinInstallReceipt,
+) -> Vec<String> {
+    let mut allowed = allowed_owned_digests(receipt, pending, relative);
+    if let Some(digest) = receipt_digest(candidate, relative) {
+        if !allowed.iter().any(|existing| existing.as_str() == digest) {
+            allowed.push(digest.to_owned());
+        }
+    }
+    allowed
+}
+
+/// A captured copy of the owned layout before an install modifies it.
+///
+/// Registration happens after the layout is written, so a failed service
+/// start must be able to put the prior files, receipt, and ownership back
+/// before the previously registered roles are bootstrapped again.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OwnedLayoutSnapshot {
+    files: Vec<OwnedFileSnapshot>,
+    directories: Vec<OwnedDirectorySnapshot>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OwnedFileSnapshot {
+    relative: String,
+    contents: Option<Vec<u8>>,
+    state: Option<OwnedMetadata>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OwnedDirectorySnapshot {
+    relative: String,
+    state: Option<OwnedMetadata>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct OwnedMetadata {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+impl OwnedMetadata {
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                mode: metadata.mode() & 0o7777,
+                uid: metadata.uid(),
+                gid: metadata.gid(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            Self {
+                mode: 0,
+                uid: 0,
+                gid: 0,
+            }
+        }
+    }
+}
+
+fn apply_owned_metadata(path: &Path, metadata: OwnedMetadata) -> Result<(), InstallError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(metadata.mode))
+            .map_err(|_| InstallError::Io)?;
+        nix::unistd::chown(
+            path,
+            Some(nix::unistd::Uid::from_raw(metadata.uid)),
+            Some(nix::unistd::Gid::from_raw(metadata.gid)),
+        )
+        .map_err(|_| InstallError::Io)?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, metadata);
+    Ok(())
+}
+
+fn remove_owned_file(path: &Path) -> Result<(), InstallError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(InstallError::Io),
+    }
+}
+
+impl OwnedLayoutSnapshot {
+    /// Captures the owned files, receipt, pending manifest, logs, and
+    /// directories under the root. Missing paths are recorded as absent.
+    pub fn capture(root: &Path) -> Result<Self, InstallError> {
+        let mut files = Vec::new();
+        for (relative, keep_contents) in [
+            (BINARY_PATH.to_owned(), true),
+            (HELPER_PATH.to_owned(), true),
+            (netd_plist_relative(), true),
+            (serve_plist_relative(), true),
+            (receipt_relative(), true),
+            (pending_relative(), true),
+            (NETD_LOG.to_owned(), false),
+            (SERVE_LOG.to_owned(), false),
+        ] {
+            let path = owned_path(root, &relative);
+            let state = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() || !metadata.is_file() {
+                        return Err(InstallError::Modified);
+                    }
+                    Some(OwnedMetadata::from_metadata(&metadata))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return Err(InstallError::Io),
+            };
+            let contents = if keep_contents && state.is_some() {
+                Some(std::fs::read(&path).map_err(|_| InstallError::Io)?)
+            } else {
+                None
+            };
+            files.push(OwnedFileSnapshot {
+                relative,
+                contents,
+                state,
+            });
+        }
+        let mut directories = Vec::new();
+        for relative in [
+            "usr/local/bin",
+            "usr/local/libexec/wg-basic",
+            STATE_DIR,
+            RUNTIME_DIR,
+            LOG_DIR,
+            PLIST_DIR,
+        ] {
+            let path = owned_path(root, relative);
+            let state = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                        return Err(InstallError::Modified);
+                    }
+                    Some(OwnedMetadata::from_metadata(&metadata))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return Err(InstallError::Io),
+            };
+            directories.push(OwnedDirectorySnapshot {
+                relative: relative.to_owned(),
+                state,
+            });
+        }
+        Ok(Self { files, directories })
+    }
+
+    /// Restores the captured layout, including bytes, modes, and owners.
+    pub fn restore(&self, root: &Path) -> Result<(), InstallError> {
+        for file in &self.files {
+            let path = owned_path(root, &file.relative);
+            match (&file.contents, file.state) {
+                (Some(contents), Some(metadata)) => {
+                    secure_file(&path, contents, metadata.mode)?;
+                    apply_owned_metadata(&path, metadata)?;
+                }
+                (None, Some(metadata)) => match std::fs::symlink_metadata(&path) {
+                    Ok(existing) => {
+                        if existing.file_type().is_symlink() || !existing.is_file() {
+                            return Err(InstallError::Modified);
+                        }
+                        apply_owned_metadata(&path, metadata)?;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(InstallError::Io),
+                },
+                (None, None) => remove_owned_file(&path)?,
+                (Some(_), None) => return Err(InstallError::ReceiptCorrupt),
+            }
+        }
+        for directory in &self.directories {
+            let path = owned_path(root, &directory.relative);
+            match directory.state {
+                Some(metadata) => {
+                    let current = std::fs::symlink_metadata(&path).map_err(|_| InstallError::Io)?;
+                    if current.file_type().is_symlink() || !current.is_dir() {
+                        return Err(InstallError::Modified);
+                    }
+                    apply_owned_metadata(&path, metadata)?;
+                }
+                None => match std::fs::remove_dir(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                    Err(_) => return Err(InstallError::Io),
+                },
+            }
+        }
+        Ok(())
     }
 }
 
@@ -580,31 +982,36 @@ pub fn install_to_root(
         {
             return Err(InstallError::Modified);
         }
-        for (absolute, expected) in [
-            (BINARY_PATH, previous.binary_sha256.as_str()),
-            (HELPER_PATH, previous.helper_sha256.as_str()),
-            (
-                netd_plist_relative.as_str(),
-                previous.netd_plist_sha256.as_str(),
-            ),
-            (
-                serve_plist_relative.as_str(),
-                previous.serve_plist_sha256.as_str(),
-            ),
-        ] {
-            verify_existing_owned_file(&owned_path(root, absolute), expected)?;
-        }
-    } else {
-        for (absolute, expected) in [
-            (BINARY_PATH, binary_sha256.as_str()),
-            (HELPER_PATH, helper_sha256.as_str()),
-            (netd_plist_relative.as_str(), netd_plist_sha256.as_str()),
-            (serve_plist_relative.as_str(), serve_plist_sha256.as_str()),
-        ] {
-            verify_existing_owned_file(&owned_path(root, absolute), expected)?;
-        }
     }
-    let management_identity = existing.and_then(|receipt| receipt.management_identity);
+    let management_identity = existing
+        .as_ref()
+        .and_then(|receipt| receipt.management_identity.clone());
+    let candidate_receipt = DarwinInstallReceipt {
+        product: "wg-basic".into(),
+        version: version.into(),
+        target: target.into(),
+        binary_sha256,
+        helper_sha256,
+        netd_plist_sha256,
+        serve_plist_sha256,
+        management_identity,
+    };
+    validate_receipt(&candidate_receipt)?;
+    let pending = read_pending_upgrade(root)?;
+    for relative in [
+        BINARY_PATH.to_owned(),
+        HELPER_PATH.to_owned(),
+        netd_plist_relative.clone(),
+        serve_plist_relative.clone(),
+    ] {
+        let allowed = install_allowed_digests(
+            existing.as_ref(),
+            pending.as_ref(),
+            &relative,
+            &candidate_receipt,
+        );
+        verify_existing_owned_file(&owned_path(root, &relative), &allowed)?;
+    }
 
     for (directory, mode) in [
         ("usr/local/bin", PROGRAM_MODE),
@@ -615,6 +1022,30 @@ pub fn install_to_root(
         (PLIST_DIR, PLIST_DIR_MODE),
     ] {
         secure_directory(&owned_path(root, directory), mode)?;
+    }
+
+    if existing.as_ref() != Some(&candidate_receipt) {
+        let mut next = PendingUpgrade {
+            previous: existing.clone(),
+            candidates: Vec::new(),
+        };
+        if let Some(current) = pending
+            .as_ref()
+            .filter(|current| pending_covers(existing.as_ref(), current))
+        {
+            next.candidates = current.candidates.clone();
+        }
+        if !next
+            .candidates
+            .iter()
+            .any(|candidate| candidate == &candidate_receipt)
+        {
+            if next.candidates.len() >= MAX_PENDING_CANDIDATES {
+                return Err(InstallError::PendingUpgradeFull);
+            }
+            next.candidates.push(candidate_receipt.clone());
+        }
+        write_pending_upgrade(root, &next)?;
     }
 
     secure_file(&owned_path(root, BINARY_PATH), binary_bytes, PROGRAM_MODE)?;
@@ -632,23 +1063,14 @@ pub fn install_to_root(
         PLIST_MODE,
     )?;
 
-    let receipt = DarwinInstallReceipt {
-        product: "wg-basic".into(),
-        version: version.into(),
-        target: target.into(),
-        binary_sha256,
-        helper_sha256,
-        netd_plist_sha256,
-        serve_plist_sha256,
-        management_identity,
-    };
-    let encoded = serde_json::to_vec_pretty(&receipt).map_err(|_| InstallError::Io)?;
+    let encoded = serde_json::to_vec_pretty(&candidate_receipt).map_err(|_| InstallError::Io)?;
     secure_file(
-        &owned_path(root, &format!("{STATE_DIR}/{RECEIPT_NAME}")),
+        &owned_path(root, &receipt_relative()),
         &encoded,
         RECEIPT_MODE,
     )?;
-    Ok(receipt)
+    remove_pending_upgrade(root)?;
+    Ok(candidate_receipt)
 }
 
 /// Records the resolved management identity in the install receipt.
@@ -771,6 +1193,7 @@ pub fn verify_installed_root(root: &Path) -> Result<DarwinInstallReceipt, Instal
     use sha2::{Digest, Sha256};
 
     let receipt = read_receipt(root)?;
+    let pending = read_pending_upgrade(root)?;
     let hex_file = |absolute: &str, expected_mode: u32| -> Result<String, InstallError> {
         #[cfg(not(unix))]
         let _ = expected_mode;
@@ -792,22 +1215,21 @@ pub fn verify_installed_root(root: &Path) -> Result<DarwinInstallReceipt, Instal
             .map(|byte| format!("{byte:02x}"))
             .collect())
     };
-    if hex_file(BINARY_PATH, PROGRAM_MODE)? != receipt.binary_sha256 {
-        return Err(InstallError::Modified);
-    }
-    if hex_file(HELPER_PATH, PROGRAM_MODE)? != receipt.helper_sha256 {
-        return Err(InstallError::Modified);
-    }
+    let verify_file = |relative: &str, expected_mode: u32| -> Result<(), InstallError> {
+        let actual = hex_file(relative, expected_mode)?;
+        let allowed = allowed_owned_digests(Some(&receipt), pending.as_ref(), relative);
+        if allowed.iter().any(|digest| digest == &actual) {
+            Ok(())
+        } else {
+            Err(InstallError::Modified)
+        }
+    };
+    verify_file(BINARY_PATH, PROGRAM_MODE)?;
+    verify_file(HELPER_PATH, PROGRAM_MODE)?;
     // Foreign labels are never adopted: exactly our two plists may exist, and
     // each must match the digest the receipt recorded when it was written.
-    for (label, expected) in [
-        (NETD_LABEL, &receipt.netd_plist_sha256),
-        (SERVE_LABEL, &receipt.serve_plist_sha256),
-    ] {
-        let relative = format!("{PLIST_DIR}/{label}.plist");
-        if hex_file(&relative, PLIST_MODE)? != *expected {
-            return Err(InstallError::Modified);
-        }
+    for label in [NETD_LABEL, SERVE_LABEL] {
+        verify_file(&format!("{PLIST_DIR}/{label}.plist"), PLIST_MODE)?;
     }
     verify_directory_mode(root, STATE_DIR, STATE_DIR_MODE)?;
     verify_directory_mode(root, RUNTIME_DIR, RUNTIME_DIR_MODE)?;
@@ -1009,6 +1431,7 @@ pub fn uninstall_preserving_state(root: &Path) -> Result<(), InstallError> {
             Err(_) => return Err(InstallError::Io),
         }
     }
+    remove_pending_upgrade(root)?;
     Ok(())
 }
 
@@ -1048,6 +1471,10 @@ pub enum InstallError {
     LaunchctlOutputTooLarge,
     #[error("the privileged daemon did not publish its socket")]
     SocketUnavailable,
+    #[error("rollback after a failed install did not complete")]
+    RollbackFailed,
+    #[error("too many interrupted upgrades are pending; finish or uninstall first")]
+    PendingUpgradeFull,
 }
 
 #[cfg(test)]
@@ -1429,6 +1856,142 @@ mod tests {
             ..identity
         };
         assert_eq!(recorded_management_identity_with(&root, Ok(other)), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_interrupted_upgrade_is_verifiable_retryable_and_uninstallable() {
+        let root = temp_root("pending-retry");
+        let receipt =
+            install_to_root(&root, "0.1.0", "aarch64-apple-darwin", b"bin", b"helper").unwrap();
+        let other_root = temp_root("pending-candidate");
+        let candidate = install_to_root(
+            &other_root,
+            "0.2.0",
+            "aarch64-apple-darwin",
+            b"bin2",
+            b"helper2",
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&other_root);
+        let pending = PendingUpgrade {
+            previous: Some(receipt.clone()),
+            candidates: vec![candidate.clone()],
+        };
+        write_pending_upgrade(&root, &pending).unwrap();
+        // Simulate a crash after the binary was replaced but before the new
+        // receipt was committed.
+        secure_file(
+            &root.join(BINARY_PATH.trim_start_matches('/')),
+            b"bin2",
+            PROGRAM_MODE,
+        )
+        .unwrap();
+        assert_eq!(verify_installed_root(&root).unwrap(), receipt);
+        let retried =
+            install_to_root(&root, "0.2.0", "aarch64-apple-darwin", b"bin2", b"helper2").unwrap();
+        assert_eq!(retried, candidate);
+        assert_eq!(read_pending_upgrade(&root).unwrap(), None);
+        assert_eq!(verify_installed_root(&root).unwrap(), candidate);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let root = temp_root("pending-uninstall");
+        let receipt =
+            install_to_root(&root, "0.1.0", "aarch64-apple-darwin", b"bin", b"helper").unwrap();
+        let pending = PendingUpgrade {
+            previous: Some(receipt),
+            candidates: vec![candidate.clone()],
+        };
+        write_pending_upgrade(&root, &pending).unwrap();
+        secure_file(
+            &root.join(BINARY_PATH.trim_start_matches('/')),
+            b"bin2",
+            PROGRAM_MODE,
+        )
+        .unwrap();
+        uninstall_preserving_state(&root).unwrap();
+        assert_eq!(read_pending_upgrade(&root).unwrap(), None);
+        assert!(!root.join(BINARY_PATH.trim_start_matches('/')).exists());
+        assert!(owned_path(&root, &receipt_relative()).exists());
+        assert!(root.join(STATE_DIR.trim_start_matches('/')).is_dir());
+        let reinstalled =
+            install_to_root(&root, "0.2.0", "aarch64-apple-darwin", b"bin2", b"helper2").unwrap();
+        assert_eq!(reinstalled, candidate);
+        assert_eq!(verify_installed_root(&root).unwrap(), candidate);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_layout_snapshot_restores_files_receipt_and_pending_after_a_failed_upgrade() {
+        let root = temp_root("snapshot-restore");
+        let receipt =
+            install_to_root(&root, "0.1.0", "aarch64-apple-darwin", b"bin", b"helper").unwrap();
+        let snapshot = OwnedLayoutSnapshot::capture(&root).unwrap();
+        let upgraded =
+            install_to_root(&root, "0.2.0", "aarch64-apple-darwin", b"bin2", b"helper2").unwrap();
+        assert_ne!(upgraded, receipt);
+        snapshot.restore(&root).unwrap();
+        assert_eq!(verify_installed_root(&root).unwrap(), receipt);
+        assert_eq!(
+            std::fs::read(root.join(BINARY_PATH.trim_start_matches('/'))).unwrap(),
+            b"bin"
+        );
+        assert_eq!(read_pending_upgrade(&root).unwrap(), None);
+
+        let fresh = temp_root("snapshot-fresh");
+        let snapshot = OwnedLayoutSnapshot::capture(&fresh).unwrap();
+        install_to_root(&fresh, "0.1.0", "aarch64-apple-darwin", b"bin", b"helper").unwrap();
+        snapshot.restore(&fresh).unwrap();
+        assert_eq!(
+            verify_installed_root(&fresh).unwrap_err(),
+            InstallError::NotInstalled
+        );
+        assert!(!fresh.join(BINARY_PATH.trim_start_matches('/')).exists());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fresh);
+    }
+
+    #[test]
+    fn a_corrupt_or_unrelated_pending_upgrade_manifest_is_refused() {
+        let root = temp_root("pending-corrupt");
+        install_to_root(&root, "0.1.0", "aarch64-apple-darwin", b"bin", b"helper").unwrap();
+        let pending = owned_path(&root, &pending_relative());
+        secure_file(&pending, b"not json", RECEIPT_MODE).unwrap();
+        assert_eq!(
+            read_pending_upgrade(&root).unwrap_err(),
+            InstallError::ReceiptCorrupt
+        );
+        assert_eq!(
+            verify_installed_root(&root).unwrap_err(),
+            InstallError::ReceiptCorrupt
+        );
+
+        let other_root = temp_root("pending-other");
+        let candidate = install_to_root(
+            &other_root,
+            "0.2.0",
+            "aarch64-apple-darwin",
+            b"bin2",
+            b"helper2",
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&other_root);
+        let unrelated = PendingUpgrade {
+            previous: None,
+            candidates: vec![candidate],
+        };
+        write_pending_upgrade(&root, &unrelated).unwrap();
+        secure_file(
+            &root.join(BINARY_PATH.trim_start_matches('/')),
+            b"bin2",
+            PROGRAM_MODE,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_installed_root(&root).unwrap_err(),
+            InstallError::Modified,
+            "a manifest naming another previous receipt must not widen verification"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -338,22 +338,25 @@ fn parse_filter_rule(line: &str) -> Option<FilterRule> {
     let destination = (*tokens.get(index + 3)?).to_owned();
     index += 4;
     // PF prints the state flags the rule resolved to, before the `keep state`
-    // it resolved them from.
+    // it resolved them from. Only that exact optional clause and the terminal
+    // `keep state` are part of the product's grammar: any other trailing
+    // constraint would describe a rule the product did not render.
     if tokens.get(index) == Some(&"flags") {
-        index += 1;
-        while index < tokens.len() && tokens[index] != "keep" && tokens[index] != "state" {
-            index += 1;
-        }
+        tokens.get(index + 1)?;
+        index += 2;
     }
-    let tail = &tokens[index..];
+    if tokens.get(index) != Some(&"keep")
+        || tokens.get(index + 1) != Some(&"state")
+        || index + 2 != tokens.len()
+    {
+        return None;
+    }
     Some(FilterRule {
         direction: direction.to_owned(),
         interface,
         source,
         destination,
-        // A stateful rule is what lets the return traffic come back, so
-        // `keep` and `state` are both required.
-        keep_state: tail.contains(&"keep") && tail.contains(&"state"),
+        keep_state: true,
     })
 }
 
@@ -1194,6 +1197,40 @@ pass out on en0 inet from 10.77.0.0/24 to 10.20.20.0/24 flags S/SA keep state
 pass out on en0 inet6 from 2001:db8:77::/64 to 2001:db8:20::/64 flags S/SA keep state
 ";
         assert!(!anchor_content_matches(stateless, &rendered));
+    }
+
+    #[test]
+    fn trailing_tokens_after_keep_state_are_drift() {
+        let egress: crate::domain::InterfaceName = "en0".parse().unwrap();
+        let tunnel: crate::domain::InterfaceName = "utun0".parse().unwrap();
+        let sources = vec![
+            "10.77.0.0/24".parse().unwrap(),
+            "2001:db8:77::/64".parse().unwrap(),
+        ];
+        let destinations = vec![
+            "10.20.20.0/24".parse().unwrap(),
+            "2001:db8:20::/64".parse().unwrap(),
+        ];
+        let rendered = render_routed_policy(&sources, &destinations, &egress, &tunnel)
+            .expect("token-safe fixture");
+        let trailing = REAL_MACOS_ROUTED_ANCHOR_RULESET.replacen(
+            "flags S/SA keep state",
+            "flags S/SA keep state extra",
+            1,
+        );
+        assert!(!anchor_content_matches(&trailing, &rendered));
+        let repeated_flags = REAL_MACOS_ROUTED_ANCHOR_RULESET.replacen(
+            "flags S/SA keep state",
+            "flags S/SA flags S/SA keep state",
+            1,
+        );
+        assert!(!anchor_content_matches(&repeated_flags, &rendered));
+        let dangling_flags = REAL_MACOS_ROUTED_ANCHOR_RULESET.replacen(
+            "flags S/SA keep state",
+            "flags S/SA keep state flags",
+            1,
+        );
+        assert!(!anchor_content_matches(&dangling_flags, &rendered));
     }
 
     #[test]

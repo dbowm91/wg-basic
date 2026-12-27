@@ -405,6 +405,8 @@ pub enum StateValidationError {
     TunnelIngressPrefixNotDeclared,
     #[error("IPv6 tunnel ingress requires IPv6 forwarding")]
     TunnelIngressIpv6ForwardingRequired,
+    #[error("managed interfaces declare overlapping tunnel prefixes")]
+    TunnelPrefixOverlap,
     #[error("peer identifier {0} is declared more than once")]
     DuplicatePeerId(String),
     #[error("client identifier {0} is declared more than once")]
@@ -451,6 +453,18 @@ pub fn validate_desired_state(state: &DesiredState) -> Result<(), StateValidatio
                 return Err(StateValidationError::DuplicateClientId(
                     client.id.to_string(),
                 ));
+            }
+        }
+    }
+    for (index, interface) in state.interfaces.iter().enumerate() {
+        for other in &state.interfaces[index + 1..] {
+            if interface.tunnel_prefixes.iter().any(|left| {
+                other
+                    .tunnel_prefixes
+                    .iter()
+                    .any(|right| prefixes_overlap(left.network(), right.network()))
+            }) {
+                return Err(StateValidationError::TunnelPrefixOverlap);
             }
         }
     }
@@ -1034,6 +1048,40 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_tunnel_prefixes_between_interfaces_are_refused() {
+        let desired = policy_state(NetworkPolicyMode::Gateway);
+        assert_eq!(validate_desired_state(&desired), Ok(()));
+        let mut second = desired.interfaces[0].clone();
+        second.id = InterfaceId::new();
+        second.name = "wg1".parse().unwrap();
+        second.listen_port = Some(51821);
+        second.peers.clear();
+        second.clients.clear();
+        second.addresses.clear();
+        second.routes.clear();
+        second.tunnel_prefixes = vec!["10.8.0.0/24".parse().unwrap()];
+        let mut identical = desired.clone();
+        identical.interfaces.push(second.clone());
+        assert_eq!(
+            validate_desired_state(&identical),
+            Err(StateValidationError::TunnelPrefixOverlap)
+        );
+        let mut nested = desired.clone();
+        let mut nested_second = second;
+        nested_second.tunnel_prefixes = vec!["10.8.0.0/25".parse().unwrap()];
+        nested_second.listen_port = Some(51822);
+        nested.interfaces.push(nested_second.clone());
+        assert_eq!(
+            validate_desired_state(&nested),
+            Err(StateValidationError::TunnelPrefixOverlap)
+        );
+        let mut disjoint = desired;
+        nested_second.tunnel_prefixes = vec!["10.9.0.0/24".parse().unwrap()];
+        disjoint.interfaces.push(nested_second);
+        assert_eq!(validate_desired_state(&disjoint), Ok(()));
+    }
+
+    #[test]
     fn tunnel_ingress_is_validated_against_managed_interfaces_and_policy() {
         let mut desired = policy_state(NetworkPolicyMode::Gateway);
         let policy = desired.network_policy.as_mut().unwrap();
@@ -1178,21 +1226,20 @@ mod tests {
             .clear();
         for index in 0..=MAX_TUNNEL_INGRESS_INTERFACES {
             let name = format!("wg{index}");
+            let prefix: NetworkPrefix = format!("10.{index}.8.0/24").parse().unwrap();
             let mut interface = interface();
             interface.id = InterfaceId::new();
             interface.name = name.parse().unwrap();
             interface.peers.clear();
             interface.clients.clear();
+            interface.tunnel_prefixes = vec![prefix.clone()];
             too_many_interfaces.interfaces.push(interface);
-            too_many_interfaces
-                .network_policy
-                .as_mut()
-                .unwrap()
-                .tunnel_ingress
-                .push(TunnelIngressPolicy {
-                    interface: name.parse().unwrap(),
-                    source_prefixes: vec!["10.8.0.0/24".parse().unwrap()],
-                });
+            let policy = too_many_interfaces.network_policy.as_mut().unwrap();
+            policy.source_prefixes.push(prefix.clone());
+            policy.tunnel_ingress.push(TunnelIngressPolicy {
+                interface: name.parse().unwrap(),
+                source_prefixes: vec![prefix],
+            });
         }
         assert_eq!(
             validate_desired_state(&too_many_interfaces),

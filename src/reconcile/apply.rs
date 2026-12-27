@@ -73,17 +73,22 @@ pub(crate) struct MutationBatchError {
 /// is not accepted, because presence of a key is observable and a clear that
 /// is still planned did not stick; nor is any observable kernel resource.
 ///
-/// `failed` is the mutation that just failed, when this check runs on a failure
-/// path. A leftover unconfirmable write only proves convergence if it is not
-/// that failed mutation: otherwise the failed write would be reported as
-/// converged merely because observation cannot see it.
+/// `attempted` is the prefix of the planned mutations that was actually
+/// issued (all of them on a success path, through the failed index on a
+/// failure path). `failed` is the mutation that just failed, when this check
+/// runs on a failure path. A leftover unconfirmable write only proves
+/// convergence if it is not that failed mutation and was actually attempted:
+/// otherwise an unattempted write after an earlier failure, or the failed write
+/// itself, would be reported as converged merely because observation cannot
+/// see it.
 pub(crate) fn plan_reached(
     plan: &super::planner::ExecutionPlan,
+    attempted: &[Mutation],
     failed: Option<&Mutation>,
 ) -> bool {
-    plan.mutations
-        .iter()
-        .all(|mutation| failed != Some(mutation) && is_unconfirmable_write(mutation))
+    plan.mutations.iter().all(|mutation| {
+        failed != Some(mutation) && is_unconfirmable_write(mutation) && attempted.contains(mutation)
+    })
 }
 
 fn is_unconfirmable_write(mutation: &Mutation) -> bool {
@@ -142,10 +147,13 @@ pub(crate) fn apply_with_backend_and_cache(
     {
         let completed_actions = index;
         let failed = planned_mutations.get(index);
+        let attempted = planned_mutations
+            .get(..=index)
+            .unwrap_or(planned_mutations.as_slice());
         let observed_after = backend.observe(&desired.interface, &desired.owner_tag).ok();
         let raced_to_desired = observed_after.as_ref().is_some_and(|observed| {
             plan_execution(desired, observed, psk_cache)
-                .is_ok_and(|remaining| plan_reached(&remaining, failed))
+                .is_ok_and(|remaining| plan_reached(&remaining, attempted, failed))
         });
         return Ok(ApplyReceipt {
             interface: desired.interface.clone(),
@@ -179,7 +187,7 @@ pub(crate) fn apply_with_backend_and_cache(
         }
     };
     let converged = plan_execution(desired, &observed_after, psk_cache)
-        .is_ok_and(|remaining| plan_reached(&remaining, None));
+        .is_ok_and(|remaining| plan_reached(&remaining, &planned_mutations, None));
     if converged {
         if let Some(cache) = psk_cache {
             cache.record_desired_interface(desired);
@@ -203,19 +211,37 @@ pub(crate) fn apply_with_backend_and_cache(
 /// Maps a backend failure onto the portable, secret-safe failure vocabulary.
 pub(crate) fn failure_category(error: &ReconcileError) -> SafeFailureCategory {
     match error {
+        ReconcileError::BackendFailure | ReconcileError::ResourceLimitExceeded => {
+            SafeFailureCategory::BackendFailure
+        }
         ReconcileError::OwnershipRequired
         | ReconcileError::Conflict
-        | ReconcileError::WrongLinkKind => SafeFailureCategory::Conflict,
-        ReconcileError::WireGuard(WireGuardValidationError::PermissionDenied) => {
-            SafeFailureCategory::PermissionDenied
-        }
-        ReconcileError::WireGuard(WireGuardValidationError::UnsupportedBackend) => {
-            SafeFailureCategory::Unsupported
-        }
-        ReconcileError::WireGuard(WireGuardValidationError::KernelRejected) => {
-            SafeFailureCategory::KernelRejected
-        }
-        _ => SafeFailureCategory::BackendFailure,
+        | ReconcileError::WrongLinkKind
+        | ReconcileError::OwnerTagMissing
+        | ReconcileError::OwnerTagForeign
+        | ReconcileError::OwnerTagDuplicated
+        | ReconcileError::UnlistedResourceOnDelete
+        | ReconcileError::InvalidDesiredState
+        | ReconcileError::DuplicateResource => SafeFailureCategory::Conflict,
+        ReconcileError::WireGuard(error) => match error {
+            WireGuardValidationError::PermissionDenied => SafeFailureCategory::PermissionDenied,
+            WireGuardValidationError::UnsupportedBackend => SafeFailureCategory::Unsupported,
+            WireGuardValidationError::KernelRejected => SafeFailureCategory::KernelRejected,
+            WireGuardValidationError::InterfaceUnavailable
+            | WireGuardValidationError::BackendFailure => SafeFailureCategory::BackendFailure,
+            WireGuardValidationError::EmptyPatch
+            | WireGuardValidationError::InvalidListenPort
+            | WireGuardValidationError::InvalidKeepalive
+            | WireGuardValidationError::EmptyPeerPatch
+            | WireGuardValidationError::TooManyAllowedIps
+            | WireGuardValidationError::DuplicateAllowedIp
+            | WireGuardValidationError::ConflictingAllowedIps
+            | WireGuardValidationError::InvalidEndpoint
+            | WireGuardValidationError::PeerAlreadyExists
+            | WireGuardValidationError::PeerNotFound
+            | WireGuardValidationError::InvalidKey
+            | WireGuardValidationError::InvalidBackendInput => SafeFailureCategory::Conflict,
+        },
     }
 }
 
@@ -227,4 +253,71 @@ pub(crate) fn plan_with_backend(
 ) -> Result<ReconcilePlanSummary, ReconcileError> {
     let observed = backend.observe(&desired.interface, &desired.owner_tag)?;
     Ok(super::planner::plan_execution(desired, &observed, psk_cache)?.summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wireguard::WireGuardValidationError;
+
+    #[test]
+    fn failure_category_maps_ownership_and_validation_failures_to_conflict() {
+        for error in [
+            ReconcileError::OwnershipRequired,
+            ReconcileError::Conflict,
+            ReconcileError::WrongLinkKind,
+            ReconcileError::OwnerTagMissing,
+            ReconcileError::OwnerTagForeign,
+            ReconcileError::OwnerTagDuplicated,
+            ReconcileError::UnlistedResourceOnDelete,
+            ReconcileError::InvalidDesiredState,
+            ReconcileError::DuplicateResource,
+        ] {
+            assert_eq!(
+                failure_category(&error),
+                SafeFailureCategory::Conflict,
+                "{error:?}"
+            );
+        }
+        for error in [
+            WireGuardValidationError::ConflictingAllowedIps,
+            WireGuardValidationError::PeerNotFound,
+            WireGuardValidationError::InvalidEndpoint,
+        ] {
+            assert_eq!(
+                failure_category(&ReconcileError::WireGuard(error)),
+                SafeFailureCategory::Conflict
+            );
+        }
+    }
+
+    #[test]
+    fn failure_category_preserves_permission_unsupported_and_kernel_outcomes() {
+        assert_eq!(
+            failure_category(&ReconcileError::WireGuard(
+                WireGuardValidationError::PermissionDenied
+            )),
+            SafeFailureCategory::PermissionDenied
+        );
+        assert_eq!(
+            failure_category(&ReconcileError::WireGuard(
+                WireGuardValidationError::UnsupportedBackend
+            )),
+            SafeFailureCategory::Unsupported
+        );
+        assert_eq!(
+            failure_category(&ReconcileError::WireGuard(
+                WireGuardValidationError::KernelRejected
+            )),
+            SafeFailureCategory::KernelRejected
+        );
+        assert_eq!(
+            failure_category(&ReconcileError::BackendFailure),
+            SafeFailureCategory::BackendFailure
+        );
+        assert_eq!(
+            failure_category(&ReconcileError::ResourceLimitExceeded),
+            SafeFailureCategory::BackendFailure
+        );
+    }
 }

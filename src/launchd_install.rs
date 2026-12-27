@@ -189,88 +189,135 @@ pub fn install(root: &Path, binary: &Path, helper: &Path) -> Result<InstalledSta
     let binary_bytes = read_owned_binary(binary)?;
     let helper_bytes = read_owned_binary(helper)?;
     let target = host_target();
-    launchd::install_to_root(
-        root,
-        env!("CARGO_PKG_VERSION"),
-        &target,
-        &binary_bytes,
-        &helper_bytes,
-    )?;
+    // Resolve and probe before touching the layout: a missing service account
+    // or unreadable launchd state refuses the install with nothing changed.
     let identity = launchd::resolve_service_identity(ServiceRole::Serve)?;
-    // Bind the identity before handing the layout to the management account:
-    // the receipt is rewritten atomically and must end up owned by the
-    // management identity that reads it, not left root-owned in its state
-    // directory.
-    launchd::bind_management_identity(root, &identity)?;
-    launchd::apply_service_ownership(root, &identity)?;
-
     let serve_registered = is_registered(ServiceRole::Serve)?;
     let netd_registered = is_registered(ServiceRole::Netd)?;
-    if serve_registered || netd_registered {
-        // Re-running the installer over an existing deployment replaces two
-        // registered jobs. Tear the old registrations down and prove they are
-        // gone before starting the new ones; otherwise launchd can keep the
-        // old processes and their socket alive during the upgrade.
-        let result = (|| -> Result<(), InstallError> {
-            if serve_registered {
-                run(LaunchctlOperation::Bootout, ServiceRole::Serve)?;
-                if is_registered(ServiceRole::Serve)? {
-                    return Err(InstallError::StillRegistered);
-                }
-            }
-            if netd_registered {
-                run(LaunchctlOperation::Bootout, ServiceRole::Netd)?;
-                if is_registered(ServiceRole::Netd)? {
-                    return Err(InstallError::StillRegistered);
-                }
-            }
-            wait_for_socket_release(root)?;
-            bootstrap_and_wait(root, &identity)
-        })();
-        if let Err(error) = result {
-            // Transactional: remove any new registrations, then put back the
-            // roles that were registered before this attempt. Restore order is
-            // netd before serve, matching the normal startup contract.
-            let _ = run(LaunchctlOperation::Bootout, ServiceRole::Serve);
-            let _ = run(LaunchctlOperation::Bootout, ServiceRole::Netd);
-            if netd_registered {
-                // The restored daemon must not race a draining replacement
-                // for the same socket.
-                let _ = wait_for_socket_release(root);
-                let _ = run(LaunchctlOperation::Bootstrap, ServiceRole::Netd);
-            }
-            if serve_registered {
-                let _ = run(LaunchctlOperation::Bootstrap, ServiceRole::Serve);
-            }
-            return Err(error);
-        }
-        return Ok(launchd::installed_status(root));
+    let snapshot = launchd::OwnedLayoutSnapshot::capture(root)?;
+
+    let layout = (|| -> Result<(), InstallError> {
+        launchd::install_to_root(
+            root,
+            env!("CARGO_PKG_VERSION"),
+            &target,
+            &binary_bytes,
+            &helper_bytes,
+        )?;
+        // Bind the identity before handing the layout to the management
+        // account: the receipt is rewritten atomically and must end up owned
+        // by the management identity that reads it, not left root-owned in
+        // its state directory.
+        launchd::bind_management_identity(root, &identity)?;
+        launchd::apply_service_ownership(root, &identity)?;
+        Ok(())
+    })();
+    if let Err(error) = layout {
+        return match snapshot.restore(root) {
+            Ok(()) => Err(error),
+            Err(_) => Err(InstallError::RollbackFailed),
+        };
     }
 
-    // The privileged daemon comes first: the management daemon retries the
-    // socket at runtime, so load order is not the only ordering guarantee.
-    if let Err(error) = bootstrap_and_wait(root, &identity) {
-        // Transactional: a half-registered deployment is rolled back rather
-        // than left with one live service. A fresh install has no prior
-        // registrations to restore.
-        let _ = run(LaunchctlOperation::Bootout, ServiceRole::Serve);
-        let _ = run(LaunchctlOperation::Bootout, ServiceRole::Netd);
-        return Err(error);
+    let result: Result<(), InstallError> = if serve_registered || netd_registered {
+        upgrade_services(root, &identity, serve_registered, netd_registered)
+    } else {
+        bootstrap_and_wait(root, &identity)
+    };
+    match result {
+        Ok(()) => Ok(launchd::installed_status(root)),
+        Err(error) => match restore_installation(
+            root,
+            &snapshot,
+            &identity,
+            serve_registered,
+            netd_registered,
+        ) {
+            Ok(()) => Err(error),
+            Err(_) => Err(InstallError::RollbackFailed),
+        },
     }
-    Ok(launchd::installed_status(root))
+}
+
+/// Tear down the previously registered roles and start the new ones.
+///
+/// The old registrations must be proven gone before anything is started;
+/// otherwise launchd can keep the old processes and their socket alive
+/// during the upgrade.
+fn upgrade_services(
+    root: &Path,
+    identity: &launchd::ServiceIdentity,
+    serve_registered: bool,
+    netd_registered: bool,
+) -> Result<(), InstallError> {
+    if serve_registered {
+        run(LaunchctlOperation::Bootout, ServiceRole::Serve)?;
+        if is_registered(ServiceRole::Serve)? {
+            return Err(InstallError::StillRegistered);
+        }
+    }
+    if netd_registered {
+        run(LaunchctlOperation::Bootout, ServiceRole::Netd)?;
+        if is_registered(ServiceRole::Netd)? {
+            return Err(InstallError::StillRegistered);
+        }
+    }
+    wait_for_socket_release(root)?;
+    bootstrap_and_wait(root, identity)
+}
+
+/// Undo a failed attempt: drop any new registrations, restore the captured
+/// layout, and put back the roles that were registered before the attempt.
+///
+/// Restore order is netd before serve, matching the normal startup contract.
+/// Any error here is reported to the caller as a rollback failure rather than
+/// discarded, so a partially restored host is never mistaken for a clean one.
+fn restore_installation(
+    root: &Path,
+    snapshot: &launchd::OwnedLayoutSnapshot,
+    identity: &launchd::ServiceIdentity,
+    serve_registered: bool,
+    netd_registered: bool,
+) -> Result<(), InstallError> {
+    for role in [ServiceRole::Serve, ServiceRole::Netd] {
+        if is_registered(role)? {
+            run(LaunchctlOperation::Bootout, role)?;
+            if is_registered(role)? {
+                return Err(InstallError::StillRegistered);
+            }
+        }
+    }
+    snapshot.restore(root)?;
+    // A draining daemon must not race the restored one for the same socket.
+    wait_for_socket_release(root)?;
+    if netd_registered {
+        run(LaunchctlOperation::Bootstrap, ServiceRole::Netd)?;
+    }
+    if serve_registered {
+        run(LaunchctlOperation::Bootstrap, ServiceRole::Serve)?;
+    }
+    if netd_registered {
+        wait_for_socket(root, identity)?;
+    }
+    Ok(())
 }
 
 /// Starts both privileged roles after any old registrations are removed.
+///
+/// The privileged daemon comes first: the management daemon retries the
+/// socket at runtime, so load order is not the only ordering guarantee. If
+/// serve cannot start, the netd registration this call created is removed
+/// and a failure to remove it is reported as a rollback failure.
 fn bootstrap_and_wait(
     root: &Path,
     identity: &launchd::ServiceIdentity,
 ) -> Result<(), InstallError> {
     run(LaunchctlOperation::Bootstrap, ServiceRole::Netd)?;
     if let Err(error) = run(LaunchctlOperation::Bootstrap, ServiceRole::Serve) {
-        // Transactional: a half-registered deployment is rolled back rather
-        // than left with one live service.
-        let _ = run(LaunchctlOperation::Bootout, ServiceRole::Netd);
-        return Err(error);
+        return match run(LaunchctlOperation::Bootout, ServiceRole::Netd) {
+            Ok(()) => Err(error),
+            Err(_) => Err(InstallError::RollbackFailed),
+        };
     }
     wait_for_socket(root, identity)
 }
@@ -327,6 +374,10 @@ pub fn uninstall(root: &Path) -> Result<(), InstallError> {
     if !nix::unistd::Uid::effective().is_root() {
         return Err(InstallError::PrivilegeRequired);
     }
+    // Verify the owned layout before stopping anything: a modified or
+    // foreign file leaves the running services untouched and reports the
+    // refusal.
+    launchd::verify_installed_root(root)?;
     // Stop the management daemon before the privileged one, and prove each
     // registration actually disappeared before removing any owned file.
     for role in [ServiceRole::Serve, ServiceRole::Netd] {

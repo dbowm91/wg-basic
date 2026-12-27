@@ -31,6 +31,7 @@ use std::{
 };
 
 use ipnet::IpNet;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Pinned upstream helper provenance.
 pub const HELPER_UPSTREAM: &str = "https://github.com/WireGuard/wireguard-go";
@@ -237,19 +238,35 @@ impl Drop for SupervisedHelper {
     }
 }
 
+/// Writes one formatted line into a string without allocating an
+/// intermediate secret-bearing `format!` string.
+fn append_fmt(out: &mut String, args: std::fmt::Arguments<'_>) {
+    use std::fmt::Write as _;
+
+    out.write_fmt(args)
+        .expect("writing to a String cannot fail");
+}
+
 /// Converts a portable base64 WireGuard key (the domain key encoding) to
 /// the lowercase hex the pinned helper speaks on its UAPI socket. Rejects
-/// anything that does not decode to exactly 32 bytes.
+/// anything that does not decode to exactly 32 bytes. The decoded key bytes
+/// are wiped when this function returns.
 pub fn base64_key_to_hex(base64_key: &str) -> Result<String, HelperError> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
-    let bytes = STANDARD
-        .decode(base64_key)
-        .map_err(|_| HelperError::UapiMalformed)?;
+    let bytes = Zeroizing::new(
+        STANDARD
+            .decode(base64_key)
+            .map_err(|_| HelperError::UapiMalformed)?,
+    );
     if bytes.len() != 32 {
         return Err(HelperError::UapiMalformed);
     }
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    let mut hex = String::with_capacity(64);
+    for byte in bytes.iter() {
+        append_fmt(&mut hex, format_args!("{byte:02x}"));
+    }
+    Ok(hex)
 }
 
 /// Renders a `set` UAPI command from typed fields. Keys arrive as base64
@@ -261,20 +278,20 @@ pub fn render_uapi_set(
     listen_port: Option<u16>,
     peer: Option<&UapiPeerConfig<'_>>,
 ) -> Result<String, HelperError> {
-    let mut out = String::from("set=1\n");
+    let mut out = Zeroizing::new(String::from("set=1\n"));
     if let Some(key) = private_key_base64 {
-        let hex = base64_key_to_hex(key)?;
-        out.push_str(&format!("private_key={hex}\n"));
+        let hex = Zeroizing::new(base64_key_to_hex(key)?);
+        append_fmt(&mut out, format_args!("private_key={}\n", hex.as_str()));
     }
     if let Some(port) = listen_port {
         if port == 0 {
             return Err(HelperError::UapiMalformed);
         }
-        out.push_str(&format!("listen_port={port}\n"));
+        append_fmt(&mut out, format_args!("listen_port={port}\n"));
     }
     if let Some(peer) = peer {
         let peer_hex = base64_key_to_hex(peer.public_key_base64)?;
-        out.push_str(&format!("public_key={peer_hex}\n"));
+        append_fmt(&mut out, format_args!("public_key={peer_hex}\n"));
         if peer.remove {
             out.push_str("remove=true\n");
         } else {
@@ -282,16 +299,19 @@ pub fn render_uapi_set(
                 if endpoint.port() == 0 {
                     return Err(HelperError::UapiMalformed);
                 }
-                out.push_str(&format!("endpoint={endpoint}\n"));
+                append_fmt(&mut out, format_args!("endpoint={endpoint}\n"));
             }
             if peer.allowed_ips.len() > MAX_UAPI_ALLOWED_IPS {
                 return Err(HelperError::UapiMalformed);
             }
             for allowed in peer.allowed_ips {
-                out.push_str(&format!("allowed_ip={allowed}\n"));
+                append_fmt(&mut out, format_args!("allowed_ip={allowed}\n"));
             }
             if let Some(keepalive) = peer.persistent_keepalive {
-                out.push_str(&format!("persistent_keepalive_interval={keepalive}\n"));
+                append_fmt(
+                    &mut out,
+                    format_args!("persistent_keepalive_interval={keepalive}\n"),
+                );
             }
         }
     }
@@ -299,7 +319,7 @@ pub fn render_uapi_set(
     if out.len() > MAX_UAPI_REQUEST {
         return Err(HelperError::UapiMalformed);
     }
-    Ok(out)
+    Ok(std::mem::take(&mut *out))
 }
 
 /// Minimal typed UAPI `get` observation (errno line + key/value section).
@@ -307,6 +327,15 @@ pub fn render_uapi_set(
 pub struct UapiDevice {
     pub errno: i64,
     pub pairs: Vec<(String, String)>,
+}
+
+impl Drop for UapiDevice {
+    fn drop(&mut self) {
+        for (key, value) in &mut self.pairs {
+            key.zeroize();
+            value.zeroize();
+        }
+    }
 }
 
 /// Parses one UAPI `get=1` response in the helper's wire shape: `key=value`
@@ -322,14 +351,19 @@ pub fn parse_uapi_get(response: &str) -> Result<UapiDevice, HelperError> {
         return Err(HelperError::UapiMalformed);
     }
     let mut lines = response.split('\n').peekable();
-    let mut pairs = Vec::new();
+    // Built directly into the returned device so an early parse failure drops
+    // (and wipes) every pair already parsed.
+    let mut device = UapiDevice {
+        errno: 0,
+        pairs: Vec::new(),
+    };
     let mut errno: Option<i64> = None;
     loop {
         let line = lines.next().ok_or(HelperError::UapiMalformed)?;
         if line.is_empty() {
             break;
         }
-        if pairs.len() > 4096 {
+        if device.pairs.len() > 4096 {
             return Err(HelperError::UapiMalformed);
         }
         if let Some(status) = line.strip_prefix("errno=") {
@@ -346,10 +380,11 @@ pub fn parse_uapi_get(response: &str) -> Result<UapiDevice, HelperError> {
         if key.is_empty() || key.len() > 128 || value.len() > 4096 {
             return Err(HelperError::UapiMalformed);
         }
-        pairs.push((key.to_owned(), value.to_owned()));
+        device.pairs.push((key.to_owned(), value.to_owned()));
     }
     let errno = errno.ok_or(HelperError::UapiMalformed)?;
-    Ok(UapiDevice { errno, pairs })
+    device.errno = errno;
+    Ok(device)
 }
 
 /// Last-handshake epoch seconds from a UAPI `get` observation. The pinned
@@ -378,13 +413,13 @@ pub fn uapi_round_trip(stream: &mut UnixStream, command: &str) -> Result<UapiDev
     stream
         .write_all(command.as_bytes())
         .map_err(|_| HelperError::UapiTransport)?;
-    let mut response = Vec::new();
-    let mut chunk = [0_u8; 4096];
+    let mut response = Zeroizing::new(Vec::new());
+    let mut chunk = Zeroizing::new([0_u8; 4096]);
     loop {
         if response.len() > MAX_UAPI_RESPONSE {
             return Err(HelperError::UapiMalformed);
         }
-        match stream.read(&mut chunk) {
+        match stream.read(&mut chunk[..]) {
             Ok(0) => break,
             Ok(n) => response.extend_from_slice(&chunk[..n]),
             Err(error)
@@ -399,7 +434,7 @@ pub fn uapi_round_trip(stream: &mut UnixStream, command: &str) -> Result<UapiDev
             break;
         }
     }
-    let text = std::str::from_utf8(&response).map_err(|_| HelperError::UapiMalformed)?;
+    let text = std::str::from_utf8(&response[..]).map_err(|_| HelperError::UapiMalformed)?;
     parse_uapi_get(text)
 }
 

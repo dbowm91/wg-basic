@@ -335,8 +335,13 @@ fn merge_patch(
     match &patch.private_key {
         FieldUpdate::Keep => {}
         FieldUpdate::Clear => {
-            if config.private_key.is_some() || config.public_key.is_some() {
-                config.private_key = None;
+            // The driver encodes an all-zero private key as "clear identity".
+            // Keep an explicit sentinel so the wire flag is emitted; the
+            // public key presence records whether an identity is installed.
+            let already_cleared =
+                config.private_key == Some([0u8; 32]) && config.public_key.is_none();
+            if !already_cleared && (config.private_key.is_some() || config.public_key.is_some()) {
+                config.private_key = Some([0u8; 32]);
                 config.public_key = None;
                 changed = true;
             }
@@ -429,17 +434,31 @@ fn update_peer(
             }
         }
     }
-    if let FieldUpdate::Set(prefixes) = &patch.allowed_ips {
-        reject_overlap_except(config, &bytes, prefixes)?;
-        let next = allowed(prefixes)?;
-        let peer = config
-            .peers
-            .iter_mut()
-            .find(|peer| peer.public_key == bytes)
-            .ok_or(WireGuardValidationError::PeerNotFound)?;
-        if peer.allowed_ips != next {
-            peer.allowed_ips = next;
-            changed = true;
+    match &patch.allowed_ips {
+        FieldUpdate::Keep => {}
+        FieldUpdate::Clear => {
+            let peer = config
+                .peers
+                .iter_mut()
+                .find(|peer| peer.public_key == bytes)
+                .ok_or(WireGuardValidationError::PeerNotFound)?;
+            if !peer.allowed_ips.is_empty() {
+                peer.allowed_ips.clear();
+                changed = true;
+            }
+        }
+        FieldUpdate::Set(prefixes) => {
+            reject_overlap_except(config, &bytes, prefixes)?;
+            let next = allowed(prefixes)?;
+            let peer = config
+                .peers
+                .iter_mut()
+                .find(|peer| peer.public_key == bytes)
+                .ok_or(WireGuardValidationError::PeerNotFound)?;
+            if peer.allowed_ips != next {
+                peer.allowed_ips = next;
+                changed = true;
+            }
         }
     }
     if let FieldUpdate::Set(seconds) = patch.persistent_keepalive_seconds {

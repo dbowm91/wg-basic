@@ -39,9 +39,9 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     MIB_IPFORWARD_ROW2, MIB_UNICASTIPADDRESS_ROW,
 };
 use windows_sys::Win32::NetworkManagement::NetManagement::{
-    NetApiBufferFree, NetUserAdd, NetUserDel, NetUserGetLocalGroups, NetUserSetInfo,
-    LG_INCLUDE_INDIRECT, LOCALGROUP_USERS_INFO_0, USER_INFO_1, USER_INFO_1003, USER_INFO_1008,
-    USER_PRIV_USER,
+    NetApiBufferFree, NetUserAdd, NetUserDel, NetUserGetInfo, NetUserGetLocalGroups,
+    NetUserSetInfo, LG_INCLUDE_INDIRECT, LOCALGROUP_USERS_INFO_0, USER_INFO_1, USER_INFO_1003,
+    USER_INFO_1008, USER_PRIV_USER,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
 use windows_sys::Win32::Security::Authorization::{
@@ -103,6 +103,9 @@ const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x00080000;
 const FILE_FLAG_OVERLAPPED: u32 = 0x40000000;
 const NERR_USER_EXISTS: u32 = 2224;
 const NERR_USER_NOT_FOUND: u32 = 2221;
+/// Well-known SID of the built-in Administrators group. It is compared by SID
+/// because the group's name is localized on non-English hosts.
+const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
 const UF_SCRIPT: u32 = 0x0001;
 const UF_NORMAL_ACCOUNT: u32 = 0x0200;
 const UF_DONT_EXPIRE_PASSWD: u32 = 0x10000;
@@ -1349,9 +1352,8 @@ fn encode_config(config: &DeviceConfig) -> Vec<u8> {
         flags |= 1 << 0;
         bytes[38..70].copy_from_slice(&key);
     }
-    if config.listen_port != 0 {
-        flags |= 1 << 2;
-    }
+    // Always send the listen port: zero explicitly clears it.
+    flags |= 1 << 2;
     flags |= 1 << 3; // replace peers
     bytes[0..4].copy_from_slice(&flags.to_le_bytes());
     bytes[4..6].copy_from_slice(&config.listen_port.to_le_bytes());
@@ -1362,18 +1364,16 @@ fn encode_config(config: &DeviceConfig) -> Vec<u8> {
         let slot = &mut bytes[start..];
         let mut peer_flags = 1u32; // public key
         slot[8..40].copy_from_slice(&peer.public_key);
+        // Presence flags are emitted for every field so a zero value clears
+        // the existing kernel field instead of leaving it untouched.
+        peer_flags |= 1 << 1; // preshared key; all-zero clears
         if let Some(key) = peer.preshared_key {
-            peer_flags |= 1 << 1;
             slot[40..72].copy_from_slice(&key);
         }
-        if peer.persistent_keepalive != 0 {
-            peer_flags |= 1 << 2;
-        }
+        peer_flags |= 1 << 2; // persistent keepalive; zero clears
         slot[72..74].copy_from_slice(&peer.persistent_keepalive.to_le_bytes());
-        if let Some(endpoint) = peer.endpoint {
-            peer_flags |= 1 << 3;
-            write_endpoint(&mut slot[76..104], endpoint);
-        }
+        peer_flags |= 1 << 3; // endpoint; 0.0.0.0:0 clears
+        write_endpoint(&mut slot[76..104], peer.endpoint);
         peer_flags |= 1 << 5; // replace allowed IPs
         slot[0..4].copy_from_slice(&peer_flags.to_le_bytes());
         slot[128..132].copy_from_slice(&(peer.allowed_ips.len() as u32).to_le_bytes());
@@ -1386,7 +1386,12 @@ fn encode_config(config: &DeviceConfig) -> Vec<u8> {
     bytes
 }
 
-fn write_endpoint(slot: &mut [u8], endpoint: SocketAddr) {
+fn write_endpoint(slot: &mut [u8], endpoint: Option<SocketAddr>) {
+    let Some(endpoint) = endpoint else {
+        // AF_INET with port zero and 0.0.0.0 is the driver's explicit clear.
+        slot[0..2].copy_from_slice(&2u16.to_le_bytes());
+        return;
+    };
     match endpoint {
         SocketAddr::V4(addr) => {
             slot[0..2].copy_from_slice(&2u16.to_le_bytes());
@@ -1499,6 +1504,9 @@ fn decode_config(bytes: &[u8]) -> Result<DeviceConfig, SysError> {
 fn read_endpoint(slot: &[u8]) -> Option<SocketAddr> {
     let family = u16::from_le_bytes(slot[0..2].try_into().ok()?);
     let port = u16::from_be_bytes(slot[2..4].try_into().ok()?);
+    if port == 0 {
+        return None;
+    }
     match family {
         2 => {
             let octets: [u8; 4] = slot[4..8].try_into().ok()?;
@@ -1817,6 +1825,10 @@ pub fn delete_nat(name: &str) -> Result<(), SysError> {
 
 pub fn install_filter(name: &str, listen_port: u16) -> Result<(), SysError> {
     nat::install_filter(name, listen_port)
+}
+
+pub fn filter_installed(name: &str, listen_port: u16) -> Result<bool, SysError> {
+    nat::filter_installed(name, listen_port)
 }
 
 pub fn delete_filter(name: &str) -> Result<(), SysError> {
@@ -2401,10 +2413,33 @@ pub fn delete_local_user(name: &str) -> Result<(), SysError> {
     }
 }
 
+/// Whether the local account exists, without reading or changing its
+/// properties. NetUserGetInfo level 0 returns only the account name.
+pub fn local_user_exists(name: &str) -> Result<bool, SysError> {
+    let name_w = wide(name);
+    unsafe {
+        let mut buffer: *mut u8 = ptr::null_mut();
+        let code = NetUserGetInfo(ptr::null(), name_w.as_ptr(), 0, &mut buffer);
+        if code == NERR_USER_NOT_FOUND {
+            return Ok(false);
+        }
+        if code != 0 {
+            return Err(SysError::os("NetUserGetInfo", code));
+        }
+        if !buffer.is_null() {
+            NetApiBufferFree(buffer.cast());
+        }
+        Ok(true)
+    }
+}
+
+/// Whether the account belongs to the built-in Administrators group,
+/// identified by its well-known SID so localized group names are recognized.
 pub fn account_in_administrators(account: &str) -> Result<bool, SysError> {
     let name_w = wide(account);
+    let mut memberships: Vec<String> = Vec::new();
     unsafe {
-        let mut buffer = ptr::null_mut();
+        let mut buffer: *mut u8 = ptr::null_mut();
         let mut entries = 0u32;
         let mut total = 0u32;
         let code = NetUserGetLocalGroups(
@@ -2420,22 +2455,35 @@ pub fn account_in_administrators(account: &str) -> Result<bool, SysError> {
         if code != 0 {
             return Err(SysError::os("NetUserGetLocalGroups", code));
         }
-        let groups =
-            std::slice::from_raw_parts(buffer as *const LOCALGROUP_USERS_INFO_0, entries as usize);
-        let mut found = false;
-        for group in groups {
-            let mut len = 0usize;
-            while *group.lgrui0_name.add(len) != 0 {
-                len += 1;
-            }
-            let text = String::from_utf16_lossy(std::slice::from_raw_parts(group.lgrui0_name, len));
-            if text.eq_ignore_ascii_case("Administrators") {
-                found = true;
+        if !buffer.is_null() && entries > 0 {
+            let groups = std::slice::from_raw_parts(
+                buffer as *const LOCALGROUP_USERS_INFO_0,
+                entries as usize,
+            );
+            for group in groups {
+                if group.lgrui0_name.is_null() {
+                    continue;
+                }
+                let mut len = 0usize;
+                while *group.lgrui0_name.add(len) != 0 {
+                    len += 1;
+                }
+                memberships.push(String::from_utf16_lossy(std::slice::from_raw_parts(
+                    group.lgrui0_name,
+                    len,
+                )));
             }
         }
-        NetApiBufferFree(buffer.cast());
-        Ok(found)
+        if !buffer.is_null() {
+            NetApiBufferFree(buffer.cast());
+        }
     }
+    for group in memberships {
+        if lookup_account_sid(&group)? == ADMINISTRATORS_SID {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[allow(non_snake_case, dead_code)]
@@ -2913,6 +2961,48 @@ mod nat {
         delete_filter_on(&connection, name)
     }
 
+    /// Whether an enabled inbound allow rule with this display name exists for
+    /// UDP on the given listen port. The rule's protocol and port live on the
+    /// associated MSFT_NetProtocolPortFilter, matched by InstanceID.
+    pub fn filter_installed(name: &str, listen_port: u16) -> Result<bool, SysError> {
+        let connection = connect()?;
+        let query = format!(
+            "SELECT InstanceID FROM MSFT_NetFirewallRule WHERE DisplayName = '{name}' AND Direction = 1 AND Action = 2 AND Enabled = 1"
+        );
+        let rules: Vec<FilterRuleRow> = connection
+            .raw_query(&query)
+            .map_err(|error| explain("MSFT_NetFirewallRule query", error))?;
+        let port = listen_port.to_string();
+        for rule in rules {
+            let filter_query = format!(
+                "SELECT Protocol, LocalPort FROM MSFT_NetProtocolPortFilter WHERE InstanceID = \"{}\"",
+                wql_string(&rule.instance_id)
+            );
+            let filters: Vec<PortFilterRow> = connection
+                .raw_query(&filter_query)
+                .map_err(|error| explain("MSFT_NetProtocolPortFilter query", error))?;
+            for filter in filters {
+                let protocol_matches = filter
+                    .protocol
+                    .as_deref()
+                    .is_some_and(|value| value.eq_ignore_ascii_case("UDP"));
+                let port_matches = filter
+                    .local_port
+                    .as_deref()
+                    .is_some_and(|ports| ports.iter().any(|value| value == &port));
+                if protocol_matches && port_matches {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Escapes a value inside a WQL double-quoted string literal.
+    fn wql_string(value: &str) -> String {
+        value.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
     /// Deletes every rule with this display name. Absent rules are success so
     /// teardown and replacement are idempotent.
     fn delete_filter_on(connection: &WMIConnection, name: &str) -> Result<(), SysError> {
@@ -2972,6 +3062,21 @@ mod nat {
     }
 
     #[derive(Deserialize)]
+    struct FilterRuleRow {
+        #[serde(rename = "InstanceID")]
+        instance_id: String,
+    }
+
+    #[derive(Deserialize)]
+    #[allow(non_snake_case)]
+    struct PortFilterRow {
+        #[serde(default)]
+        Protocol: Option<String>,
+        #[serde(default)]
+        LocalPort: Option<Vec<String>>,
+    }
+
+    #[derive(Deserialize)]
     #[allow(non_camel_case_types)]
     struct MSFT_NetFirewallRule {
         #[serde(default)]
@@ -3010,5 +3115,45 @@ mod tests {
         many_allowed[72..76].copy_from_slice(&1u32.to_le_bytes());
         many_allowed[80 + 128..80 + 132].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_config(&many_allowed).is_err());
+    }
+
+    #[test]
+    fn encode_config_emits_explicit_clears() {
+        let config = DeviceConfig {
+            private_key: Some([0u8; 32]),
+            public_key: None,
+            listen_port: 0,
+            peers: vec![PeerConfig {
+                public_key: [7u8; 32],
+                preshared_key: None,
+                persistent_keepalive: 0,
+                endpoint: None,
+                allowed_ips: Vec::new(),
+                tx_bytes: 0,
+                rx_bytes: 0,
+                last_handshake: 0,
+            }],
+        };
+        let bytes = encode_config(&config);
+        let flags = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        assert_eq!(flags & 0b1111, (1 << 1) | (1 << 2) | (1 << 3));
+        assert!(bytes[6..38].iter().all(|byte| *byte == 0));
+        let peer_flags = u32::from_le_bytes(bytes[80..84].try_into().unwrap());
+        assert_eq!(
+            peer_flags & ((1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5)),
+            (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5)
+        );
+        let keepalive = u16::from_le_bytes(bytes[80 + 72..80 + 74].try_into().unwrap());
+        assert_eq!(keepalive, 0);
+        let endpoint_family = u16::from_le_bytes(bytes[80 + 76..80 + 78].try_into().unwrap());
+        assert_eq!(endpoint_family, 2);
+        let allowed_count = u32::from_le_bytes(bytes[80 + 128..80 + 132].try_into().unwrap());
+        assert_eq!(allowed_count, 0);
+        let decoded = decode_config(&bytes).unwrap();
+        assert_eq!(decoded.listen_port, 0);
+        assert_eq!(decoded.public_key, None);
+        assert_eq!(decoded.peers.len(), 1);
+        assert_eq!(decoded.peers[0].endpoint, None);
+        assert_eq!(decoded.peers[0].preshared_key, None);
     }
 }

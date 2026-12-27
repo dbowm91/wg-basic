@@ -345,12 +345,20 @@ impl FirewallService {
         } else {
             pf::RequiredAttachments::FILTER_ONLY
         };
+        // A product-owned anchor file whose content no longer matches the
+        // desired rules is stale product state: apply replaces it. Only a
+        // foreign anchor is fail-closed drift.
+        let anchor_file_owned = pfctl::read_anchor_file(&anchor)
+            .ok()
+            .flatten()
+            .is_some_and(|content| pf::owns_anchor_file(&content, installation_id));
         gateway_verdict(
             forwarding_ok,
             &anchor,
             observation.as_ref(),
             expected.as_ref(),
             required,
+            anchor_file_owned,
         )
     }
 
@@ -583,6 +591,7 @@ fn gateway_verdict(
     observation: Option<&pfctl::PfObservation>,
     expected: Option<&pf::PfRuleSet>,
     required: pf::RequiredAttachments,
+    anchor_file_owned: bool,
 ) -> GatewayVerdict {
     if !forwarding_ok {
         return GatewayVerdict::ForwardingDisabled;
@@ -607,17 +616,21 @@ fn gateway_verdict(
         return GatewayVerdict::AttachmentMissing;
     }
     // An anchor that holds no rules at all is not drift: it is an anchor the
-    // product has yet to install into. An anchor that holds rules the product
-    // did not render is drift, and the two classes are checked separately
-    // because the NAT table is a different table.
-    if let Some(content) = observation.anchor_filter.as_deref() {
-        if !content.trim().is_empty() && !pf::anchor_content_matches(content, expected) {
-            return GatewayVerdict::FilterDrift;
+    // product has yet to install into. An anchor holding rules the product
+    // did not render is drift, unless the anchor file itself carries the
+    // product's ownership marker: then the loaded rules are stale product
+    // content that apply replaces. The two rule classes are checked
+    // separately because the NAT table is a different table.
+    if !anchor_file_owned {
+        if let Some(content) = observation.anchor_filter.as_deref() {
+            if !content.trim().is_empty() && !pf::anchor_content_matches(content, expected) {
+                return GatewayVerdict::FilterDrift;
+            }
         }
-    }
-    if let Some(content) = observation.anchor_nat.as_deref() {
-        if !content.trim().is_empty() && !pf::nat_content_matches(content, expected) {
-            return GatewayVerdict::NatDrift;
+        if let Some(content) = observation.anchor_nat.as_deref() {
+            if !content.trim().is_empty() && !pf::nat_content_matches(content, expected) {
+                return GatewayVerdict::NatDrift;
+            }
         }
     }
     GatewayVerdict::Ready
@@ -930,6 +943,7 @@ mod tests {
                 Some(&attached),
                 Some(&expected),
                 pf::RequiredAttachments::FILTER_AND_NAT,
+                false,
             ),
             GatewayVerdict::ForwardingDisabled
         );
@@ -941,6 +955,7 @@ mod tests {
                 Some(&attached),
                 None,
                 pf::RequiredAttachments::FILTER_AND_NAT,
+                false,
             ),
             GatewayVerdict::TunnelUnavailable
         );
@@ -952,6 +967,7 @@ mod tests {
                 None,
                 Some(&expected),
                 pf::RequiredAttachments::FILTER_AND_NAT,
+                false,
             ),
             GatewayVerdict::ApplyRefused
         );
@@ -971,6 +987,7 @@ mod tests {
                 Some(&filter_only),
                 Some(&expected),
                 pf::RequiredAttachments::FILTER_AND_NAT,
+                false,
             ),
             GatewayVerdict::AttachmentMissing
         );
@@ -984,6 +1001,7 @@ mod tests {
                 Some(&attached),
                 Some(&expected),
                 pf::RequiredAttachments::FILTER_AND_NAT,
+                false,
             ),
             GatewayVerdict::Ready
         );
@@ -1005,6 +1023,7 @@ mod tests {
                 Some(&filter_drifted),
                 Some(&expected),
                 pf::RequiredAttachments::FILTER_AND_NAT,
+                false,
             ),
             GatewayVerdict::FilterDrift
         );
@@ -1023,6 +1042,7 @@ mod tests {
                 Some(&nat_drifted),
                 Some(&expected),
                 pf::RequiredAttachments::FILTER_AND_NAT,
+                false,
             ),
             GatewayVerdict::NatDrift
         );
@@ -1047,6 +1067,7 @@ mod tests {
                 Some(&filter_only),
                 Some(&expected),
                 pf::RequiredAttachments::FILTER_ONLY,
+                false,
             ),
             GatewayVerdict::Ready
         );
@@ -1065,8 +1086,71 @@ mod tests {
                 Some(&stale_nat),
                 Some(&expected),
                 pf::RequiredAttachments::FILTER_ONLY,
+                false,
             ),
             GatewayVerdict::NatDrift
+        );
+    }
+
+    #[test]
+    fn an_owned_stale_anchor_is_ready_for_replacement() {
+        let anchor = pf::anchor_name(installation());
+        let expected =
+            render_gateway_rules(&gateway_policy(), "utun7").expect("token-safe fixture");
+        let attached = pfctl::PfObservation {
+            parent_filter: format!("anchor \"com.apple/*\" all\nanchor \"{anchor}\" all\n"),
+            parent_nat: format!("nat-anchor \"com.apple/*\" all\nnat-anchor \"{anchor}\" all\n"),
+            anchor_filter: Some(
+                "pass in on utun7 inet from 10.99.0.0/24 to any flags S/SA keep state\n".to_owned(),
+            ),
+            anchor_nat: Some(
+                "nat on en0 inet from 10.99.0.0/24 to any -> (en0) round-robin\n".to_owned(),
+            ),
+        };
+        // Foreign anchor content is drift.
+        assert_eq!(
+            gateway_verdict(
+                true,
+                &anchor,
+                Some(&attached),
+                Some(&expected),
+                pf::RequiredAttachments::FILTER_AND_NAT,
+                false,
+            ),
+            GatewayVerdict::FilterDrift
+        );
+        // The same content behind the product's ownership marker is stale
+        // product state that apply is allowed to replace.
+        let owned_content = pf::anchor_file_content(installation(), &expected);
+        assert!(pf::owns_anchor_file(&owned_content, installation()));
+        assert_eq!(
+            gateway_verdict(
+                true,
+                &anchor,
+                Some(&attached),
+                Some(&expected),
+                pf::RequiredAttachments::FILTER_AND_NAT,
+                true,
+            ),
+            GatewayVerdict::Ready
+        );
+        // Ownership does not waive the administrator's parent attachment.
+        let unattached = pfctl::PfObservation {
+            parent_filter: "anchor \"com.apple/*\" all\n".to_owned(),
+            parent_nat: "nat-anchor \"com.apple/*\" all\n".to_owned(),
+            anchor_filter: attached.anchor_filter.clone(),
+            anchor_nat: attached.anchor_nat.clone(),
+        };
+        assert_eq!(
+            gateway_verdict(
+                true,
+                &anchor,
+                Some(&unattached),
+                Some(&expected),
+                pf::RequiredAttachments::FILTER_AND_NAT,
+                true,
+            ),
+            GatewayVerdict::AttachmentMissing
         );
     }
 

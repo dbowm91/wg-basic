@@ -437,7 +437,8 @@ impl<'a> ProductService<'a> {
         // The server's own address is allocated from the same pool as client
         // addresses, so the two can never collide.
         let server_ipv4 = match server_address {
-            Some(IpAddr::V4(v4)) => v4,
+            Some(IpAddr::V4(v4)) => AllocationContext::new(IpNet::V4(ipv4_prefix))?
+                .allocate(AddressRequest::Requested(v4))?,
             Some(IpAddr::V6(_)) => {
                 return Err(ProductError::Allocation(super::AllocationError::NotIpv4))
             }
@@ -629,6 +630,19 @@ impl<'a> ProductService<'a> {
             advertised_endpoint,
             amnezia_profile,
         } = command;
+
+        let candidate_prefix = tunnel_prefix.network();
+        if loaded.state.interfaces.iter().any(|interface| {
+            interface.tunnel_prefixes.iter().any(|prefix| {
+                let existing = prefix.network();
+                existing.contains(&candidate_prefix.addr())
+                    || candidate_prefix.contains(&existing.addr())
+            })
+        }) {
+            return Err(ProductError::InvalidAmneziaSetup(
+                "tunnel prefix overlaps an existing interface pool",
+            ));
+        }
 
         let ipv4_prefix = match tunnel_prefix.network() {
             IpNet::V4(v4) => v4,

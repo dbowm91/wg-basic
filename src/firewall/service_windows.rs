@@ -4,7 +4,7 @@
 //! that object. `table_changed` stays false: there is no nftables table.
 
 use super::policy::{
-    DesiredNetworkPolicy, FirewallActionKind, FirewallApplyReceipt, FirewallError,
+    DesiredNetworkPolicy, FirewallActionKind, FirewallApplyReceipt, FirewallError, FirewallFailure,
     FirewallPlanSummary, Ipv4Forwarding, NatMode,
 };
 use crate::domain::{InstallationId, InterfaceName, NetworkPolicyMode};
@@ -79,9 +79,14 @@ impl FirewallService {
                 return Err(FirewallError::Unsupported);
             }
         }
+        let live_ipv4 = wg_basic_win32_sys::ipv4_forwarding_enabled()
+            .map_err(|_| FirewallError::BackendFailure)?;
+        let observed_ipv6 = wg_basic_win32_sys::ipv6_forwarding_enabled()
+            .map_err(|_| FirewallError::BackendFailure)?;
         let actions = if policy.is_some_and(|policy| {
             policy.mode == NetworkPolicyMode::Gateway
                 && policy.ipv4_forwarding == Ipv4Forwarding::Required
+                && !live_ipv4
         }) {
             vec![FirewallActionKind::EnableIpv4Forwarding]
         } else {
@@ -94,8 +99,8 @@ impl FirewallService {
             required_filter_rules: Vec::new(),
             routed_lan: None,
             gateway: None,
-            observed_ipv4_forwarding: None,
-            observed_ipv6_forwarding: None,
+            observed_ipv4_forwarding: Some(live_ipv4),
+            observed_ipv6_forwarding: observed_ipv6,
         })
     }
 
@@ -174,6 +179,17 @@ impl FirewallService {
         let old_filter_port = prior_filter
             .as_deref()
             .and_then(|old| prior_filter_port(prior_receipt.as_ref(), old));
+        let nat_candidates: Vec<String> = if masquerade {
+            Vec::new()
+        } else {
+            let mut candidates = vec![owned_nat.clone()];
+            if let Some(recorded) = &prior_nat {
+                if !candidates.contains(recorded) {
+                    candidates.push(recorded.clone());
+                }
+            }
+            candidates
+        };
         let mut changes = GatewayChanges::default();
         let outcome = (|| -> Result<(), FirewallError> {
             if let Some(value) = forwarding.set_to {
@@ -206,21 +222,15 @@ impl FirewallService {
                     None => {}
                 }
             } else {
-                let mut candidates = vec![owned_nat.clone()];
-                if let Some(recorded) = &prior_nat {
-                    if !candidates.contains(recorded) {
-                        candidates.push(recorded.clone());
-                    }
-                }
-                for candidate in candidates {
-                    let Some(observed) = existing.iter().find(|nat| nat.name == candidate) else {
+                for candidate in &nat_candidates {
+                    let Some(observed) = existing.iter().find(|nat| &nat.name == candidate) else {
                         continue;
                     };
-                    wg_basic_win32_sys::delete_nat(&candidate)
+                    wg_basic_win32_sys::delete_nat(candidate)
                         .map_err(|_| FirewallError::BackendFailure)?;
                     changes
                         .deleted_nats
-                        .push((candidate, observed.internal_prefix.clone()));
+                        .push((candidate.clone(), observed.internal_prefix.clone()));
                 }
             }
             match prior_filter.as_deref() {
@@ -260,17 +270,41 @@ impl FirewallService {
             );
             return Err(error);
         }
+        // Read every requested effect back before reporting success. A write
+        // that is silently ignored or did not take effect is a failed
+        // verification, not an applied policy.
+        let expected_forwarding = if policy.ipv4_forwarding == Ipv4Forwarding::Required {
+            true
+        } else {
+            forwarding.set_to.unwrap_or(live_forwarding)
+        };
+        let actions = if policy.ipv4_forwarding == Ipv4Forwarding::Required && !live_forwarding {
+            vec![FirewallActionKind::EnableIpv4Forwarding]
+        } else {
+            Vec::new()
+        };
+        let (status, failure) = match verify_gateway(
+            prefix.as_deref(),
+            &owned_nat,
+            &nat_candidates,
+            &new_filter,
+            new_port,
+            expected_forwarding,
+        ) {
+            Ok(true) => (ApplyStatus::Applied, None),
+            Ok(false) => (
+                ApplyStatus::VerificationFailed,
+                Some(FirewallFailure::BackendFailure),
+            ),
+            Err(error) => (ApplyStatus::PartialFailure, Some(failure_from(&error))),
+        };
         Ok(FirewallApplyReceipt {
             wireguard_interface: interface.clone(),
-            status: ApplyStatus::Applied,
-            actions: if policy.ipv4_forwarding == Ipv4Forwarding::Required {
-                vec![FirewallActionKind::EnableIpv4Forwarding]
-            } else {
-                Vec::new()
-            },
+            status,
+            actions,
             forwarding_changed: forwarding.set_to.is_some(),
             table_changed: false,
-            failure: None,
+            failure,
             warnings: Vec::new(),
         })
     }
@@ -368,6 +402,77 @@ fn rollback(
         None => {
             let _ = std::fs::remove_file(receipt_path());
         }
+    }
+}
+
+/// Re-observes forwarding, WinNAT, and the firewall filter after apply.
+///
+/// Returns `Ok(false)` when an observed value differs from the requested one.
+/// An observation error is an `Err` so the caller can report the failure
+/// category instead of claiming a verified result.
+fn verify_gateway(
+    prefix: Option<&str>,
+    owned_nat: &str,
+    deleted_nats: &[String],
+    filter_name: &str,
+    filter_port: u16,
+    expected_forwarding: bool,
+) -> Result<bool, FirewallError> {
+    let live_forwarding =
+        wg_basic_win32_sys::ipv4_forwarding_enabled().map_err(|_| FirewallError::BackendFailure)?;
+    if live_forwarding != expected_forwarding {
+        return Ok(false);
+    }
+    let nats: Vec<ObservedNat> = wg_basic_win32_sys::list_nats()
+        .map_err(|_| FirewallError::BackendFailure)?
+        .into_iter()
+        .map(|nat| ObservedNat {
+            name: nat.name,
+            internal_prefix: nat.internal_prefix,
+        })
+        .collect();
+    match prefix {
+        Some(prefix) => {
+            let matches = nats.len() == 1
+                && nats
+                    .first()
+                    .is_some_and(|nat| nat.name == owned_nat && nat.internal_prefix == prefix);
+            if !matches {
+                return Ok(false);
+            }
+        }
+        None => {
+            if nats
+                .iter()
+                .any(|nat| deleted_nats.iter().any(|name| name == &nat.name))
+            {
+                return Ok(false);
+            }
+        }
+    }
+    wg_basic_win32_sys::filter_installed(filter_name, filter_port)
+        .map_err(|_| FirewallError::BackendFailure)
+}
+
+fn failure_from(error: &FirewallError) -> FirewallFailure {
+    match error {
+        FirewallError::PermissionDenied => FirewallFailure::PermissionDenied,
+        FirewallError::Unsupported => FirewallFailure::Unsupported,
+        FirewallError::TableOwnershipConflict
+        | FirewallError::LegacyTableOwnership
+        | FirewallError::ForeignNetNat
+        | FirewallError::AnchorConflict => FirewallFailure::Conflict,
+        FirewallError::InvalidPolicy
+        | FirewallError::BackendFailure
+        | FirewallError::ResourceLimitExceeded => FirewallFailure::BackendFailure,
+        FirewallError::ForwardingDisabled
+        | FirewallError::FilterMissing
+        | FirewallError::FilterDrift
+        | FirewallError::MissingReturnRoute
+        | FirewallError::RouteConflict
+        | FirewallError::GatewayAttachmentMissing
+        | FirewallError::NatDrift
+        | FirewallError::UnsupportedTopology => FirewallFailure::Unsupported,
     }
 }
 

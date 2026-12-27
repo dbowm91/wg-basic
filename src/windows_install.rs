@@ -45,7 +45,7 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
     }
     let license_path = dll.with_file_name(windows::LICENSE_NAME);
     let license_bytes = read_optional_regular_file(&license_path, "LICENSE.txt")?;
-    let receipt = windows::InstallReceipt {
+    let mut receipt = windows::InstallReceipt {
         schema: windows::INSTALL_RECEIPT_SCHEMA,
         product: crate::release::PRODUCT_ID.to_owned(),
         version: crate::release::PACKAGE_VERSION.to_owned(),
@@ -54,9 +54,14 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
         license_sha256: license_bytes
             .as_ref()
             .map(|bytes| windows::sha256_hex(bytes)),
+        serve_account_created: false,
     };
     receipt.validate().map_err(|reason| reason.to_owned())?;
     let previous_receipt = read_receipt_file()?;
+    let prior_account_owned = previous_receipt
+        .as_ref()
+        .is_some_and(|receipt| receipt.serve_account_created);
+    let mut account_owned = prior_account_owned;
     let actions = plan_layout(
         &receipt,
         previous_receipt.as_ref(),
@@ -84,6 +89,18 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
             .map_err(|error| format!("querying serve service: {error}"))?;
         let netd_registered = wg_basic_win32_sys::service_exists(windows::NETD_SERVICE)
             .map_err(|error| format!("querying netd service: {error}"))?;
+        // A fresh install must not silently adopt and reset an unrelated
+        // pre-existing local account with the serve account's name.
+        if !serve_registered {
+            let account_exists = wg_basic_win32_sys::local_user_exists(windows::SERVE_ACCOUNT)
+                .map_err(|error| format!("querying serve account: {error}"))?;
+            if account_exists && !prior_account_owned {
+                return Err(
+                    "local account wg-basic already exists and is not owned by this installation"
+                        .into(),
+                );
+            }
+        }
         if serve_registered
             && wg_basic_win32_sys::service_running(windows::SERVE_SERVICE)
                 .map_err(|error| format!("querying serve service state: {error}"))?
@@ -101,8 +118,12 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
                 .map_err(|error| format!("stopping netd service: {error}"))?;
         }
         if !serve_registered {
-            created_user = wg_basic_win32_sys::create_local_user(windows::SERVE_ACCOUNT, &password)
+            let created = wg_basic_win32_sys::create_local_user(windows::SERVE_ACCOUNT, &password)
                 .map_err(|error| error.to_string())?;
+            if created {
+                created_user = true;
+                account_owned = true;
+            }
         }
         // The management account must remain a standard user on upgrades too;
         // an account added to Administrators after installation would otherwise
@@ -180,6 +201,7 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
         started_serve = true;
         wg_basic_win32_sys::start_service(windows::SERVE_SERVICE)
             .map_err(|error| format!("starting serve service: {error}"))?;
+        receipt.serve_account_created = account_owned;
         let receipt_bytes = serde_json::to_vec(&receipt)
             .map_err(|error| format!("encoding installation receipt: {error}"))?;
         write_receipt_atomic(&receipt_bytes)?;
@@ -324,9 +346,13 @@ pub fn uninstall() -> Result<(), String> {
         .map_err(|error| format!("deleting serve service: {error}"))?;
     wg_basic_win32_sys::delete_service(windows::NETD_SERVICE)
         .map_err(|error| format!("deleting netd service: {error}"))?;
-    // Local-user deletion is idempotent: absent is success.
-    wg_basic_win32_sys::delete_local_user(windows::SERVE_ACCOUNT)
-        .map_err(|error| format!("deleting serve account: {error}"))?;
+    // Only an account this installation created is removed; a pre-existing
+    // account adopted by an older installation is preserved. Deletion is
+    // idempotent: absent is success.
+    if receipt.serve_account_created {
+        wg_basic_win32_sys::delete_local_user(windows::SERVE_ACCOUNT)
+            .map_err(|error| format!("deleting serve account: {error}"))?;
+    }
     for (name, expected) in owned {
         if expected.is_none() {
             continue;

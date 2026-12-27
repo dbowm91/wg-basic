@@ -416,7 +416,7 @@ impl DarwinNetworkBackend {
         let wireguard = Some(
             self.wireguard
                 .observe_device(interface)
-                .map_err(|_| ReconcileError::BackendFailure)?,
+                .map_err(ReconcileError::WireGuard)?,
         );
 
         Ok(ObservedManagedInterface {
@@ -451,7 +451,7 @@ impl DarwinNetworkBackend {
                 .wireguard
                 .apply_patch(interface, patch)
                 .map(|_| ())
-                .map_err(|_| ReconcileError::BackendFailure),
+                .map_err(ReconcileError::WireGuard),
             Mutation::AddAddress(address) => {
                 let utun = self.managed_device(interface)?;
                 wg_basic_darwin_sys::add_address(&utun, address)

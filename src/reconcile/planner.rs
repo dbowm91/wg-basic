@@ -320,9 +320,15 @@ fn plan_routes(
             .iter()
             .filter(|current| current.output_interface == observed.ifindex)
             .collect::<Vec<_>>();
-        let exact = managed_destination
-            .iter()
-            .any(|current| current.gateway == route.gateway);
+        let induced_by_desired_address = route.gateway.is_none()
+            && desired.addresses.iter().any(|address| {
+                address.presence == ResourcePresence::Present
+                    && address.address.trunc() == route.destination.network()
+            });
+        let exact = induced_by_desired_address
+            || managed_destination
+                .iter()
+                .any(|current| current.gateway == route.gateway);
         match route.presence {
             ResourcePresence::Present if exact => {}
             ResourcePresence::Present if !same_destination.is_empty() => {
@@ -425,6 +431,21 @@ fn plan_wireguard(
             }
         }
     }
+    if desired_wg.manage_all_peers {
+        let mut unknown = current_peers
+            .iter()
+            .filter(|peer| !desired_keys.contains(peer.public_key.expose()))
+            .map(|peer| peer.public_key.clone())
+            .collect::<Vec<_>>();
+        unknown.sort_by(|left, right| left.expose().cmp(right.expose()));
+        for public_key in unknown {
+            mutations.push(Mutation::ConfigureWireGuard(WireGuardDevicePatch {
+                private_key: FieldUpdate::Keep,
+                listen_port: FieldUpdate::Keep,
+                peer: Some(PeerMutation::Remove { public_key }),
+            }));
+        }
+    }
     let mut peers = desired_wg.peers.iter().collect::<Vec<_>>();
     peers.sort_by(|left, right| left.public_key.expose().cmp(right.public_key.expose()));
     for peer in peers {
@@ -499,21 +520,6 @@ fn plan_wireguard(
                     }));
                 }
             }
-        }
-    }
-    if desired_wg.manage_all_peers {
-        let mut unknown = current_peers
-            .iter()
-            .filter(|peer| !desired_keys.contains(peer.public_key.expose()))
-            .map(|peer| peer.public_key.clone())
-            .collect::<Vec<_>>();
-        unknown.sort_by(|left, right| left.expose().cmp(right.expose()));
-        for public_key in unknown {
-            mutations.push(Mutation::ConfigureWireGuard(WireGuardDevicePatch {
-                private_key: FieldUpdate::Keep,
-                listen_port: FieldUpdate::Keep,
-                peer: Some(PeerMutation::Remove { public_key }),
-            }));
         }
     }
     Ok(())
@@ -730,6 +736,102 @@ mod tests {
     }
 
     #[test]
+    fn unknown_peers_are_removed_before_a_desired_peer_takes_over_their_addresses() {
+        let keypair = crate::wireguard::generate_keypair().unwrap();
+        let public_key = derive_public_key(&keypair.private_key).unwrap();
+        let old_keypair = crate::wireguard::generate_keypair().unwrap();
+        let old_key = derive_public_key(&old_keypair.private_key).unwrap();
+        let new_key =
+            PublicKey::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()).unwrap();
+        let allowed_ips: Vec<NetworkPrefix> = vec!["10.9.0.2/32".parse().unwrap()];
+        let mut wanted = DesiredManagedInterface {
+            addresses: Vec::new(),
+            routes: Vec::new(),
+            ..desired()
+        };
+        wanted.wireguard = Some(DesiredWireGuardConfiguration {
+            private_key: keypair.private_key,
+            listen_port: 51820,
+            peers: vec![DesiredManagedPeer {
+                public_key: new_key,
+                preshared_key: None,
+                allowed_ips: allowed_ips.clone(),
+                persistent_keepalive_seconds: None,
+                endpoint: None,
+            }],
+            manage_all_peers: true,
+        });
+        let mut state = observed();
+        state.admin_up = Some(true);
+        state.wireguard = Some(ObservedWireGuardDevice {
+            interface: name(),
+            public_key: Some(public_key),
+            listen_port: Some(51820),
+            peers: vec![crate::wireguard::ObservedWireGuardPeer {
+                public_key: old_key,
+                allowed_ips,
+                persistent_keepalive_seconds: None,
+                endpoint: None,
+                latest_handshake: None,
+                rx_bytes: None,
+                tx_bytes: None,
+                preshared_key_configured: false,
+            }],
+        });
+        let planned = plan_execution(&wanted, &state, None).unwrap();
+        let remove = planned
+            .mutations
+            .iter()
+            .position(|mutation| {
+                matches!(
+                    mutation,
+                    Mutation::ConfigureWireGuard(WireGuardDevicePatch {
+                        peer: Some(PeerMutation::Remove { .. }),
+                        ..
+                    })
+                )
+            })
+            .expect("the unknown peer is removed");
+        let add = planned
+            .mutations
+            .iter()
+            .position(|mutation| {
+                matches!(
+                    mutation,
+                    Mutation::ConfigureWireGuard(WireGuardDevicePatch {
+                        peer: Some(PeerMutation::Add(_)),
+                        ..
+                    })
+                )
+            })
+            .expect("the desired peer is added");
+        assert!(
+            remove < add,
+            "the old peer must release the prefix before the new peer claims it"
+        );
+    }
+
+    #[test]
+    fn a_route_induced_by_a_desired_address_is_already_present() {
+        let mut wanted = desired();
+        wanted.routes = vec![ManagedRoute {
+            destination: "10.0.0.0/24".parse().unwrap(),
+            gateway: None,
+            presence: ResourcePresence::Present,
+        }];
+        let mut state = observed();
+        state.admin_up = Some(true);
+        state.addresses = vec!["10.0.0.1/24".parse().unwrap()];
+        let plan = plan_execution(&wanted, &state, None).unwrap();
+        assert!(plan.mutations.is_empty(), "{:?}", plan.mutations);
+
+        let mut via_gateway = wanted;
+        via_gateway.routes[0].gateway = Some("10.0.0.254".parse().unwrap());
+        let plan = plan_execution(&via_gateway, &state, None).unwrap();
+        assert!(matches!(plan.mutations.as_slice(), [Mutation::AddRoute(_)]));
+    }
+
+    #[test]
     fn telemetry_only_wireguard_changes_do_not_create_mutations() {
         let keypair = crate::wireguard::generate_keypair().unwrap();
         let public_key = derive_public_key(&keypair.private_key).unwrap();
@@ -908,19 +1010,37 @@ mod tests {
             crate::domain::AmneziaInterfaceProfile::recommended(),
         );
         let plan = super::execution_plan(&wanted, vec![unconfirmable.clone()]);
-        assert!(super::super::apply::plan_reached(&plan, None));
+        let planned = &plan.mutations;
+        assert!(super::super::apply::plan_reached(&plan, planned, None));
         assert!(!super::super::apply::plan_reached(
             &plan,
+            planned,
             Some(&unconfirmable)
         ));
+        assert!(!super::super::apply::plan_reached(&plan, &[], None));
         let other = Mutation::SetLinkUp(true);
-        assert!(super::super::apply::plan_reached(&plan, Some(&other)));
+        assert!(!super::super::apply::plan_reached(&plan, &[], Some(&other)));
+        assert!(!super::super::apply::plan_reached(
+            &plan,
+            std::slice::from_ref(&other),
+            Some(&other)
+        ));
+        assert!(super::super::apply::plan_reached(
+            &plan,
+            planned,
+            Some(&other)
+        ));
 
         let confirmable = super::execution_plan(&wanted, vec![Mutation::SetLinkUp(true)]);
         let failed = Mutation::SetLinkUp(true);
-        assert!(!super::super::apply::plan_reached(&confirmable, None));
         assert!(!super::super::apply::plan_reached(
             &confirmable,
+            &confirmable.mutations,
+            None
+        ));
+        assert!(!super::super::apply::plan_reached(
+            &confirmable,
+            &confirmable.mutations,
             Some(&failed)
         ));
     }
@@ -953,7 +1073,11 @@ mod tests {
         cache.record_desired_interface(&wanted);
         let planned = plan_execution(&wanted, &state, Some(&cache)).unwrap();
         assert!(planned.mutations.is_empty());
-        assert!(super::super::apply::plan_reached(&planned, None));
+        assert!(super::super::apply::plan_reached(
+            &planned,
+            &planned.mutations,
+            None
+        ));
 
         let mut recreated = state.clone();
         recreated.ifindex = None;

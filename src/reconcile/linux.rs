@@ -162,9 +162,12 @@ impl LinuxNetlinkSession {
                 .observe_interface(backend, &desired.interface, &desired.owner_tag)
                 .await
                 .ok();
+            let attempted = planned_mutations
+                .get(..=error.index)
+                .unwrap_or(planned_mutations.as_slice());
             let raced_to_desired = observed_after.as_ref().is_some_and(|observed| {
                 plan_execution(desired, observed, psk_cache)
-                    .is_ok_and(|remaining| plan_reached(&remaining, failed))
+                    .is_ok_and(|remaining| plan_reached(&remaining, attempted, failed))
             });
             return Ok(ApplyReceipt {
                 interface: desired.interface.clone(),
@@ -200,7 +203,7 @@ impl LinuxNetlinkSession {
             }
         };
         let converged = plan_execution(desired, &observed_after, psk_cache)
-            .is_ok_and(|remaining| plan_reached(&remaining, None));
+            .is_ok_and(|remaining| plan_reached(&remaining, &planned_mutations, None));
         if converged {
             if let Some(cache) = psk_cache {
                 cache.record_desired_interface(desired);
@@ -235,6 +238,8 @@ impl LinuxNetlinkSession {
             Err(_) => return Err(ReconcileError::BackendFailure),
         };
         let Some(link) = link else {
+            let duplicate_owner_tag =
+                duplicate_owner_tag_elsewhere(handle, owner_tag, None).await?;
             return Ok(ObservedManagedInterface {
                 interface: interface.clone(),
                 ifindex: None,
@@ -245,13 +250,14 @@ impl LinuxNetlinkSession {
                 routes: Vec::new(),
                 unsupported_route_count: 0,
                 interface_alias: None,
-                duplicate_owner_tag: false,
+                duplicate_owner_tag,
                 wireguard: None,
             });
         };
 
         let ifindex = link.header.index;
-        let duplicate_owner_tag = duplicate_owner_tag_elsewhere(handle, owner_tag, ifindex).await?;
+        let duplicate_owner_tag =
+            duplicate_owner_tag_elsewhere(handle, owner_tag, Some(ifindex)).await?;
         let interface_alias = link
             .attributes
             .iter()
@@ -586,7 +592,7 @@ async fn collect_routes_for_ifindex(
 async fn duplicate_owner_tag_elsewhere(
     handle: &Handle,
     owner_tag: &OwnerTag,
-    exclude_index: u32,
+    exclude_index: Option<u32>,
 ) -> Result<bool, ReconcileError> {
     let expected = owner_tag.as_str();
     let mut links = handle.link().get().execute();
@@ -600,7 +606,7 @@ async fn duplicate_owner_tag_elsewhere(
         if examined > MAX_OBSERVED_LINKS {
             return Err(ReconcileError::ResourceLimitExceeded);
         }
-        if link.header.index == exclude_index {
+        if Some(link.header.index) == exclude_index {
             continue;
         }
         if link.attributes.iter().any(

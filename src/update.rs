@@ -642,7 +642,26 @@ fn stop_preflight_state_allowed(state: eggup_service::LifecycleState) -> bool {
 /// this verifier and has already validated the journal, installed candidate,
 /// old-binary copy, and backup.
 struct UpdateJournalStaleLockVerifier {
-    expected_release: String,
+    expected_releases: Vec<String>,
+}
+
+impl UpdateJournalStaleLockVerifier {
+    fn for_release(release: &str) -> Self {
+        Self {
+            expected_releases: vec![release.to_owned()],
+        }
+    }
+
+    /// A terminal Committed journal can only leave the candidate release's
+    /// lock. A terminal RolledBack journal can also carry a lock created by
+    /// the recovery rollback commit that installed the prior release.
+    fn for_terminal_journal(journal: &UpdateJournal) -> Self {
+        let mut expected_releases = vec![journal.version_to.clone()];
+        if journal.phase == UpdatePhase::RolledBack && journal.version_from != journal.version_to {
+            expected_releases.push(journal.version_from.clone());
+        }
+        Self { expected_releases }
+    }
 }
 
 impl eggup_core::StaleLockVerifier for UpdateJournalStaleLockVerifier {
@@ -656,7 +675,10 @@ impl eggup_core::StaleLockVerifier for UpdateJournalStaleLockVerifier {
         if observed.path() != expected_path
             || !observed.format_known()
             || observed.product() != Some(crate::release::PRODUCT_ID)
-            || observed.release() != Some(self.expected_release.as_str())
+            || !self
+                .expected_releases
+                .iter()
+                .any(|expected| observed.release() == Some(expected.as_str()))
         {
             return StaleLockDecision::Unknown;
         }
@@ -678,6 +700,35 @@ impl eggup_core::StaleLockVerifier for UpdateJournalStaleLockVerifier {
             Err(_) => StaleLockDecision::Unknown,
         }
     }
+}
+
+/// Clears the exact stale Eggup mutation lock a terminal transaction can leave
+/// behind when Eggup finalize/cleanup did not complete. The caller holds
+/// wg-basic's install lock and has already validated the journal and
+/// installation; a live or unknown lock still fails closed.
+fn recover_terminal_eggup_lock(journal: &UpdateJournal) -> Result<(), String> {
+    use eggup_core::{MutationLock, ProductId, ReleaseId};
+
+    let product = ProductId::new(crate::release::PRODUCT_ID)
+        .map_err(|_| "invalid update product identity")?;
+    let release =
+        ReleaseId::new(&journal.version_to).map_err(|_| "invalid update release identity")?;
+    let verifier = UpdateJournalStaleLockVerifier::for_terminal_journal(journal);
+    let lock = MutationLock::acquire_with_recovery(
+        Path::new("/usr/local/bin"),
+        &product,
+        &release,
+        &verifier,
+    )
+    .map_err(|error| {
+        let detail = match error.evidence() {
+            Some(evidence) => format!("{} (retained at {})", error.detail(), evidence.display()),
+            None => format!("{error:?}"),
+        };
+        format!("terminal Eggup mutation lock could not be recovered: {detail}")
+    })?;
+    drop(lock);
+    Ok(())
 }
 
 fn stop_postcondition_allowed(
@@ -1092,6 +1143,7 @@ fn reject_unresolved_journal() -> Result<Option<PathBuf>, String> {
                 }
                 validate_running_product_health(&actual_state)?;
             }
+            recover_terminal_eggup_lock(&journal)?;
             let archive = journal.transaction_dir.join("journal.json");
             if !matches!(fs::symlink_metadata(&archive), Err(error) if error.kind() == io::ErrorKind::NotFound)
             {
@@ -2246,8 +2298,44 @@ pub fn apply() -> Result<(), String> {
     match transaction {
         Ok(receipt) if receipt.disposition() == eggup_core::TransactionDisposition::Committed => {
             let _ = fs::remove_file(&old_binary_for_restore);
-            println!("updated wg-basic to {}", release.version);
-            Ok(())
+            match receipt.cleanup() {
+                eggup_core::CleanupDisposition::Cleaned => {
+                    if let Some(failure) = receipt.failure() {
+                        println!(
+                            "updated wg-basic to {} (Eggup reported a non-fatal {} failure: {})",
+                            release.version,
+                            failure.phase().as_str(),
+                            failure.detail()
+                        );
+                    } else {
+                        println!("updated wg-basic to {}", release.version);
+                    }
+                    Ok(())
+                }
+                eggup_core::CleanupDisposition::DeferredToProcessExit => {
+                    println!(
+                        "updated wg-basic to {}; prior-image cleanup is deferred to process exit",
+                        release.version
+                    );
+                    Ok(())
+                }
+                eggup_core::CleanupDisposition::RetainedForRecovery => {
+                    let recovery = receipt
+                        .recovery_path()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "an Eggup-managed recovery directory".into());
+                    let failure = receipt
+                        .failure()
+                        .map(|failure| {
+                            format!("{}: {}", failure.phase().as_str(), failure.detail())
+                        })
+                        .unwrap_or_else(|| "cleanup did not complete".into());
+                    Err(format!(
+                        "updated wg-basic to {} but Eggup retained recovery state at {recovery} ({failure}); run update recover to clear it",
+                        release.version
+                    ))
+                }
+            }
         }
         Ok(receipt) if receipt.disposition() == eggup_core::TransactionDisposition::RolledBack => {
             ensure_executable(Path::new(crate::distribution::BINARY_PATH), &old_digest, 0)?;
@@ -2426,6 +2514,7 @@ pub fn recover() -> Result<(), String> {
                 "terminal product health is unproven; services were stopped: {error}"
             ));
         }
+        recover_terminal_eggup_lock(&journal)?;
         println!(
             "update transaction {} is already {}",
             journal.transaction_id,
@@ -2537,9 +2626,8 @@ pub fn recover() -> Result<(), String> {
         })?;
         if current_digest == candidate_digest {
             let old_binary = journal.transaction_dir.join("old-wg-basic");
-            let stale_lock_verifier = UpdateJournalStaleLockVerifier {
-                expected_release: journal.version_to.clone(),
-            };
+            let stale_lock_verifier =
+                UpdateJournalStaleLockVerifier::for_release(&journal.version_to);
             let receipt = eggup_commit_binary_inner(
                 Path::new("/usr/local/bin"),
                 "wg-basic",

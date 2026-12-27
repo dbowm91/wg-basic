@@ -368,6 +368,65 @@ fn the_server_summary_and_its_debug_form_never_carry_the_private_key() {
 }
 
 #[test]
+fn setup_validates_an_explicit_server_address_against_the_tunnel_pool() {
+    let Setup { store, .. } = setup(|command| {
+        command.server_address = Some(IpAddr::V4(Ipv4Addr::new(10, 8, 0, 9)));
+    });
+    let server = service(&store).server().unwrap().unwrap();
+    assert_eq!(
+        server.server_address,
+        IpAddr::V4(Ipv4Addr::new(10, 8, 0, 9))
+    );
+
+    let scratch = Scratch::new("setup-outside-pool");
+    let store = store_at(&scratch);
+    let command = setup_command(&scratch, |command| {
+        command.server_address = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)));
+    });
+    let error = service(&store).setup_server(command).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ProductError::Allocation(AllocationError::OutsidePrefix(address))
+                if address == Ipv4Addr::new(192, 168, 1, 1)
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn amnezia_setup_refuses_a_tunnel_prefix_that_overlaps_an_existing_pool() {
+    for prefix in ["10.8.0.0/25", "10.8.0.0/24"] {
+        let Setup { store, .. } = setup(|_| {});
+        let service = service(&store);
+        let error = service
+            .setup_amnezia_server(AmneziaServerSetupCommand {
+                principal_id: admin(&service),
+                expected_generation: store.current_generation().unwrap(),
+                interface_name: "awg0".parse().unwrap(),
+                tunnel_prefix: NetworkPrefix::new(prefix.parse().unwrap()),
+                listen_port: 51821,
+                advertised_endpoint: wg_basic::product::AdvertisedEndpoint::new(
+                    "vpn.example.com",
+                    51821,
+                )
+                .unwrap(),
+                amnezia_profile: wg_basic::domain::AmneziaInterfaceProfile::recommended(),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, ProductError::InvalidAmneziaSetup(message) if message.contains("overlaps")),
+            "{error:?}"
+        );
+        assert_eq!(
+            store.load().unwrap().state.interfaces.len(),
+            1,
+            "a refused AmneziaWG setup commits nothing"
+        );
+    }
+}
+
+#[test]
 fn setup_is_one_time() {
     let Setup {
         scratch: _scratch,

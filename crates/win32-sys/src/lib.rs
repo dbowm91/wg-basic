@@ -462,6 +462,12 @@ pub fn delete_filter(name: &str) -> Result<(), SysError> {
     ffi::delete_filter(name)
 }
 
+/// Whether the owned firewall filter is present and enabled for this UDP port.
+pub fn filter_installed(name: &str, listen_port: u16) -> Result<bool, SysError> {
+    owned_name(name)?;
+    ffi::filter_installed(name, listen_port)
+}
+
 fn owned_name(name: &str) -> Result<(), SysError> {
     let Some(rest) = name.strip_prefix("wg-basic-") else {
         return Err(SysError::invalid("object name"));
@@ -572,6 +578,14 @@ pub fn delete_local_user(name: &str) -> Result<(), SysError> {
         return Err(SysError::invalid("local user"));
     }
     ffi::delete_local_user(name)
+}
+
+/// Whether the local wg-basic account exists, without modifying it.
+pub fn local_user_exists(name: &str) -> Result<bool, SysError> {
+    if name != "wg-basic" {
+        return Err(SysError::invalid("local user"));
+    }
+    ffi::local_user_exists(name)
 }
 
 pub fn account_in_administrators(account: &str) -> Result<bool, SysError> {

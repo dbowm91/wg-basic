@@ -334,6 +334,13 @@ pub struct InstallReceipt {
     pub binary_sha256: String,
     pub dll_sha256: String,
     pub license_sha256: Option<String>,
+    /// Whether the installer created the local serve account.
+    ///
+    /// Receipts written before account ownership was recorded lack this
+    /// field; such an installation does not claim to own the account and
+    /// uninstall leaves it in place.
+    #[serde(default)]
+    pub serve_account_created: bool,
 }
 
 impl InstallReceipt {
@@ -667,7 +674,27 @@ mod tests {
             binary_sha256: digest.clone(),
             dll_sha256: digest.clone(),
             license_sha256: Some(digest),
+            serve_account_created: false,
         }
+    }
+
+    #[test]
+    fn legacy_receipt_without_account_ownership_parses_as_unowned() {
+        let digest = sha256_hex(b"wg-basic test");
+        let legacy = format!(
+            r#"{{"schema":{},"product":"wg-basic","version":"0.1.0","binary_sha256":"{digest}","dll_sha256":"{digest}","license_sha256":null}}"#,
+            INSTALL_RECEIPT_SCHEMA
+        );
+        let parsed = parse_install_receipt(legacy.as_bytes()).expect("legacy receipt");
+        assert!(!parsed.serve_account_created);
+        let mut owned = parsed;
+        owned.serve_account_created = true;
+        let encoded = serde_json::to_vec(&owned).unwrap();
+        assert!(
+            parse_install_receipt(&encoded)
+                .unwrap()
+                .serve_account_created
+        );
     }
 
     #[test]
