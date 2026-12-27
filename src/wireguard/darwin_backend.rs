@@ -1428,7 +1428,7 @@ mod tests {
 
         let root = protected_registry_root("duplicate-load");
         let installation = InstallationId::new();
-        let first = receipt_runtime(installation.clone(), InterfaceId::new(), "wg-dup");
+        let first = receipt_runtime(installation, InterfaceId::new(), "wg-dup");
         let second = receipt_runtime(installation, InterfaceId::new(), "wg-dup");
         for runtime in [&first, &second] {
             let path = root.join(receipt_name(
@@ -1450,16 +1450,13 @@ mod tests {
             .insert(first.clone())
             .expect("insert the first owner");
         let conflicting_interface =
-            receipt_runtime(first.installation_id.clone(), InterfaceId::new(), "wg-dup");
+            receipt_runtime(first.installation_id, InterfaceId::new(), "wg-dup");
         assert!(matches!(
             registry.insert(conflicting_interface),
             Err(RegistryError::ReceiptRejected)
         ));
-        let conflicting_tag = receipt_runtime(
-            first.installation_id.clone(),
-            first.interface_id.clone(),
-            "wg-other",
-        );
+        let conflicting_tag =
+            receipt_runtime(first.installation_id, first.interface_id, "wg-other");
         assert!(matches!(
             registry.insert(conflicting_tag),
             Err(RegistryError::ReceiptRejected)
