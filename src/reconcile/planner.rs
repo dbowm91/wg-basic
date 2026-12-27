@@ -925,6 +925,9 @@ mod tests {
         ));
     }
 
+    /// AmneziaWG desired state is Linux-only; other platforms refuse it in
+    /// validation before planning starts.
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_applied_amnezia_profile_is_not_replanned_while_the_link_persists() {
         let mut wanted = desired();
