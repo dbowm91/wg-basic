@@ -16,7 +16,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 pub const UPDATE_JOURNAL_PATH: &str = "/var/lib/wg-basic-system/update-journal.json";
@@ -636,6 +636,55 @@ fn stop_preflight_state_allowed(state: eggup_service::LifecycleState) -> bool {
     )
 }
 
+/// Clock-tick tolerance when comparing a live PID's start time with the lock
+/// file's modification time.
+const PID_REUSE_TOLERANCE: Duration = Duration::from_secs(2);
+
+/// Extracts field 22 (start time in clock ticks since boot) from
+/// `/proc/<pid>/stat`.
+///
+/// The command name in parentheses may itself contain spaces and parentheses,
+/// so parsing starts after the final `)`.
+fn proc_stat_start_ticks(stat: &str) -> Option<u64> {
+    let after_name = stat.rsplit_once(')')?.1;
+    after_name.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// How long the process holding `pid` has been running, from `/proc`.
+fn process_age(pid: u32) -> Option<Duration> {
+    let stat = fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("stat")).ok()?;
+    let start_ticks = proc_stat_start_ticks(&stat)?;
+    let uptime = fs::read_to_string("/proc/uptime").ok()?;
+    let uptime_seconds: f64 = uptime.split_whitespace().next()?.parse().ok()?;
+    let ticks_per_second = nix::unistd::sysconf(nix::unistd::SysconfVar::CLK_TCK).ok()??;
+    if ticks_per_second <= 0 {
+        return None;
+    }
+    let start_seconds = start_ticks as f64 / ticks_per_second as f64;
+    let age_seconds = uptime_seconds - start_seconds;
+    if !age_seconds.is_finite() || age_seconds < 0.0 {
+        return None;
+    }
+    Some(Duration::from_secs_f64(age_seconds))
+}
+
+/// Classifies a live PID against the lock file age.
+///
+/// A lock older than the process by more than `PID_REUSE_TOLERANCE` proves the
+/// PID was reused after the lock was created, so the lock is stale. Anything
+/// closer fails closed as active.
+fn classify_pid_against_lock(
+    lock_age: Duration,
+    process_age: Duration,
+) -> eggup_core::StaleLockDecision {
+    use eggup_core::StaleLockDecision;
+    if lock_age > process_age + PID_REUSE_TOLERANCE {
+        StaleLockDecision::ProvenStale
+    } else {
+        StaleLockDecision::Active
+    }
+}
+
 /// Recovery-only authorization for the exact Eggup lock an interrupted,
 /// journaled updater can leave behind while its binary callback is running.
 /// `update recover` holds wg-basic's exclusive install lock before constructing
@@ -682,21 +731,36 @@ impl eggup_core::StaleLockVerifier for UpdateJournalStaleLockVerifier {
         {
             return StaleLockDecision::Unknown;
         }
-        match fs::symlink_metadata(observed.path()) {
+        let metadata = match fs::symlink_metadata(observed.path()) {
             Ok(metadata)
                 if metadata.is_file()
                     && !metadata.file_type().is_symlink()
                     && metadata.uid() == 0
                     && metadata.mode() & 0o777 == 0o600
-                    && metadata.nlink() == 1 => {}
+                    && metadata.nlink() == 1 =>
+            {
+                metadata
+            }
             _ => return StaleLockDecision::Unknown,
-        }
+        };
         let Some(pid) = observed.pid() else {
             return StaleLockDecision::Unknown;
         };
         match fs::symlink_metadata(Path::new("/proc").join(pid.to_string())) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => StaleLockDecision::ProvenStale,
-            Ok(_) => StaleLockDecision::Active,
+            Ok(_) => {
+                let Some(lock_age) = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                else {
+                    return StaleLockDecision::Unknown;
+                };
+                let Some(process_age) = process_age(pid) else {
+                    return StaleLockDecision::Unknown;
+                };
+                classify_pid_against_lock(lock_age, process_age)
+            }
             Err(_) => StaleLockDecision::Unknown,
         }
     }
@@ -2939,6 +3003,35 @@ mod tests {
             signing_key_id: None,
             old_state_identity: None,
         }
+    }
+
+    #[test]
+    fn proc_stat_start_time_is_parsed_after_the_command_name() {
+        // Field 3 is state; field 22 (index 19 after the closing parenthesis)
+        // is the process start time in clock ticks. The command name may
+        // itself contain parentheses.
+        let stat =
+            "4242 (wg-basic (updater)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 98765 20 21";
+        assert_eq!(proc_stat_start_ticks(stat), Some(98765));
+        assert_eq!(proc_stat_start_ticks("4242 (no-end"), None);
+        assert_eq!(proc_stat_start_ticks("4242 (short) S 1 2 3"), None);
+    }
+
+    #[test]
+    fn a_lock_older_than_its_pid_proves_reuse_within_tolerance() {
+        use eggup_core::StaleLockDecision;
+        assert_eq!(
+            classify_pid_against_lock(Duration::from_secs(600), Duration::from_secs(30)),
+            StaleLockDecision::ProvenStale
+        );
+        assert_eq!(
+            classify_pid_against_lock(Duration::from_secs(30), Duration::from_secs(600)),
+            StaleLockDecision::Active
+        );
+        assert_eq!(
+            classify_pid_against_lock(Duration::from_secs(60), Duration::from_secs(59)),
+            StaleLockDecision::Active
+        );
     }
 
     #[test]

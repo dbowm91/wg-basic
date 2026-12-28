@@ -146,23 +146,22 @@ pub fn verify_candidate_readonly(candidate: &Path) -> Result<CandidateVerificati
 impl StateStore {
     /// Writes a consistent snapshot of this store to `destination`.
     ///
-    /// The mutation lock is held for the whole operation, so the receipt's
-    /// generation is exactly the generation the file contains. The destination
-    /// must not already exist: overwriting is refused rather than done
-    /// unsafely, because the safe operation here is to choose a new path.
+    /// The mutation lock is held for the whole operation. The receipt is
+    /// derived from the verified artifact, so its generation and schema version
+    /// describe the bytes that were actually written. The destination must not
+    /// already exist: overwriting is refused rather than done unsafely, because
+    /// the safe operation here is to choose a new path.
     pub fn backup(&self, destination: impl AsRef<Path>) -> Result<BackupReceipt, StateError> {
         let _maintenance = super::MaintenanceLease::shared(self.path())
             .map_err(|_| StateError::MaintenanceLeaseUnavailable)?;
         let destination = destination.as_ref();
         let connection = self.lock()?;
         let installation_id = read_installation_id(&connection)?;
-        let generation = read_generation(&connection)?;
-        let schema_version = user_version(&connection)?;
 
         prepare_destination(destination)?;
         let temporary = temporary_artifact(destination, ".backup")?;
 
-        let outcome = (|| -> Result<(), StateError> {
+        let outcome = (|| -> Result<(DesiredGeneration, i64), StateError> {
             create_private_file(&temporary)?;
             let mut target = rusqlite::Connection::open_with_flags(
                 &temporary,
@@ -212,16 +211,17 @@ impl StateStore {
                 .map_err(|_| StateError::Corrupt("backup permissions could not be narrowed"))?;
             sync_file(&temporary)?;
             verify_candidate(&temporary)?;
-            if read_installation_id_from_file(&temporary)? != installation_id
-                || read_generation_from_file(&temporary)? != generation
-                || user_version(&open_read_only(&temporary)?)? != schema_version
-            {
+            let artifact = open_read_only(&temporary)?;
+            if read_installation_id(&artifact)? != installation_id {
                 return Err(StateError::Corrupt(
-                    "backup verification did not match its receipt",
+                    "backup verification did not match its installation identity",
                 ));
             }
+            let generation = read_generation(&artifact)?;
+            let schema_version = user_version(&artifact)?;
+            drop(artifact);
             promote(&temporary, destination)?;
-            Ok(())
+            Ok((generation, schema_version))
         })();
 
         if outcome.is_err() {
@@ -230,7 +230,7 @@ impl StateStore {
             let _ = fs::remove_file(&temporary);
         }
 
-        outcome?;
+        let (generation, schema_version) = outcome?;
         Ok(BackupReceipt {
             installation_id,
             generation,
@@ -263,7 +263,7 @@ pub fn restore(
     if inuse::is_open_in_this_process(candidate) {
         return Err(StateError::CandidateInUse);
     }
-    verify_candidate(candidate)?;
+    validate_candidate(candidate)?;
     verify_target_parent(target)?;
 
     let installation_id = read_installation_id_from_file(candidate)?;
@@ -326,7 +326,7 @@ fn stage_restore(
 
     // Validate the *staged* copy: same bytes as the candidate, but it is ours,
     // so migrations may be applied without touching the operator's file.
-    let inspection = StateStore::open_with_expected_owner(staging, current_uid())?;
+    let inspection = StateStore::open_staging_for_restore(staging)?;
     let schema_version = inspection.schema_version()?;
     let persisted = inspection.load()?;
     validate_desired_state(&persisted.state).map_err(StateError::Validation)?;
@@ -627,7 +627,9 @@ fn verify_candidate(candidate: &Path) -> Result<(), StateError> {
 
     let connection = open_read_only(candidate)?;
     // `quick_check` is enough to reject a malformed or truncated file, and it
-    // runs against the read-only handle so a candidate is never written.
+    // runs against the read-only handle so a candidate is never written. It
+    // runs before the header reads so a damaged file reports an integrity
+    // failure rather than a generic SQLite error.
     let verdict: String = connection
         .query_row("PRAGMA quick_check", [], |row| row.get(0))
         .map_err(|_| StateError::IntegrityCheckFailed)?;
@@ -636,6 +638,10 @@ fn verify_candidate(candidate: &Path) -> Result<(), StateError> {
     }
     if any_row(&connection, "PRAGMA foreign_key_check")? {
         return Err(StateError::IntegrityCheckFailed);
+    }
+    let schema_version = user_version(&connection)?;
+    if schema_version <= 0 {
+        return Err(StateError::SchemaVersionInvalid(schema_version));
     }
     Ok(())
 }
@@ -1042,6 +1048,38 @@ mod tests {
             restored.installation_metadata().unwrap().installation_id,
             expected_id
         );
+        assert_eq!(
+            restored.schema_version().unwrap(),
+            schema::supported_version()
+        );
+        drop(restored);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restoring_a_historical_candidate_leaves_no_migration_snapshot_beside_the_target() {
+        use std::fs;
+
+        let root =
+            std::env::temp_dir().join(format!("wg-basic-restore-migrate-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        crate::state::privacy::restrict_directory(&root).unwrap();
+        let candidate = root.join("candidate.db");
+        let target = root.join("state.db");
+        crate::state::schema::initialize_at_version_for_test(&candidate, 1).unwrap();
+        crate::state::privacy::restrict_secret(&candidate).unwrap();
+
+        let receipt = restore(&candidate, &target).unwrap();
+        assert_eq!(receipt.schema_version, schema::supported_version());
+        assert!(target.exists());
+        for entry in fs::read_dir(&root).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains("pre-migration") && !name.contains(".restore"),
+                "unexpected artifact: {name}"
+            );
+        }
+        let restored = StateStore::open(&target).unwrap();
         assert_eq!(
             restored.schema_version().unwrap(),
             schema::supported_version()

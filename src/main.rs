@@ -477,25 +477,28 @@ fn run_darwin_netd(
     let resolved = wg_basic::distribution::resolve_allowed_user_uids(&allowed_users)
         .map_err(|_| "could not resolve a configured local netd user".to_owned())?;
     policy.extend(resolved);
-    // The management identity is taken from the verified install receipt, so
-    // the account the privileged daemon admits is the account the installer
-    // bound and nobody else.
-    if let Some(identity) =
-        wg_basic::launchd::recorded_management_identity(std::path::Path::new("/"))
-    {
-        policy.extend(vec![identity.uid]);
-    }
     let shutdown = Arc::new(AtomicBool::new(false));
     // The socket's runtime directory lives under `/var/run`, which macOS
     // recreates at every boot: the copy the installer writes does not survive
     // a reboot. The daemon launchd starts at boot has to create it itself, or
     // it can never bind its socket and the deployment does not come back.
+    // It must exist before the install receipt is verified, because the
+    // receipt's verified layout includes this directory at its exact mode.
     let runtime_directory = socket
         .parent()
         .map(std::path::Path::to_path_buf)
         .ok_or_else(|| "the netd socket path must have a parent directory".to_owned())?;
     wg_basic::launchd::ensure_runtime_directory(&runtime_directory)
         .map_err(|_| "could not create the netd runtime directory".to_owned())?;
+    // The management identity is taken from the verified install receipt, so
+    // the account the privileged daemon admits is the account the installer
+    // bound and nobody else. It is resolved once and reused for the socket
+    // group below.
+    let management_identity =
+        wg_basic::launchd::recorded_management_identity(std::path::Path::new("/"));
+    if let Some(identity) = management_identity.as_ref() {
+        policy.extend(vec![identity.uid]);
+    }
     let Some(server) = bind_privileged_socket(socket.as_path(), policy, &shutdown)? else {
         // The daemon was asked to stop while it was still starting up. The
         // socket it had just created is released; nothing is claimed to have
@@ -507,9 +510,9 @@ fn run_darwin_netd(
     // that group only. When no management identity is recorded the socket
     // stays root-only, because a socket left with the creating process's group
     // would be reachable by every process in a group this product never chose.
-    match wg_basic::launchd::recorded_management_identity(std::path::Path::new("/")) {
+    match management_identity.as_ref() {
         Some(identity) => {
-            wg_basic::launchd::authorize_socket_group(&socket, &identity).map_err(|_| {
+            wg_basic::launchd::authorize_socket_group(&socket, identity).map_err(|_| {
                 "could not bind the netd socket to the management identity".to_owned()
             })?;
         }
@@ -2016,26 +2019,28 @@ fn run_windows(command: Option<Command>) -> Result<(), String> {
                 })?;
                 let status = wg_basic::windows_install::install(&candidate, &dll)?;
                 println!(
-                    "sku_ok={} serve_registered={} netd_registered={} serve_is_administrator={} receipt_valid={} receipt_version={}",
+                    "sku_ok={} serve_registered={} netd_registered={} serve_is_administrator={} receipt_valid={} receipt_version={} pipe_present={}",
                     status.sku_ok,
                     status.serve_registered,
                     status.netd_registered,
                     status.serve_is_administrator,
                     status.receipt_valid,
-                    status.receipt_version.as_deref().unwrap_or("none")
+                    status.receipt_version.as_deref().unwrap_or("none"),
+                    status.pipe_present
                 );
                 Ok(())
             }
             SystemCommand::Status => {
                 let status = wg_basic::windows_install::status()?;
                 println!(
-                    "sku_ok={} serve_registered={} netd_registered={} serve_is_administrator={} receipt_valid={} receipt_version={}",
+                    "sku_ok={} serve_registered={} netd_registered={} serve_is_administrator={} receipt_valid={} receipt_version={} pipe_present={}",
                     status.sku_ok,
                     status.serve_registered,
                     status.netd_registered,
                     status.serve_is_administrator,
                     status.receipt_valid,
-                    status.receipt_version.as_deref().unwrap_or("none")
+                    status.receipt_version.as_deref().unwrap_or("none"),
+                    status.pipe_present
                 );
                 Ok(())
             }
@@ -2532,6 +2537,8 @@ fn run_state_action(action: StateCommand) -> Result<(), String> {
             Ok(())
         }
         StateCommand::Backup { destination, state } => {
+            let _maintenance = wg_basic::state::MaintenanceLease::shared(&state)
+                .map_err(|error| error.to_string())?;
             let store = StateStore::open(&state).map_err(|error| error.to_string())?;
             let receipt = store
                 .backup(&destination)
@@ -2787,16 +2794,7 @@ fn purge_paths(state: &std::path::Path, schema_version: i64) -> Result<Vec<PathB
     for entry in std::fs::read_dir(parent).map_err(|_| "state directory could not be inspected")? {
         let entry = entry.map_err(|_| "state directory entry could not be inspected")?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        let known_temporary = [
-            format!(".{file_name}.backup."),
-            format!(".{file_name}.restore."),
-        ]
-        .iter()
-        .any(|prefix| {
-            name.strip_prefix(prefix)
-                .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()))
-        });
-        if known_temporary {
+        if is_staging_artifact_name(&file_name, &name) {
             paths.push(entry.path());
         }
     }
@@ -2809,6 +2807,23 @@ fn purge_paths(state: &std::path::Path, schema_version: i64) -> Result<Vec<PathB
         }
     }
     Ok(paths)
+}
+
+/// Whether a directory entry is a crash-left state staging artifact: the
+/// legacy PID-suffixed form or the UUID-suffixed form produced by backup and
+/// restore.
+fn is_staging_artifact_name(state_file_name: &str, entry_name: &str) -> bool {
+    [
+        format!(".{state_file_name}.backup."),
+        format!(".{state_file_name}.restore."),
+    ]
+    .iter()
+    .any(|prefix| {
+        entry_name.strip_prefix(prefix).is_some_and(|suffix| {
+            (!suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()))
+                || uuid::Uuid::parse_str(suffix).is_ok()
+        })
+    })
 }
 
 /// Portable: `network status` is read-only SQLite on both OSes;
@@ -2997,6 +3012,34 @@ mod tests {
             assert!(
                 !state_help.to_lowercase().contains(forbidden),
                 "state CLI must not advertise {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn purge_recognizes_pid_and_uuid_staging_artifacts() {
+        let uuid = uuid::Uuid::new_v4().to_string();
+        for suffix in ["1234", uuid.as_str()] {
+            assert!(is_staging_artifact_name(
+                "state.db",
+                &format!(".state.db.backup.{suffix}")
+            ));
+            assert!(is_staging_artifact_name(
+                "state.db",
+                &format!(".state.db.restore.{suffix}")
+            ));
+        }
+        for rejected in [
+            ".state.db.backup.",
+            ".state.db.backup.not-a-pid",
+            ".state.db.backup.12x4",
+            ".other.db.backup.1234",
+            "state.db.restore.1234",
+            ".state.db.pre-migration-v1",
+        ] {
+            assert!(
+                !is_staging_artifact_name("state.db", rejected),
+                "{rejected}"
             );
         }
     }

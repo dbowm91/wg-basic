@@ -1,8 +1,9 @@
 //! Schema contract: the single canonical connection initializer and the
 //! structural singleton invariants.
 //!
-//! Every path that opens the state database goes through [`open_connection`] so
-//! the file ownership checks, open flags, and pragmas cannot drift apart. The
+//! Every path that opens the state database goes through [`open_connection`] or
+//! its restore-staging variant so the file ownership checks, open flags, and
+//! pragmas cannot drift apart. The
 //! concerns that initializer depends on are split by subject rather than
 //! duplicated:
 //!
@@ -58,6 +59,27 @@ pub fn open_connection(
     intent: OpenIntent,
     expected_uid: u32,
 ) -> Result<Connection, StateError> {
+    open_connection_inner(path, intent, expected_uid, true)
+}
+
+/// Opens a restore staging copy with the same hardened contract and pending
+/// migrations, without taking a pre-migration recovery snapshot.
+///
+/// The staging copy is a temporary artifact owned by the restore operation; a
+/// snapshot beside it would outlive the rename into the target directory.
+pub(crate) fn open_staging_connection(
+    path: &Path,
+    expected_uid: u32,
+) -> Result<Connection, StateError> {
+    open_connection_inner(path, OpenIntent::Reopen, expected_uid, false)
+}
+
+fn open_connection_inner(
+    path: &Path,
+    intent: OpenIntent,
+    expected_uid: u32,
+    take_recovery_snapshot: bool,
+) -> Result<Connection, StateError> {
     // Portable: on macOS the system temp and `/var` paths contain
     // symlink components (`/var` -> `private/var`, `/tmp` -> `private/tmp`).
     // `SQLITE_OPEN_NOFOLLOW` refuses to open through them, so resolve the
@@ -83,12 +105,14 @@ pub fn open_connection(
     let starting_version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(StateError::database)?;
-    migrations::recovery_snapshot(
-        &connection,
-        &canonical,
-        starting_version,
-        supported_version(),
-    )?;
+    if take_recovery_snapshot {
+        migrations::recovery_snapshot(
+            &connection,
+            &canonical,
+            starting_version,
+            supported_version(),
+        )?;
+    }
     // A fresh database (including a zero-byte file left by an interrupted
     // initialization) gets its singleton rows in the same transaction as the
     // migrations. A database already at a schema version is never re-seeded;

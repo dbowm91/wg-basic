@@ -145,6 +145,18 @@ pub fn connect_pipe(name: &str) -> io::Result<File> {
     ffi::connect_pipe(name)
 }
 
+/// Connects to a pipe this product is allowed to name, bounding the wait for a
+/// busy pipe instance by `timeout`.
+pub fn connect_pipe_within(name: &str, timeout: Duration) -> io::Result<File> {
+    if !crate_pipe_name_ok(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pipe name is outside the wg-basic prefix",
+        ));
+    }
+    ffi::connect_pipe_within(name, timeout)
+}
+
 /// Reads from a connected pipe, waiting at most `timeout` for the read.
 ///
 /// A closed write end is reported as `Ok(0)`, matching a stream at EOF.

@@ -325,7 +325,7 @@ fn receipt_name(installation_id: &InstallationId, interface_id: &InterfaceId) ->
 fn ensure_protected_directory(root: &Path) -> Result<(), RegistryError> {
     if !root.exists() {
         std::fs::create_dir_all(root).map_err(|_| RegistryError::Io)?;
-        set_owner_only_permissions(root)?;
+        set_protected_directory_permissions(root)?;
     }
     let metadata = std::fs::symlink_metadata(root).map_err(|_| RegistryError::Io)?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
@@ -360,17 +360,26 @@ fn read_protected_receipt(path: &Path) -> Result<ManagedRuntime, RegistryError> 
     serde_json::from_slice(&bytes).map_err(|_| RegistryError::ReceiptRejected)
 }
 
-/// Restricts a path to owner-only permissions.
+/// Restricts a runtime directory to owner-only read, write, and traversal.
+fn set_protected_directory_permissions(path: &Path) -> Result<(), RegistryError> {
+    set_owner_permissions(path, 0o700)
+}
+
+/// Restricts a receipt file to owner-only permissions.
 fn set_owner_only_permissions(path: &Path) -> Result<(), RegistryError> {
+    set_owner_permissions(path, 0o600)
+}
+
+fn set_owner_permissions(path: &Path, mode: u32) -> Result<(), RegistryError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
             .map_err(|_| RegistryError::Io)?;
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _ = (path, mode);
     }
     Ok(())
 }
@@ -687,6 +696,7 @@ impl DarwinWireGuardBackend {
         let runtime = registry
             .get(interface)
             .ok_or(WireGuardValidationError::InterfaceUnavailable)?;
+        prove_recorded_runtime(&runtime).map_err(|(error, _)| error)?;
         read_managed_device(&runtime, interface).map_err(classify_helper_error)
     }
 
@@ -716,6 +726,10 @@ impl DarwinWireGuardBackend {
         let runtime = registry.get(interface).ok_or_else(|| {
             report_helper_failure(interface, &HelperError::NotFound);
             WireGuardValidationError::InterfaceUnavailable
+        })?;
+        prove_recorded_runtime(&runtime).map_err(|(error, helper_error)| {
+            report_helper_failure(interface, &helper_error);
+            error
         })?;
         let before = read_managed_device(&runtime, interface).map_err(|error| {
             report_helper_failure(interface, &error);
@@ -764,6 +778,46 @@ impl DarwinWireGuardBackend {
                 ApplyDisposition::Applied
             },
         })
+    }
+}
+
+/// Re-proves that the recorded tunnel still exists and is still ours before
+/// the backend reaches its UAPI socket directly.
+///
+/// The receipt alone is not authority: a recycled `utunN` or a stale socket
+/// must not let a direct patch or observation reach a device that another
+/// owner now holds.
+fn prove_recorded_runtime(
+    runtime: &ManagedRuntime,
+) -> Result<(), (WireGuardValidationError, HelperError)> {
+    match classify_device_observation(observe_utun_interfaces(), &runtime.utun_name) {
+        DeviceObservation::Present => match prove_ownership(runtime, true) {
+            OwnershipOutcome::Proven => Ok(()),
+            OwnershipOutcome::HelperMismatch => Err((
+                WireGuardValidationError::InterfaceUnavailable,
+                HelperError::IdentityMismatch,
+            )),
+            OwnershipOutcome::SocketMismatch => Err((
+                WireGuardValidationError::InterfaceUnavailable,
+                HelperError::UapiTransport,
+            )),
+            OwnershipOutcome::InterfaceAbsent => Err((
+                WireGuardValidationError::InterfaceUnavailable,
+                HelperError::NotFound,
+            )),
+            OwnershipOutcome::InterfaceUnreadable => Err((
+                WireGuardValidationError::BackendFailure,
+                HelperError::ObservationFailed,
+            )),
+        },
+        DeviceObservation::Absent => Err((
+            WireGuardValidationError::InterfaceUnavailable,
+            HelperError::NotFound,
+        )),
+        DeviceObservation::Unreadable => Err((
+            WireGuardValidationError::BackendFailure,
+            HelperError::ObservationFailed,
+        )),
     }
 }
 
@@ -1438,6 +1492,23 @@ mod tests {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
             .expect("an owner-only registry root");
         root
+    }
+
+    #[test]
+    fn creating_a_missing_runtime_directory_applies_owner_only_traversal() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = protected_registry_root("missing-dir");
+        let target = root.join("runtime");
+        let registry = RuntimeRegistry::open(&target).expect("create the runtime directory");
+        assert_eq!(registry.root(), target);
+        let mode = std::fs::symlink_metadata(&target)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

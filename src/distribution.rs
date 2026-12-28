@@ -197,6 +197,46 @@ pub fn verify_owned_file(path: &Path, expected_sha256: &str, expected_uid: u32) 
     Ok(())
 }
 
+/// Verifies a managed file only if it is still present.
+///
+/// A missing file is accepted so an interrupted uninstall can be retried; a
+/// present file must still match its receipt exactly.
+fn verify_owned_file_if_present(
+    path: &Path,
+    expected_sha256: &str,
+    expected_uid: u32,
+) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => verify_owned_file(path, expected_sha256, expected_uid),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Removes a managed file if it is still present, verifying it first.
+fn remove_owned_file_if_present(
+    path: &Path,
+    expected_sha256: &str,
+    expected_uid: u32,
+) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            verify_owned_file(path, expected_sha256, expected_uid)?;
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "managed file has no parent"))?;
+    File::open(parent)?.sync_all()
+}
+
 /// Accepts a file whose bytes match any of the known digests.
 ///
 /// A crash-recovery precheck may find either the previous receipt's file or
@@ -503,41 +543,6 @@ pub fn uninstall_local() -> Result<(), String> {
     let lock_path = Path::new(SYSTEM_DIR).join("install.lock");
     let _lock = InstallLock::acquire(&lock_path)
         .map_err(|_| "another system transaction is active or the lock is unsafe")?;
-    let receipt = validate_owned_installation()?;
-
-    // Verify every removable product file before stopping services or
-    // changing systemd state. A modified/foreign file must leave the whole
-    // installation running and untouched.
-    verify_owned_file(Path::new(SYSUSERS_PATH), &receipt.sysusers_sha256, 0)
-        .map_err(|_| "modified sysusers definition refused; no file removed")?;
-    verify_owned_file(Path::new(BINARY_PATH), &receipt.binary_sha256, 0)
-        .map_err(|_| "modified executable refused; no file removed")?;
-
-    let management = nix::unistd::User::from_name("wg-basic")
-        .map_err(|_| "management account lookup failed")?
-        .ok_or("management account is missing")?;
-    let group = nix::unistd::Group::from_name("wg-basic")
-        .map_err(|_| "management group lookup failed")?
-        .ok_or("management group is missing")?;
-    let state_dir = fs::symlink_metadata(STATE_DIR).map_err(|_| "state directory is missing")?;
-    let state_db = match fs::symlink_metadata(STATE_PATH) {
-        Ok(metadata) => Some(metadata),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(_) => return Err("state database cannot be inspected".into()),
-    };
-    if !state_dir.file_type().is_dir()
-        || state_dir.uid() != management.uid.as_raw()
-        || state_dir.gid() != group.gid.as_raw()
-        || state_dir.mode() & 0o777 != 0o700
-        || state_db.as_ref().is_some_and(|database| {
-            !database.file_type().is_file()
-                || database.uid() != management.uid.as_raw()
-                || database.gid() != group.gid.as_raw()
-                || database.mode() & 0o777 != 0o600
-        })
-    {
-        return Err("secret state ownership or mode is unsafe; uninstall refused".into());
-    }
 
     let endpoint = |name: &str| -> Result<_, String> {
         let (unit_path, definition, args) = match name {
@@ -584,17 +589,111 @@ pub fn uninstall_local() -> Result<(), String> {
         ))
     };
 
+    let Some(receipt) = read_metadata(Path::new(SYSTEM_DIR))? else {
+        // The receipt is removed last, so its absence means a completed
+        // uninstall unless some owned object survived a partial attempt. The
+        // receipt is the only proof of ownership, so anything left behind is
+        // refused rather than adopted.
+        for (manager, spec) in [
+            endpoint("wg-basic.service")?,
+            endpoint("wg-basic-netd.service")?,
+        ] {
+            let observed = manager
+                .inspect(&spec)
+                .map_err(|_| "product service ownership could not be inspected")?;
+            if observed.ownership != Ownership::Absent {
+                return Err(
+                    "installation receipt is missing but installation objects exist; refusing uninstall"
+                        .into(),
+                );
+            }
+        }
+        for path in [
+            Path::new(SYSUSERS_PATH),
+            Path::new(BINARY_PATH),
+            Path::new(NETD_UNIT_PATH),
+            Path::new(SERVE_UNIT_PATH),
+        ] {
+            if symlink_metadata_exists(path)? {
+                return Err(
+                    "installation receipt is missing but installation objects exist; refusing uninstall"
+                        .into(),
+                );
+            }
+        }
+        println!("no wg-basic system installation is registered; nothing removed");
+        return Ok(());
+    };
+
+    // Verify every removable product file that is still present before
+    // stopping services or changing systemd state. A missing file is
+    // tolerated so a partially completed uninstall can be retried; a modified
+    // or foreign file must leave the installation running and untouched.
+    verify_owned_file_if_present(Path::new(SYSUSERS_PATH), &receipt.sysusers_sha256, 0)
+        .map_err(|_| "modified sysusers definition refused; no file removed")?;
+    verify_owned_file_if_present(Path::new(BINARY_PATH), &receipt.binary_sha256, 0)
+        .map_err(|_| "modified executable refused; no file removed")?;
+    verify_owned_file_if_present(Path::new(NETD_UNIT_PATH), &receipt.netd_unit_sha256, 0)
+        .map_err(|_| "modified netd unit refused; no file removed")?;
+    verify_owned_file_if_present(Path::new(SERVE_UNIT_PATH), &receipt.serve_unit_sha256, 0)
+        .map_err(|_| "modified serve unit refused; no file removed")?;
+    if symlink_metadata_exists(Path::new(BINARY_PATH))? {
+        verify_installed_binary_version(&receipt.version)?;
+    }
+
+    let management = nix::unistd::User::from_name("wg-basic")
+        .map_err(|_| "management account lookup failed")?
+        .ok_or("management account is missing")?;
+    let group = nix::unistd::Group::from_name("wg-basic")
+        .map_err(|_| "management group lookup failed")?
+        .ok_or("management group is missing")?;
+    let state_dir = fs::symlink_metadata(STATE_DIR).map_err(|_| "state directory is missing")?;
+    let state_db = match fs::symlink_metadata(STATE_PATH) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return Err("state database cannot be inspected".into()),
+    };
+    if !state_dir.file_type().is_dir()
+        || state_dir.uid() != management.uid.as_raw()
+        || state_dir.gid() != group.gid.as_raw()
+        || state_dir.mode() & 0o777 != 0o700
+        || state_db.as_ref().is_some_and(|database| {
+            !database.file_type().is_file()
+                || database.uid() != management.uid.as_raw()
+                || database.gid() != group.gid.as_raw()
+                || database.mode() & 0o777 != 0o600
+        })
+    {
+        return Err("secret state ownership or mode is unsafe; uninstall refused".into());
+    }
+
     // Establish exact ownership of both registrations before changing either.
+    // An absent registration is already gone (an interrupted uninstall may
+    // have removed it); foreign or unknown registrations are refused.
     let mut serve = endpoint("wg-basic.service")?;
     let mut netd = endpoint("wg-basic-netd.service")?;
-    for (manager, spec) in [&serve, &netd] {
-        let observed = manager
-            .inspect(spec)
+    let serve_owned = {
+        let observed = serve
+            .0
+            .inspect(&serve.1)
             .map_err(|_| "product service ownership could not be inspected")?;
-        if observed.ownership != Ownership::Owned {
-            return Err("foreign or ambiguous service registration; uninstall refused".into());
+        match observed.ownership {
+            Ownership::Owned => true,
+            Ownership::Absent => false,
+            _ => return Err("foreign or ambiguous service registration; uninstall refused".into()),
         }
-    }
+    };
+    let netd_owned = {
+        let observed = netd
+            .0
+            .inspect(&netd.1)
+            .map_err(|_| "product service ownership could not be inspected")?;
+        match observed.ownership {
+            Ownership::Owned => true,
+            Ownership::Absent => false,
+            _ => return Err("foreign or ambiguous service registration; uninstall refused".into()),
+        }
+    };
 
     let stop = |manager: &mut SystemdManager<SystemExecutor>, spec: &ServiceSpec| {
         manager
@@ -602,18 +701,26 @@ pub fn uninstall_local() -> Result<(), String> {
             .map(|result| result.completed)
             .map_err(|_| "owned service could not be stopped")
     };
-    if !stop(&mut serve.0, &serve.1)? {
+    if serve_owned && !stop(&mut serve.0, &serve.1)? {
         return Err("management service stop could not be proven".into());
     }
-    if !stop(&mut netd.0, &netd.1)? {
-        let _ = serve.0.start(&serve.1, Duration::from_secs(20));
-        return Err(
-            "network service stop could not be proven; management restart was attempted".into(),
-        );
+    if netd_owned && !stop(&mut netd.0, &netd.1)? {
+        if serve_owned {
+            let _ = serve.0.start(&serve.1, Duration::from_secs(20));
+        }
+        return Err(if serve_owned {
+            "network service stop could not be proven; management restart was attempted".into()
+        } else {
+            "network service stop could not be proven".into()
+        });
     }
     if fs::symlink_metadata(SOCKET_PATH).is_ok() {
-        let _ = netd.0.start(&netd.1, Duration::from_secs(20));
-        let _ = serve.0.start(&serve.1, Duration::from_secs(20));
+        if netd_owned {
+            let _ = netd.0.start(&netd.1, Duration::from_secs(20));
+        }
+        if serve_owned {
+            let _ = serve.0.start(&serve.1, Duration::from_secs(20));
+        }
         return Err("network socket remains after service stop; uninstall refused".into());
     }
 
@@ -623,17 +730,21 @@ pub fn uninstall_local() -> Result<(), String> {
             .map(|result| result.completed)
             .map_err(|_| "owned service unit could not be removed")
     };
-    if !remove_unit(&mut serve.0, &serve.1)? {
+    if serve_owned && !remove_unit(&mut serve.0, &serve.1)? {
         let _ = serve.0.start(&serve.1, Duration::from_secs(20));
-        let _ = netd.0.start(&netd.1, Duration::from_secs(20));
+        if netd_owned {
+            let _ = netd.0.start(&netd.1, Duration::from_secs(20));
+        }
         return Err("management service removal was incomplete; restart was attempted".into());
     }
-    if !remove_unit(&mut netd.0, &netd.1)? {
+    if netd_owned && !remove_unit(&mut netd.0, &netd.1)? {
         // Restore the first unit from its embedded canonical definition before
         // returning. State and the installed executable remain untouched.
-        let _ = serve.0.install(&serve.1);
+        if serve_owned {
+            let _ = serve.0.install(&serve.1);
+            let _ = serve.0.start(&serve.1, Duration::from_secs(20));
+        }
         let _ = netd.0.start(&netd.1, Duration::from_secs(20));
-        let _ = serve.0.start(&serve.1, Duration::from_secs(20));
         return Err("network service removal was incomplete; restoration was attempted".into());
     }
     for (manager, spec) in [&serve, &netd] {
@@ -645,29 +756,18 @@ pub fn uninstall_local() -> Result<(), String> {
         }
     }
 
-    fs::remove_file(SYSUSERS_PATH).map_err(|_| "owned sysusers definition could not be removed")?;
-    File::open(
-        Path::new(SYSUSERS_PATH)
-            .parent()
-            .ok_or("invalid sysusers path")?,
-    )
-    .and_then(|directory| directory.sync_all())
-    .map_err(|_| "sysusers directory change could not be persisted")?;
-    let receipt_path = Path::new(SYSTEM_DIR).join("install.json");
-    fs::remove_file(&receipt_path).map_err(|_| "installation receipt could not be removed")?;
-    File::open(SYSTEM_DIR)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|_| "installation receipt removal could not be persisted")?;
-    // The executable is deliberately the last product file removed. The
-    // system lock and state-owner identities remain for race-free reinstall.
-    fs::remove_file(BINARY_PATH).map_err(|_| "owned executable could not be removed")?;
-    File::open(
-        Path::new(BINARY_PATH)
-            .parent()
-            .ok_or("invalid executable path")?,
-    )
-    .and_then(|directory| directory.sync_all())
-    .map_err(|_| "executable removal could not be persisted")?;
+    remove_owned_file_if_present(Path::new(SYSUSERS_PATH), &receipt.sysusers_sha256, 0)
+        .map_err(|_| "owned sysusers definition could not be removed")?;
+    remove_owned_file_if_present(Path::new(NETD_UNIT_PATH), &receipt.netd_unit_sha256, 0)
+        .map_err(|_| "owned netd unit could not be removed")?;
+    remove_owned_file_if_present(Path::new(SERVE_UNIT_PATH), &receipt.serve_unit_sha256, 0)
+        .map_err(|_| "owned serve unit could not be removed")?;
+    // The executable is deliberately removed before the receipt. The receipt
+    // stays until every other object is gone so an interrupted attempt can be
+    // retried. The system lock and state-owner identities remain for
+    // race-free reinstall.
+    remove_owned_file_if_present(Path::new(BINARY_PATH), &receipt.binary_sha256, 0)
+        .map_err(|_| "owned executable could not be removed")?;
     if let Ok(runtime) = fs::symlink_metadata(RUNTIME_DIR) {
         let netd = nix::unistd::User::from_name("wg-basic-netd")
             .map_err(|_| "network service account lookup failed")?
@@ -679,6 +779,15 @@ pub fn uninstall_local() -> Result<(), String> {
             let _ = fs::remove_dir(RUNTIME_DIR);
         }
     }
+    let receipt_path = Path::new(SYSTEM_DIR).join("install.json");
+    match fs::remove_file(&receipt_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err("installation receipt could not be removed".into()),
+    }
+    File::open(SYSTEM_DIR)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| "installation receipt removal could not be persisted")?;
     println!("wg-basic system files and services removed");
     if state_db.is_some() {
         println!("state preserved: {STATE_PATH}");
@@ -688,6 +797,23 @@ pub fn uninstall_local() -> Result<(), String> {
     println!("service identities preserved to retain state ownership: wg-basic, wg-basic-netd, group wg-basic");
     println!("run `wg-basic system install --candidate PATH` to reinstall; state purge remains a separate guarded operation");
     Ok(())
+}
+
+/// Applies the installed executable's exact mode and persists both the file
+/// and its directory entry.
+///
+/// This also runs when the candidate is already the installed path, so a
+/// same-path reinstall repairs an executable whose mode drifted.
+fn normalize_executable_permissions(path: &Path) -> Result<(), String> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        .map_err(|_| "could not set installed executable mode")?;
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|_| "could not persist installed executable mode")?;
+    let parent = path.parent().ok_or("invalid executable path")?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| "could not persist installed executable directory entry".to_owned())
 }
 
 /// Performs the local, explicitly privileged installation transaction.
@@ -919,15 +1045,8 @@ pub fn install_local(candidate: &Path) -> Result<(), String> {
                 .commit(CommitOwnership::new(&verifier, AbsentPolicy::AllowCreate))
                 .map_err(|_| "binary installation failed")?;
         }
-        fs::set_permissions(current_binary, fs::Permissions::from_mode(0o755))
-            .map_err(|_| "could not set installed executable mode")?;
-        File::open(current_binary)
-            .and_then(|file| file.sync_all())
-            .map_err(|_| "could not persist installed executable mode")?;
-        File::open(bin_dir)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|_| "could not persist installed executable directory entry")?;
     }
+    normalize_executable_permissions(current_binary)?;
 
     install_unit(
         NETD_UNIT_PATH,
@@ -1142,6 +1261,11 @@ pub fn validate_owned_installation() -> Result<InstallMetadata, String> {
         .map_err(|_| "serve unit is modified or unsafe")?;
     verify_owned_file(Path::new(SYSUSERS_PATH), &receipt.sysusers_sha256, 0)
         .map_err(|_| "sysusers definition is modified or unsafe")?;
+    verify_installed_binary_version(&receipt.version)?;
+    Ok(receipt)
+}
+
+fn verify_installed_binary_version(version: &str) -> Result<(), String> {
     let output = eggup_core::run_bounded(
         &eggup_core::CommandSpec::new(BINARY_PATH)
             .arg("--version")
@@ -1151,11 +1275,11 @@ pub fn validate_owned_installation() -> Result<InstallMetadata, String> {
     .map_err(|_| "installed executable identity check failed")?;
     if !output.success()
         || !output.stderr().is_empty()
-        || output.stdout() != format!("wg-basic {}\n", receipt.version).as_bytes()
+        || output.stdout() != format!("wg-basic {}\n", version).as_bytes()
     {
         return Err("installed executable version does not match its receipt".into());
     }
-    Ok(receipt)
+    Ok(())
 }
 
 fn install_definition(
@@ -1467,6 +1591,26 @@ mod tests {
         assert!(verify_owned_file_one_of(&path, &[old.as_str(), new.as_str()], uid).is_ok());
         fs::write(&path, b"modified unit").unwrap();
         assert!(verify_owned_file_one_of(&path, &[old.as_str(), new.as_str()], uid).is_err());
+        let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn normalize_executable_permissions_repairs_mode_without_changing_contents() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = std::env::temp_dir().join(format!(
+            "wg-basic-normalize-executable-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("wg-basic");
+        fs::write(&path, b"executable contents").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+
+        normalize_executable_permissions(&path).unwrap();
+
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(metadata.mode() & 0o777, 0o755);
+        assert_eq!(fs::read(&path).unwrap(), b"executable contents");
         let _ = fs::remove_dir_all(parent);
     }
 

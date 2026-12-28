@@ -74,6 +74,9 @@ impl DesiredInterface {
         if self.lifecycle == LinkLifecycle::Present && self.admin_up.is_none() {
             return Err(StateValidationError::AdminUpRequiredForPresentLink);
         }
+        if self.lifecycle == LinkLifecycle::Present && self.listen_port.is_none() {
+            return Err(StateValidationError::ListenPortRequiredForPresentLink);
+        }
         if self.lifecycle == LinkLifecycle::Absent && self.admin_up.is_some() {
             return Err(StateValidationError::AdminUpNotAllowedForAbsentLink);
         }
@@ -185,7 +188,7 @@ impl DesiredInterface {
                 if !peer
                     .allowed_ips
                     .iter()
-                    .any(|prefix| prefix.network().eq(address))
+                    .any(|prefix| prefix.family_matches(ip) && prefix.contains(ip))
                 {
                     return Err(StateValidationError::ClientAddressNotAllowedForPeer);
                 }
@@ -299,6 +302,8 @@ pub enum StateValidationError {
     InvalidListenPort,
     #[error("a present link must declare its admin-up state")]
     AdminUpRequiredForPresentLink,
+    #[error("a present link must declare its listen port")]
+    ListenPortRequiredForPresentLink,
     #[error("an absent link must not declare an admin-up state")]
     AdminUpNotAllowedForAbsentLink,
     #[error("peer public key appears more than once")]
@@ -349,6 +354,8 @@ pub enum StateValidationError {
     NetworkPolicyInvalidPrefix,
     #[error("IPv6 forwarding requires an IPv6 source prefix")]
     NetworkPolicyIpv6PrefixRequired,
+    #[error("an IPv4 source prefix is required when IPv6 forwarding is not enabled")]
+    NetworkPolicyIpv4PrefixRequired,
     #[error("IPv6 network policy source prefix is outside its managed tunnel prefix")]
     NetworkPolicyIpv6PrefixNotManaged,
     #[error("network policy requires at least one source prefix")]
@@ -493,6 +500,14 @@ pub fn validate_desired_state(state: &DesiredState) -> Result<(), StateValidatio
                 .any(|prefix| prefix.network().addr().is_ipv6())
         {
             return Err(StateValidationError::NetworkPolicyIpv6PrefixRequired);
+        }
+        if !policy.ipv6_forwarding_required
+            && !policy
+                .source_prefixes
+                .iter()
+                .any(|prefix| prefix.network().addr().is_ipv4())
+        {
+            return Err(StateValidationError::NetworkPolicyIpv4PrefixRequired);
         }
         if policy
             .source_prefixes
@@ -785,6 +800,36 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_allowed_ip_prefix_covers_the_client_address() {
+        let mut covered = interface();
+        covered.peers[0].allowed_ips = vec![NetworkPrefix::new("10.8.0.0/24".parse().unwrap())];
+        assert_eq!(covered.validate(), Ok(()));
+
+        let mut outside = interface();
+        outside.peers[0].allowed_ips = vec![NetworkPrefix::new("10.9.0.0/24".parse().unwrap())];
+        assert!(matches!(
+            outside.validate(),
+            Err(StateValidationError::ClientAddressNotAllowedForPeer)
+        ));
+
+        let exact = interface();
+        assert_eq!(exact.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_present_link_requires_a_listen_port() {
+        let mut desired = interface();
+        desired.listen_port = None;
+        assert_eq!(
+            desired.validate(),
+            Err(StateValidationError::ListenPortRequiredForPresentLink)
+        );
+        desired.lifecycle = LinkLifecycle::Absent;
+        desired.admin_up = None;
+        assert_eq!(desired.validate(), Ok(()));
+    }
+
+    #[test]
     fn peer_fields_are_validated_before_persisting() {
         let desired = interface();
         assert!(desired.validate().is_ok());
@@ -879,6 +924,28 @@ mod tests {
                 tunnel_ingress: Vec::new(),
             }),
         }
+    }
+
+    #[test]
+    fn a_policy_without_ipv6_forwarding_requires_an_ipv4_source_prefix() {
+        let mut desired = policy_state(NetworkPolicyMode::Gateway);
+        {
+            let policy = desired.network_policy.as_mut().unwrap();
+            policy.source_prefixes = vec![NetworkPrefix::new("2001:db8::/64".parse().unwrap())];
+        }
+        assert_eq!(
+            validate_desired_state(&desired),
+            Err(StateValidationError::NetworkPolicyIpv4PrefixRequired)
+        );
+        desired.interfaces[0]
+            .tunnel_prefixes
+            .push(NetworkPrefix::new("2001:db8::/64".parse().unwrap()));
+        desired
+            .network_policy
+            .as_mut()
+            .unwrap()
+            .ipv6_forwarding_required = true;
+        assert_eq!(validate_desired_state(&desired), Ok(()));
     }
 
     #[test]

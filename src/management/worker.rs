@@ -2071,17 +2071,25 @@ mod tests {
     fn a_post_commit_reconcile_failure_returns_the_committed_value_as_degraded() {
         let temp = TempDir::new();
         let store = StateStore::initialize(temp.db()).unwrap();
-        // A present interface with no listen port passes domain validation but
-        // cannot be projected. The post-commit reconcile therefore fails before
-        // it can reach the backend, which is a state/projection fault rather
-        // than a backend refusal.
+        // A present interface with no listen port cannot be projected. Durable
+        // state written by an older binary can still carry that shape, so the
+        // post-commit reconcile fails before it can reach the backend: a
+        // state/projection fault rather than a backend refusal.
+        let state = minimal_managed_state();
+        let interface_id = state.interfaces[0].id;
         store
-            .mutate(crate::domain::INITIAL_DESIRED_GENERATION, |_| {
-                let mut state = minimal_managed_state();
-                state.interfaces[0].listen_port = None;
-                Ok(state)
-            })
+            .mutate(crate::domain::INITIAL_DESIRED_GENERATION, |_| Ok(state))
             .unwrap();
+        {
+            let connection = store.lock().unwrap();
+            let updated = connection
+                .execute(
+                    "UPDATE managed_interfaces SET listen_port = NULL WHERE id = ?1",
+                    rusqlite::params![interface_id.to_string()],
+                )
+                .unwrap();
+            assert_eq!(updated, 1);
+        }
         drop(store);
         let runtime = ManagementRuntime::open(&temp.db(), absent_socket(&temp)).unwrap();
         let generation = DesiredGeneration::new(1).unwrap();

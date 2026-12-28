@@ -1190,15 +1190,39 @@ fn is_sha256_hex(value: &str) -> bool {
 /// non-symlink metadata, and the exact directory modes. Anything else is
 /// refused.
 pub fn verify_installed_root(root: &Path) -> Result<DarwinInstallReceipt, InstallError> {
+    verify_installed_root_inner(root, false)
+}
+
+/// Verifies an installed root for an uninstall retry: owned program and plist
+/// files may already be gone, while every remaining owned file must still
+/// match its receipt digest and exact mode and the receipt, pending manifest,
+/// and directory modes must still verify. This lets an interrupted uninstall
+/// finish without ever deleting modified or foreign content.
+pub(crate) fn verify_installed_root_for_uninstall(
+    root: &Path,
+) -> Result<DarwinInstallReceipt, InstallError> {
+    verify_installed_root_inner(root, true)
+}
+
+fn verify_installed_root_inner(
+    root: &Path,
+    allow_missing_files: bool,
+) -> Result<DarwinInstallReceipt, InstallError> {
     use sha2::{Digest, Sha256};
 
     let receipt = read_receipt(root)?;
     let pending = read_pending_upgrade(root)?;
-    let hex_file = |absolute: &str, expected_mode: u32| -> Result<String, InstallError> {
+    let hex_file = |absolute: &str, expected_mode: u32| -> Result<Option<String>, InstallError> {
         #[cfg(not(unix))]
         let _ = expected_mode;
         let path = owned_path(root, absolute);
-        let metadata = std::fs::symlink_metadata(&path).map_err(|_| InstallError::Modified)?;
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if allow_missing_files && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(_) => return Err(InstallError::Modified),
+        };
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err(InstallError::Modified);
         }
@@ -1210,13 +1234,17 @@ pub fn verify_installed_root(root: &Path) -> Result<DarwinInstallReceipt, Instal
             }
         }
         let bytes = std::fs::read(&path).map_err(|_| InstallError::Modified)?;
-        Ok(Sha256::digest(&bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect())
+        Ok(Some(
+            Sha256::digest(&bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        ))
     };
     let verify_file = |relative: &str, expected_mode: u32| -> Result<(), InstallError> {
-        let actual = hex_file(relative, expected_mode)?;
+        let Some(actual) = hex_file(relative, expected_mode)? else {
+            return Ok(());
+        };
         let allowed = allowed_owned_digests(Some(&receipt), pending.as_ref(), relative);
         if allowed.iter().any(|digest| digest == &actual) {
             Ok(())
@@ -1418,7 +1446,7 @@ pub fn installed_status(root: &Path) -> InstalledStatus {
 /// Firewall detach + helper teardown ordering is enforced by the caller
 /// before this runs; global/foreign state is never touched.
 pub fn uninstall_preserving_state(root: &Path) -> Result<(), InstallError> {
-    verify_installed_root(root)?;
+    verify_installed_root_for_uninstall(root)?;
     for owned in [
         BINARY_PATH,
         HELPER_PATH,
@@ -1690,6 +1718,31 @@ mod tests {
         assert!(!root
             .join(format!("{PLIST_DIR}/{NETD_LABEL}.plist").trim_start_matches('/'))
             .exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uninstall_retry_tolerates_already_removed_owned_files() {
+        let root = temp_root("uninstall-retry");
+        install_to_root(&root, "0.1.0", "aarch64-apple-darwin", b"bin", b"helper").unwrap();
+        uninstall_preserving_state(&root).unwrap();
+        // Strict verification still demands every owned program file, so a
+        // retry after an interrupted removal needs the uninstall check.
+        assert_eq!(
+            verify_installed_root(&root).unwrap_err(),
+            InstallError::Modified
+        );
+        verify_installed_root_for_uninstall(&root).unwrap();
+        // Retrying the uninstall finishes cleanly instead of refusing.
+        uninstall_preserving_state(&root).unwrap();
+        assert!(!root.join(BINARY_PATH.trim_start_matches('/')).exists());
+        // A modified remaining file is still refused by the tolerant check.
+        let helper = root.join(HELPER_PATH.trim_start_matches('/'));
+        secure_file(&helper, b"tampered", PROGRAM_MODE).unwrap();
+        assert_eq!(
+            verify_installed_root_for_uninstall(&root).unwrap_err(),
+            InstallError::Modified
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -78,9 +78,9 @@ use windows_sys::Win32::System::Services::{
     SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_SHUTDOWN,
     SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS,
     SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-    SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_RUNNING, SERVICE_START_PENDING,
-    SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
-    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED,
+    SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows_sys::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOEXW};
 use windows_sys::Win32::System::Threading::{
@@ -497,8 +497,12 @@ unsafe fn token_is_high(token: HANDLE) -> Result<bool, SysError> {
 }
 
 pub fn connect_pipe(name: &str) -> io::Result<File> {
+    connect_pipe_within(name, PIPE_CONNECT_TIMEOUT)
+}
+
+pub fn connect_pipe_within(name: &str, timeout: Duration) -> io::Result<File> {
     let name_w = wide(name);
-    let deadline = Instant::now() + PIPE_CONNECT_TIMEOUT;
+    let start = Instant::now();
     unsafe {
         loop {
             let handle = CreateFileW(
@@ -517,7 +521,7 @@ pub fn connect_pipe(name: &str) -> io::Result<File> {
             if code != ERROR_PIPE_BUSY {
                 return Err(io::Error::from_raw_os_error(code as i32));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
                 return Err(io::Error::from_raw_os_error(code as i32));
             }
@@ -1916,7 +1920,7 @@ pub fn install_service(spec: &ServiceSpec) -> Result<(), SysError> {
 }
 
 pub fn service_exists(name: &str) -> Result<bool, SysError> {
-    with_service(name, |_| Ok(()))
+    with_service_access(name, SERVICE_QUERY_STATUS, |_| Ok(()))
         .map(|()| true)
         .or_else(|error| {
             if error.code == Some(ERROR_FILE_NOT_FOUND) || error.code == Some(1060) {
@@ -1975,7 +1979,7 @@ fn start_and_wait(service: SC_HANDLE, operation: &'static str) -> Result<(), Sys
 /// A service that is stopping still holds its executable open, so only
 /// `SERVICE_STOPPED` counts as not running.
 pub fn service_running(name: &str) -> Result<bool, SysError> {
-    with_service(name, |service| unsafe {
+    with_service_access(name, SERVICE_QUERY_STATUS, |service| unsafe {
         let mut status = std::mem::zeroed::<SERVICE_STATUS>();
         if QueryServiceStatus(service, &mut status) == FALSE {
             return Err(SysError::last("QueryServiceStatus"));
@@ -2036,13 +2040,21 @@ fn with_service<T>(
     name: &str,
     body: impl FnOnce(SC_HANDLE) -> Result<T, SysError>,
 ) -> Result<T, SysError> {
+    with_service_access(name, SERVICE_ALL_ACCESS, body)
+}
+
+fn with_service_access<T>(
+    name: &str,
+    access: u32,
+    body: impl FnOnce(SC_HANDLE) -> Result<T, SysError>,
+) -> Result<T, SysError> {
     let name_w = wide(name);
     unsafe {
         let manager = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
         if manager.is_null() {
             return Err(SysError::last("OpenSCManagerW"));
         }
-        let service = OpenServiceW(manager, name_w.as_ptr(), SERVICE_ALL_ACCESS);
+        let service = OpenServiceW(manager, name_w.as_ptr(), access);
         if service.is_null() {
             let code = GetLastError();
             CloseServiceHandle(manager);

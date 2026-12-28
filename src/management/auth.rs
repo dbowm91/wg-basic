@@ -414,14 +414,15 @@ fn validate_username(username: &str) -> Result<String, AuthError> {
     Ok(trimmed.to_owned())
 }
 
-/// Maps a storage failure on a session path onto an authentication failure.
+/// Maps a storage failure on a session path onto an invalid-session error.
 ///
 /// The database error is deliberately dropped rather than rendered: a caller
 /// resolving or revoking a session must not be able to distinguish "the
-/// database is broken" from "the session is invalid". Operator-facing
-/// provisioning and status commands report `StorageUnavailable` directly.
+/// database is broken" from "the session is invalid", and both map to the same
+/// rejected-session outcome. Operator-facing provisioning and status commands
+/// report `StorageUnavailable` directly.
 fn map_store_error(_error: StateError) -> AuthError {
-    AuthError::CredentialsRejected
+    AuthError::SessionInvalid
 }
 
 /// The fixed dummy verifier, parsed once.

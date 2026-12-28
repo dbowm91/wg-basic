@@ -9,7 +9,23 @@ use super::wire::{
     ProtocolError, RequestEnvelope, RequestOperation, ResponseBody, ResponseEnvelope,
     PROTOCOL_VERSION,
 };
-use std::{io, os::unix::net::UnixStream, path::Path, time::Duration};
+use nix::{
+    errno::Errno,
+    fcntl::{fcntl, FcntlArg, FdFlag},
+    poll::{poll, PollFd, PollFlags, PollTimeout},
+    sys::socket::{
+        connect, getsockopt, socket, sockopt, AddressFamily, SockFlag, SockType, UnixAddr,
+    },
+};
+use std::{
+    io,
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::net::UnixStream,
+    },
+    path::Path,
+    time::{Duration, Instant},
+};
 
 pub fn request(
     path: impl AsRef<Path>,
@@ -31,7 +47,7 @@ pub fn request_within(
     request_id: u64,
     timeout: Duration,
 ) -> io::Result<ResponseBody> {
-    let mut stream = UnixStream::connect(path)?;
+    let mut stream = connect_within(path.as_ref(), timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     let request = RequestEnvelope {
@@ -57,6 +73,104 @@ pub fn request_within(
     match response.result {
         Ok(body) => Ok(body),
         Err(error) => Err(io::Error::new(io_error_kind(error), error)),
+    }
+}
+
+/// Connects to a Unix socket without letting a full listener backlog block
+/// past `timeout`.
+fn connect_within(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    let address = UnixAddr::new(path).map_err(io::Error::from)?;
+    let socket = socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::empty(),
+        None,
+    )
+    .map_err(io::Error::from)?;
+    let stream = UnixStream::from(socket);
+    fcntl(stream.as_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(io::Error::from)?;
+    stream.set_nonblocking(true)?;
+
+    let deadline = Instant::now().checked_add(timeout);
+    loop {
+        match connect(stream.as_raw_fd(), &address) {
+            Ok(()) | Err(Errno::EISCONN) => break,
+            Err(Errno::EINPROGRESS) | Err(Errno::EALREADY) => {
+                wait_writable(&stream, deadline, timeout)?;
+                if stream.peer_addr().is_ok() {
+                    break;
+                }
+            }
+            Err(Errno::EAGAIN) => {
+                // The listener's accept queue is full, so the connection was
+                // not queued and poll would report writable immediately.
+                let remaining = remaining_time(deadline, timeout);
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "connecting to netd socket timed out",
+                    ));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(error) => return Err(io::Error::from(error)),
+        }
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+/// Waits until a nonblocking connect completes or fails, bounded by the
+/// deadline and reporting the socket's pending error.
+fn wait_writable(
+    stream: &UnixStream,
+    deadline: Option<Instant>,
+    timeout: Duration,
+) -> io::Result<()> {
+    loop {
+        let remaining = remaining_time(deadline, timeout);
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "connecting to netd socket timed out",
+            ));
+        }
+        let poll_timeout = PollTimeout::try_from(remaining).unwrap_or(PollTimeout::MAX);
+        let mut fds = [PollFd::new(stream.as_fd(), PollFlags::POLLOUT)];
+        match poll(&mut fds, poll_timeout) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "connecting to netd socket timed out",
+                ));
+            }
+            Ok(_) => {
+                let events = fds[0].revents().unwrap_or(PollFlags::POLLERR);
+                if events.intersects(
+                    PollFlags::POLLOUT
+                        | PollFlags::POLLERR
+                        | PollFlags::POLLHUP
+                        | PollFlags::POLLNVAL,
+                ) {
+                    let error =
+                        getsockopt(stream, sockopt::SocketError).map_err(io::Error::from)?;
+                    return if error == 0 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::from_raw_os_error(error))
+                    };
+                }
+            }
+            Err(Errno::EINTR) => {}
+            Err(error) => return Err(io::Error::from(error)),
+        }
+    }
+}
+
+fn remaining_time(deadline: Option<Instant>, timeout: Duration) -> Duration {
+    match deadline {
+        Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+        None => timeout,
     }
 }
 

@@ -17,6 +17,7 @@ pub struct InstallStatus {
     pub serve_is_administrator: bool,
     pub receipt_valid: bool,
     pub receipt_version: Option<String>,
+    pub pipe_present: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -251,22 +252,28 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
 }
 
 pub fn status() -> Result<InstallStatus, String> {
-    let sku_ok = refuse_wrong_sku().is_ok();
-    let (receipt_valid, receipt_version) = match read_receipt_file() {
-        Ok(Some(receipt)) => (true, Some(receipt.version)),
-        _ => (false, None),
+    let facts = wg_basic_win32_sys::os_facts()
+        .map_err(|error| format!("reading Windows facts: {error}"))?;
+    let sku_ok =
+        windows::sku_allowed(&facts.installation_type, &facts.architecture, facts.build).is_ok();
+    let (receipt_valid, receipt_version) = match read_receipt_file()? {
+        Some(receipt) => (true, Some(receipt.version)),
+        None => (false, None),
     };
     Ok(InstallStatus {
         sku_ok,
         serve_registered: wg_basic_win32_sys::service_exists(windows::SERVE_SERVICE)
-            .unwrap_or(false),
-        netd_registered: wg_basic_win32_sys::service_exists(windows::NETD_SERVICE).unwrap_or(false),
+            .map_err(|error| format!("querying serve service: {error}"))?,
+        netd_registered: wg_basic_win32_sys::service_exists(windows::NETD_SERVICE)
+            .map_err(|error| format!("querying netd service: {error}"))?,
         serve_is_administrator: wg_basic_win32_sys::account_in_administrators(
             windows::SERVE_ACCOUNT,
         )
-        .unwrap_or(false),
+        .map_err(|error| format!("querying serve account membership: {error}"))?,
         receipt_valid,
         receipt_version,
+        pipe_present: wg_basic_win32_sys::pipe_exists(windows::DEFAULT_PIPE)
+            .map_err(|error| format!("querying netd pipe: {error}"))?,
     })
 }
 
@@ -475,12 +482,18 @@ fn plan_layout(
     license_bytes: Option<&[u8]>,
 ) -> Result<Vec<FileAction>, String> {
     if let Some(previous) = previous {
-        if previous.version == receipt.version
-            && (previous.binary_sha256 != receipt.binary_sha256
+        if previous.version == receipt.version {
+            if previous.binary_sha256 != receipt.binary_sha256
                 || previous.dll_sha256 != receipt.dll_sha256
-                || previous.license_sha256 != receipt.license_sha256)
-        {
-            return Err("same version candidate has different installation digests".into());
+                || previous.license_sha256 != receipt.license_sha256
+            {
+                return Err("same version candidate has different installation digests".into());
+            }
+        } else {
+            crate::release::require_newer(&previous.version, &receipt.version).map_err(|_| {
+                "installed version is newer than the candidate; downgrade is not supported"
+                    .to_owned()
+            })?;
         }
     }
     let bin_dir = Path::new(BIN_DIR);

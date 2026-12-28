@@ -143,9 +143,9 @@ pub(crate) async fn observe_device_with_handle(
     handle: &mut WireguardHandle,
 ) -> Result<ObservedWireGuardDevice, WireGuardValidationError> {
     let mut parsed = get_device(handle, interface).await?;
-    let observed = convert_observed(interface.clone(), &parsed)?;
+    let observed = convert_observed(interface.clone(), &parsed);
     zeroize_kernel_secrets(&mut parsed);
-    Ok(observed)
+    observed
 }
 
 async fn get_device(

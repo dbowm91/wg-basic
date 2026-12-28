@@ -1093,17 +1093,18 @@ fn build_route_message(
     link_address: &[u8],
     sequence: i32,
 ) -> Vec<u8> {
-    let mut addresses = RTA_DST | RTA_NETMASK;
+    let mut addresses = RTA_DST | RTA_GATEWAY | RTA_NETMASK;
     let mut flags = RTF_UP | RTF_STATIC;
     let mut payload: Vec<u8> = Vec::new();
     payload.extend_from_slice(&sockaddr_for(destination.addr()));
     match gateway {
         Some(next_hop) => {
-            // A gateway route names its next hop and the interface it leaves
-            // through.
-            addresses |= RTA_GATEWAY;
+            // The kernel parses address payloads in ascending `rtm_addrs` bit
+            // order: DST, GATEWAY, NETMASK, then IFP. A gateway route carries
+            // its next hop, its netmask, and the interface it leaves through.
             flags |= RTF_GATEWAY;
             payload.extend_from_slice(&sockaddr_for(next_hop));
+            payload.extend_from_slice(&sockaddr_for(netmask_of(destination)));
             addresses |= RTA_IFP;
             payload.extend_from_slice(link_address);
         }
@@ -1113,11 +1114,10 @@ fn build_route_message(
             // it matches this address against the interface's own link-level
             // address to find the interface the route belongs to. This is the
             // shape `route add -interface` sends.
-            addresses |= RTA_GATEWAY;
             payload.extend_from_slice(link_address);
+            payload.extend_from_slice(&sockaddr_for(netmask_of(destination)));
         }
     }
-    payload.extend_from_slice(&sockaddr_for(netmask_of(destination)));
     if destination.prefix_len() == max_prefix_len(destination.addr()) {
         flags |= RTF_HOST;
     }
@@ -1518,11 +1518,26 @@ mod tests {
         assert_eq!(header.rtm_flags & RTF_GATEWAY, RTF_GATEWAY);
         assert_eq!(header.rtm_flags & RTF_HOST, 0);
         let payload = &message[header_size..];
-        let (_, consumed) = take_sockaddr(payload, 0).unwrap();
-        let (gateway_bytes, _) = take_sockaddr(payload, consumed).unwrap();
+        let (destination_bytes, first) = take_sockaddr(payload, 0).unwrap();
+        assert_eq!(
+            sockaddr_ip(destination_bytes),
+            Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)))
+        );
+        let (gateway_bytes, second) = take_sockaddr(payload, first).unwrap();
         assert_eq!(
             sockaddr_ip(gateway_bytes),
             Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
+        );
+        let (mask_bytes, third) = take_sockaddr(payload, first + second).unwrap();
+        assert_eq!(
+            sockaddr_ip(mask_bytes),
+            Some(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 0)))
+        );
+        let (interface_bytes, _) = take_sockaddr(payload, first + second + third).unwrap();
+        assert_eq!(
+            sockaddr_link(interface_bytes),
+            Some(("utun7".to_owned(), 19)),
+            "the interface link address follows the netmask in rtm_addrs order"
         );
     }
 

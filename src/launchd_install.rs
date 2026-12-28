@@ -377,7 +377,7 @@ pub fn uninstall(root: &Path) -> Result<(), InstallError> {
     // Verify the owned layout before stopping anything: a modified or
     // foreign file leaves the running services untouched and reports the
     // refusal.
-    launchd::verify_installed_root(root)?;
+    launchd::verify_installed_root_for_uninstall(root)?;
     // Stop the management daemon before the privileged one, and prove each
     // registration actually disappeared before removing any owned file.
     for role in [ServiceRole::Serve, ServiceRole::Netd] {

@@ -143,7 +143,8 @@ pub(super) fn load_desired_for_transaction(
 /// cascades into `client_product_settings` and `client_dns_servers`. Every
 /// write path must therefore rewrite the product rows afterwards in the same
 /// transaction, or a purely non-product commit would silently erase an
-/// operator's labels and DNS lists.
+/// operator's labels and DNS lists. Enrollment capabilities for retained
+/// clients are read before the rewrite and restored inside it.
 pub(super) fn write_desired_for_transaction(
     transaction: &Transaction<'_>,
     state: &DesiredState,
@@ -639,7 +640,58 @@ fn parse_policy_mode(value: &str) -> Result<NetworkPolicyMode, StateError> {
 // Writing
 // ---------------------------------------------------------------------------
 
+/// One enrollment capability row carried across a desired-state rewrite.
+struct PreservedEnrollment {
+    capability_id: String,
+    client_id: String,
+    token_digest: String,
+    creator_principal_id: Option<String>,
+    created_at: i64,
+    expires_at: i64,
+    consumed_at: Option<i64>,
+    revoked_at: Option<i64>,
+}
+
+fn read_enrollment_capabilities(
+    connection: &Connection,
+) -> Result<Vec<PreservedEnrollment>, StateError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT capability_id, client_id, token_digest, creator_principal_id,
+                    created_at, expires_at, consumed_at, revoked_at
+             FROM enrollment_capabilities",
+        )
+        .map_err(StateError::database)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(PreservedEnrollment {
+                capability_id: row.get(0)?,
+                client_id: row.get(1)?,
+                token_digest: row.get(2)?,
+                creator_principal_id: row.get(3)?,
+                created_at: row.get(4)?,
+                expires_at: row.get(5)?,
+                consumed_at: row.get(6)?,
+                revoked_at: row.get(7)?,
+            })
+        })
+        .map_err(StateError::database)?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(StateError::database)
+}
+
 fn write_desired(transaction: &Transaction<'_>, state: &DesiredState) -> Result<(), StateError> {
+    let schema_version: i64 = transaction
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(StateError::database)?;
+    // Enrollment rows cascade from `clients`, which the wholesale rewrite
+    // below deletes and reinserts. Keep the rows in memory and restore those
+    // whose client remains in the next snapshot.
+    let preserved_enrollments = if schema_version >= 4 {
+        read_enrollment_capabilities(transaction)?
+    } else {
+        Vec::new()
+    };
     // The snapshot is replaced wholesale: child rows are removed and rewritten so
     // the stored state cannot retain a row the desired state no longer contains.
     for table in [
@@ -665,9 +717,6 @@ fn write_desired(transaction: &Transaction<'_>, state: &DesiredState) -> Result<
     transaction
         .execute("DELETE FROM interface_amnezia_profiles", [])
         .ok();
-    let schema_version: i64 = transaction
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(StateError::database)?;
     if schema_version >= 8 {
         transaction
             .execute("DELETE FROM network_policy_destination_prefixes", [])
@@ -680,6 +729,7 @@ fn write_desired(transaction: &Transaction<'_>, state: &DesiredState) -> Result<
         .execute("DELETE FROM client_global_route_prefixes", [])
         .map_err(StateError::database)?;
 
+    let mut retained_clients = std::collections::HashSet::new();
     for (position, interface) in state.interfaces.iter().enumerate() {
         let interface_id = interface.id.to_string();
         transaction
@@ -818,6 +868,7 @@ fn write_desired(transaction: &Transaction<'_>, state: &DesiredState) -> Result<
                         ],
                     )
                     .map_err(StateError::database)?;
+                retained_clients.insert(client_id.clone());
                 insert_prefixes(
                     transaction,
                     Some(&client_id),
@@ -904,6 +955,34 @@ fn write_desired(transaction: &Transaction<'_>, state: &DesiredState) -> Result<
                     position += 1;
                 }
             }
+        }
+    }
+
+    if !preserved_enrollments.is_empty() {
+        let mut restore_enrollment = transaction
+            .prepare(
+                "INSERT INTO enrollment_capabilities
+                     (capability_id, client_id, token_digest, creator_principal_id, created_at,
+                      expires_at, consumed_at, revoked_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .map_err(StateError::database)?;
+        for enrollment in preserved_enrollments {
+            if !retained_clients.contains(&enrollment.client_id) {
+                continue;
+            }
+            restore_enrollment
+                .execute(rusqlite::params![
+                    enrollment.capability_id,
+                    enrollment.client_id,
+                    enrollment.token_digest,
+                    enrollment.creator_principal_id,
+                    enrollment.created_at,
+                    enrollment.expires_at,
+                    enrollment.consumed_at,
+                    enrollment.revoked_at,
+                ])
+                .map_err(StateError::database)?;
         }
     }
 
@@ -1088,6 +1167,98 @@ mod tests {
         let product = store.load_product().unwrap().state;
         assert!(product.interfaces.is_empty());
         assert!(product.network_operational_enabled.is_empty());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn writing_desired_preserves_enrollment_capabilities_for_retained_clients() {
+        let root = std::env::temp_dir().join(format!(
+            "wg-basic-enrollment-preserve-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        crate::state::privacy::restrict_directory(&root).unwrap();
+        let store = StateStore::initialize(root.join("state.db")).unwrap();
+
+        let initial = store
+            .mutate(INITIAL_DESIRED_GENERATION, |_| Ok(populated_state()))
+            .unwrap();
+        let client_id = initial.state.interfaces[0].clients[0].id;
+        let token_digest = "a".repeat(64);
+        {
+            let connection = store.lock().unwrap();
+            connection
+                .execute(
+                    "INSERT INTO enrollment_capabilities
+                         (capability_id, client_id, token_digest, creator_principal_id,
+                          created_at, expires_at, consumed_at, revoked_at)
+                     VALUES ('capability-1', ?1, ?2, NULL, 10, 100, 20, NULL)",
+                    rusqlite::params![client_id.to_string(), token_digest],
+                )
+                .unwrap();
+        }
+
+        let unchanged = store
+            .mutate(initial.generation, |state| Ok(state.clone()))
+            .unwrap();
+        {
+            type CapabilityRow = (
+                String,
+                String,
+                String,
+                Option<String>,
+                i64,
+                i64,
+                Option<i64>,
+                Option<i64>,
+            );
+            let connection = store.lock().unwrap();
+            let row: CapabilityRow = connection
+                .query_row(
+                    "SELECT capability_id, client_id, token_digest, creator_principal_id,
+                            created_at, expires_at, consumed_at, revoked_at
+                     FROM enrollment_capabilities",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                            row.get(7)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(row.0, "capability-1");
+            assert_eq!(row.1, client_id.to_string());
+            assert_eq!(row.2, token_digest);
+            assert_eq!(row.3, None);
+            assert_eq!(row.4, 10);
+            assert_eq!(row.5, 100);
+            assert_eq!(row.6, Some(20));
+            assert_eq!(row.7, None);
+        }
+
+        store
+            .mutate(unchanged.generation, |state| {
+                let mut next = state.clone();
+                next.interfaces[0].clients.clear();
+                Ok(next)
+            })
+            .unwrap();
+        let connection = store.lock().unwrap();
+        let remaining: i64 = connection
+            .query_row("SELECT COUNT(*) FROM enrollment_capabilities", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining, 0);
+        drop(connection);
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

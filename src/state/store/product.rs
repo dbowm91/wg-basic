@@ -6,7 +6,9 @@
 //! `clients` and `peers` tables wholesale, and both product tables cascade from
 //! `clients`. Every write path therefore reads the product snapshot and writes
 //! it back in the same transaction, so a desired-state commit can never silently
-//! delete an operator's client labels.
+//! delete an operator's client labels. Enrollment capabilities also cascade from
+//! `clients`, so `write_desired` preserves their rows for every client retained
+//! in the rewritten snapshot.
 //!
 //! [`StateStore::mutate_product`] is the only path that changes product state.
 //! It performs the whole contract in one IMMEDIATE transaction: verify the

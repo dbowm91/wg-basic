@@ -101,6 +101,18 @@ impl StateStore {
         Self::with_expected_owner(path.as_ref(), OpenIntent::Reopen, expected_uid)
     }
 
+    /// Opens a restore staging copy, applying pending migrations without
+    /// leaving a pre-migration recovery snapshot beside the temporary file.
+    pub(crate) fn open_staging_for_restore(path: &Path) -> Result<Self, StateError> {
+        let connection = schema::open_staging_connection(path, current_uid())?;
+        schema::enforce_singleton(&connection)?;
+        super::inuse::register(path);
+        Ok(Self {
+            path: path.to_path_buf(),
+            connection: Mutex::new(connection),
+        })
+    }
+
     fn with_expected_owner(
         path: &Path,
         intent: OpenIntent,

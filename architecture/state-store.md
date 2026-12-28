@@ -204,7 +204,7 @@ The store is synchronous by design. It owns exactly one `rusqlite::Connection` b
 
 ## Backup, restore, and migration
 
-Backup uses SQLite's online backup API, never a file copy of a live WAL database, and holds the store's mutation lock so the receipt's generation is exactly the generation the file contains. Restore is offline and exclusive: it proves the candidate readable, integrity-clean, not-newer-than-this-binary, migratable, and fully loadable into typed state *before* anything is replaced, and it retains the previous database.
+Backup uses SQLite's online backup API, never a file copy of a live WAL database, and holds the store's mutation lock. Promotion requires the artifact's installation identity to match the live store, and the receipt's generation and schema version are read from the verified artifact itself. Restore is offline and exclusive: it proves the candidate readable, integrity-clean, not-newer-than-this-binary, migratable, and fully loadable into typed state *before* anything is replaced, and it retains the previous database.
 
 The updater's `state identity` projection uses a separate SQLite read-only connection. It reads historical schema versions as they are stored and never runs pending migrations; while a service is live it reads committed WAL data only when both owner-private WAL sidecars are present. Recovery checks therefore cannot silently migrate a restored database before selecting the compatible binary.
 

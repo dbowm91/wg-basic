@@ -657,6 +657,41 @@ fn a_schema_newer_than_the_binary_is_refused_before_anything_is_replaced() {
 }
 
 #[test]
+fn a_non_positive_schema_version_candidate_is_refused() {
+    let temp = TempDir::new();
+    let (store, destination) = seed_and_backup(&temp, 2);
+    drop(store);
+
+    for (index, version) in [0i64, -3].into_iter().enumerate() {
+        let candidate = temp.path().join(format!("schema-{index}.db"));
+        fs::copy(&destination, &candidate).unwrap();
+        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o600)).unwrap();
+        stamp_user_version(&candidate, version);
+
+        let error = validate_candidate(&candidate).unwrap_err();
+        assert!(
+            matches!(error, StateError::SchemaVersionInvalid(found) if found == version),
+            "validate must reject schema version {version}: {error:?}"
+        );
+        let error = verify_candidate_readonly(&candidate).unwrap_err();
+        assert!(
+            matches!(error, StateError::SchemaVersionInvalid(found) if found == version),
+            "readonly verification must reject schema version {version}: {error:?}"
+        );
+        let target = TempDir::new();
+        let error = restore(&candidate, target.db()).unwrap_err();
+        assert!(
+            matches!(error, StateError::SchemaVersionInvalid(found) if found == version),
+            "restore must reject schema version {version}: {error:?}"
+        );
+        assert!(
+            !target.db().exists(),
+            "a refused restore must not create the target"
+        );
+    }
+}
+
+#[test]
 fn a_missing_singleton_installation_row_is_refused() {
     let temp = TempDir::new();
     let (store, destination) = seed_and_backup(&temp, 2);

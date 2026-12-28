@@ -512,10 +512,10 @@ fn update_peer(
 
 fn reject_overlap(
     config: &wg_basic_win32_sys::DeviceConfig,
-    _self_key: &[u8; 32],
+    self_key: &[u8; 32],
     prefixes: &[NetworkPrefix],
 ) -> Result<(), WireGuardValidationError> {
-    reject_overlap_except(config, &[0u8; 32], prefixes)
+    reject_overlap_except(config, self_key, prefixes)
 }
 
 fn reject_overlap_except(

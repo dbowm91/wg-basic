@@ -443,6 +443,48 @@ mod tests {
     }
 
     #[test]
+    fn validation_agrees_with_projection_on_listen_port_and_policy_families() {
+        use crate::domain::{validate_desired_state, StateValidationError};
+
+        let valid = state();
+        assert_eq!(validate_desired_state(&valid), Ok(()));
+        assert!(project(
+            &valid,
+            crate::domain::InstallationId::new(),
+            &ClientVisibility::all_enabled()
+        )
+        .is_ok());
+
+        let mut missing_port = state();
+        missing_port.interfaces[0].listen_port = None;
+        assert_eq!(
+            validate_desired_state(&missing_port),
+            Err(StateValidationError::ListenPortRequiredForPresentLink)
+        );
+
+        let mut ipv6_only = state();
+        let prefix = NetworkPrefix::new("2001:db8::/64".parse().unwrap());
+        ipv6_only.interfaces[0].tunnel_prefixes.push(prefix.clone());
+        ipv6_only.network_policy.as_mut().unwrap().source_prefixes = vec![prefix];
+        assert_eq!(
+            validate_desired_state(&ipv6_only),
+            Err(StateValidationError::NetworkPolicyIpv4PrefixRequired)
+        );
+        ipv6_only
+            .network_policy
+            .as_mut()
+            .unwrap()
+            .ipv6_forwarding_required = true;
+        assert_eq!(validate_desired_state(&ipv6_only), Ok(()));
+        assert!(project(
+            &ipv6_only,
+            crate::domain::InstallationId::new(),
+            &ClientVisibility::all_enabled()
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn projection_requires_host_prefixes_for_client_assignments() {
         let mut state = state();
         state.interfaces[0].clients[0].assigned_address = "10.8.0.2/24".parse().unwrap();

@@ -187,6 +187,7 @@ validates. `"wg0"` and 15-char names pass; 16-char names and
 |---|---|
 | `listen_port == Some(0)` | `InvalidListenPort` |
 | `Present` without `admin_up` / `Absent` with `admin_up` | `AdminUpRequiredForPresentLink` / `AdminUpNotAllowedForAbsentLink` |
+| `Present` without `listen_port` | `ListenPortRequiredForPresentLink` |
 | repeated peer public key | `DuplicatePeerKey` |
 | client address not `/32`/`/128` | `ClientAddressMustBeHostPrefix` |
 | client address outside `tunnel_prefixes` | `ClientAddressOutsideTunnel` |
@@ -195,7 +196,8 @@ validates. `"wg0"` and 15-char names pass; 16-char names and
 | repeated client address | `DuplicateClientAddress` |
 | repeated interface name (snapshot) | `DuplicateInterfaceName` |
 | repeated peer/client id (snapshot-global) | `DuplicatePeerId` / `DuplicateClientId` |
-| policy references unknown interface / empty prefixes / non-IPv4 prefix | `NetworkPolicyUnknownInterface` / `NetworkPolicyEmptySourcePrefixes` / `NetworkPolicyNonIpv4Prefix` |
+| policy references unknown interface / empty prefixes / unspecified or multicast prefix | `NetworkPolicyUnknownInterface` / `NetworkPolicyEmptySourcePrefixes` / `NetworkPolicyInvalidPrefix` |
+| policy enables IPv6 forwarding without an IPv6 source prefix, or disables it without an IPv4 source prefix | `NetworkPolicyIpv6PrefixRequired` / `NetworkPolicyIpv4PrefixRequired` |
 
 ## How upper layers consume it
 

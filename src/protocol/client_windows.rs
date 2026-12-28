@@ -33,7 +33,7 @@ pub fn request_within(
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pipe name is not Unicode"))?;
     let mut stream = TimedPipe {
-        file: wg_basic_win32_sys::connect_pipe(name)?,
+        file: wg_basic_win32_sys::connect_pipe_within(name, timeout)?,
         timeout,
     };
     let request = RequestEnvelope {
