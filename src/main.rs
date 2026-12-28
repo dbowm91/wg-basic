@@ -2137,7 +2137,45 @@ fn run_windows(command: Option<Command>) -> Result<(), String> {
                 append_network_plan_checks(&mut checks, &socket, snapshot);
                 append_forwarding_check(&mut checks, snapshot);
                 append_ipv6_forwarding_check(&mut checks, snapshot);
+            } else {
+                checks.push(wg_basic::doctor::DoctorCheck::new(
+                    wg_basic::doctor::DoctorCheckId::NetworkOwnership,
+                    wg_basic::doctor::DoctorDisposition::Unknown,
+                    "managed network ownership has not been inspected",
+                    "a validated state snapshot is unavailable",
+                    "resolve the state diagnostic first, then rerun doctor",
+                ));
+                checks.push(wg_basic::doctor::DoctorCheck::new(
+                    wg_basic::doctor::DoctorCheckId::Forwarding,
+                    wg_basic::doctor::DoctorDisposition::Unknown,
+                    "forwarding requirement is unknown",
+                    "the state snapshot is unavailable",
+                    "resolve the state diagnostic first, then rerun doctor",
+                ));
+                checks.push(wg_basic::doctor::DoctorCheck::new(
+                    wg_basic::doctor::DoctorCheckId::Ipv6Forwarding,
+                    wg_basic::doctor::DoctorDisposition::Unknown,
+                    "IPv6 forwarding requirement is unknown",
+                    "the state snapshot is unavailable",
+                    "resolve the state diagnostic first, then rerun doctor",
+                ));
             }
+            let lease = wg_basic::state::ServiceLease::is_held(&state);
+            checks.push(wg_basic::doctor::DoctorCheck::new(
+                wg_basic::doctor::DoctorCheckId::ServiceLease,
+                match lease {
+                    Ok(true) => wg_basic::doctor::DoctorDisposition::Warn,
+                    Ok(false) => wg_basic::doctor::DoctorDisposition::Pass,
+                    Err(_) => wg_basic::doctor::DoctorDisposition::Unknown,
+                },
+                match lease {
+                    Ok(true) => "a serve process currently holds the state lease",
+                    Ok(false) => "the state service lease is free",
+                    Err(_) => "the state service lease could not be inspected safely",
+                },
+                "advisory lock state was checked without trusting PID metadata",
+                "stop the active serve process before offline maintenance",
+            ));
             if let Some(bind) = http_bind {
                 use wg_basic::http::ServeConfig;
                 let valid = match (canonical_origin.as_deref(), allow_non_loopback) {
@@ -2170,6 +2208,18 @@ fn run_windows(command: Option<Command>) -> Result<(), String> {
                 });
             }
             let report = wg_basic::doctor::DoctorReport::new(checks);
+            wg_basic::operational::emit(
+                "doctor.completed",
+                wg_basic::operational::Severity::Info,
+                "doctor",
+                "diagnose",
+                "report_ready",
+                None,
+                state_snapshot
+                    .as_ref()
+                    .map(|s| s.metadata.desired_generation.to_storage() as u64),
+                Some("checks"),
+            );
             if json {
                 println!(
                     "{}",
@@ -2238,9 +2288,24 @@ fn run_windows_netd(
                 None,
                 Some("pipe_listener"),
             );
-            server
+            let result = server
                 .run_until_shutdown(&shutdown)
-                .map_err(|_| "netd listener stopped after a runtime error".to_owned())
+                .map_err(|_| "netd listener stopped after a runtime error".to_owned());
+            wg_basic::operational::emit(
+                "netd.stopping",
+                wg_basic::operational::Severity::Info,
+                "netd",
+                "shutdown",
+                if result.is_ok() {
+                    "graceful"
+                } else {
+                    "runtime_error"
+                },
+                None,
+                None,
+                Some("pipe_listener"),
+            );
+            result
         },
     )
 }
@@ -2857,11 +2922,15 @@ fn purge_paths(state: &std::path::Path, schema_version: i64) -> Result<Vec<PathB
     Ok(paths)
 }
 
-/// Whether a directory entry is a crash-left state staging artifact: the
-/// legacy PID-suffixed form or the UUID-suffixed form produced by backup and
-/// restore.
+/// Whether a directory entry is a crash-left state staging artifact.
+///
+/// Recognized structured forms: the legacy PID/UUID backup and restore names,
+/// the pre-migration snapshot partial (`state.db.pre-migration-v<N>.partial.<uuid>`),
+/// and the updater's staged state copies (`.wg-basic-update-<uuid>.db` and
+/// `.wg-basic-restore-<uuid>-<uuid>.db`). Unstructured lookalikes stay
+/// unrecognized so purge refuses them rather than deleting an operator file.
 fn is_staging_artifact_name(state_file_name: &str, entry_name: &str) -> bool {
-    [
+    let legacy = [
         format!(".{state_file_name}.backup."),
         format!(".{state_file_name}.restore."),
     ]
@@ -2871,7 +2940,48 @@ fn is_staging_artifact_name(state_file_name: &str, entry_name: &str) -> bool {
             (!suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()))
                 || uuid::Uuid::parse_str(suffix).is_ok()
         })
-    })
+    });
+    legacy
+        || is_pre_migration_partial_name(state_file_name, entry_name)
+        || is_update_staging_name(entry_name)
+        || is_restore_staging_name(entry_name)
+}
+
+fn is_pre_migration_partial_name(state_file_name: &str, entry_name: &str) -> bool {
+    let Some(rest) = entry_name.strip_prefix(&format!("{state_file_name}.pre-migration-v")) else {
+        return false;
+    };
+    let Some((version, uuid)) = rest.split_once(".partial.") else {
+        return false;
+    };
+    !version.is_empty()
+        && version.bytes().all(|byte| byte.is_ascii_digit())
+        && uuid::Uuid::parse_str(uuid).is_ok()
+}
+
+fn is_update_staging_name(entry_name: &str) -> bool {
+    let Some(rest) = entry_name.strip_prefix(".wg-basic-update-") else {
+        return false;
+    };
+    rest.strip_suffix(".db")
+        .is_some_and(|transaction_id| uuid::Uuid::parse_str(transaction_id).is_ok())
+}
+
+fn is_restore_staging_name(entry_name: &str) -> bool {
+    let Some(rest) = entry_name.strip_prefix(".wg-basic-restore-") else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix(".db") else {
+        return false;
+    };
+    rest.len() == 73
+        && rest.as_bytes()[36] == b'-'
+        && rest
+            .get(..36)
+            .is_some_and(|transaction_id| uuid::Uuid::parse_str(transaction_id).is_ok())
+        && rest
+            .get(37..)
+            .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
 }
 
 /// Portable: `network status` is read-only SQLite on both OSes;
@@ -3085,6 +3195,7 @@ mod tests {
     #[test]
     fn purge_recognizes_pid_and_uuid_staging_artifacts() {
         let uuid = uuid::Uuid::new_v4().to_string();
+        let second_uuid = uuid::Uuid::new_v4().to_string();
         for suffix in ["1234", uuid.as_str()] {
             assert!(is_staging_artifact_name(
                 "state.db",
@@ -3095,16 +3206,33 @@ mod tests {
                 &format!(".state.db.restore.{suffix}")
             ));
         }
-        for rejected in [
-            ".state.db.backup.",
-            ".state.db.backup.not-a-pid",
-            ".state.db.backup.12x4",
-            ".other.db.backup.1234",
-            "state.db.restore.1234",
-            ".state.db.pre-migration-v1",
+        for accepted in [
+            format!("state.db.pre-migration-v1.partial.{uuid}"),
+            format!(".wg-basic-update-{uuid}.db"),
+            format!(".wg-basic-restore-{uuid}-{second_uuid}.db"),
         ] {
             assert!(
-                !is_staging_artifact_name("state.db", rejected),
+                is_staging_artifact_name("state.db", &accepted),
+                "{accepted}"
+            );
+        }
+        for rejected in [
+            ".state.db.backup.".to_owned(),
+            ".state.db.backup.not-a-pid".to_owned(),
+            ".state.db.backup.12x4".to_owned(),
+            ".other.db.backup.1234".to_owned(),
+            "state.db.restore.1234".to_owned(),
+            ".state.db.pre-migration-v1".to_owned(),
+            "state.db.pre-migration-v.partial.uuid".to_owned(),
+            "state.db.pre-migration-v1.partial.not-a-uuid".to_owned(),
+            format!("state.db.pre-migration-vx.partial.{uuid}"),
+            ".wg-basic-update-not-a-uuid.db".to_owned(),
+            format!(".wg-basic-update-{uuid}"),
+            format!(".wg-basic-restore-{uuid}.db"),
+            format!(".wg-basic-restore-{uuid}-not-a-uuid.db"),
+        ] {
+            assert!(
+                !is_staging_artifact_name("state.db", &rejected),
                 "{rejected}"
             );
         }

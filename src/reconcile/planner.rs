@@ -328,10 +328,21 @@ fn plan_routes(
                 address.presence == ResourcePresence::Present
                     && address.address.trunc() == route.destination.network()
             });
-        let exact = induced_by_desired_address
-            || managed_destination
+        // An induced route is already supplied by a desired address only when
+        // the route is desired present. An address-derived route the observation
+        // omits cannot satisfy an `Absent` declaration, so treating it as exact
+        // there would emit a removal on every plan.
+        let exact = match route.presence {
+            ResourcePresence::Present => {
+                induced_by_desired_address
+                    || managed_destination
+                        .iter()
+                        .any(|current| current.gateway == route.gateway)
+            }
+            ResourcePresence::Absent => managed_destination
                 .iter()
-                .any(|current| current.gateway == route.gateway);
+                .any(|current| current.gateway == route.gateway),
+        };
         match route.presence {
             ResourcePresence::Present if exact => {}
             ResourcePresence::Present if !same_destination.is_empty() => {
@@ -449,6 +460,48 @@ fn plan_wireguard(
             }));
         }
     }
+    // Release allowed-IP prefixes before claiming them. A desired peer's
+    // current prefixes can overlap another desired peer's desired prefixes —
+    // two peers swapping addresses, or a new peer taking a prefix an existing
+    // peer is moving off — and the backend refuses an Add/Set that overlaps
+    // any *other* peer's current prefixes. Clearing the changing peers first
+    // makes every later update or add conflict-free, and the normal update
+    // loop below still emits the final desired prefixes.
+    let mut releasing = desired_wg
+        .peers
+        .iter()
+        .filter_map(|peer| {
+            let current = current_peers
+                .iter()
+                .find(|current| current.public_key == peer.public_key)?;
+            let grants_prefix_elsewhere = desired_wg.peers.iter().any(|other| {
+                other.public_key != peer.public_key
+                    && other.allowed_ips.iter().any(|wanted| {
+                        current
+                            .allowed_ips
+                            .iter()
+                            .any(|held| prefixes_overlap(wanted, held))
+                    })
+            });
+            (grants_prefix_elsewhere && !same_prefix_set(&current.allowed_ips, &peer.allowed_ips))
+                .then(|| peer.public_key.clone())
+        })
+        .collect::<Vec<_>>();
+    releasing.sort_by(|left, right| left.expose().cmp(right.expose()));
+    for public_key in releasing {
+        mutations.push(Mutation::ConfigureWireGuard(WireGuardDevicePatch {
+            private_key: FieldUpdate::Keep,
+            listen_port: FieldUpdate::Keep,
+            peer: Some(PeerMutation::Update(WireGuardPeerPatch {
+                public_key,
+                preshared_key: FieldUpdate::Keep,
+                allowed_ips: FieldUpdate::Clear,
+                persistent_keepalive_seconds: FieldUpdate::Keep,
+                endpoint: FieldUpdate::Keep,
+            })),
+        }));
+    }
+
     let mut peers = desired_wg.peers.iter().collect::<Vec<_>>();
     peers.sort_by(|left, right| left.public_key.expose().cmp(right.public_key.expose()));
     for peer in peers {
@@ -814,6 +867,213 @@ mod tests {
         );
     }
 
+    fn desired_peer(public_key: &PublicKey, allowed_ips: &[NetworkPrefix]) -> DesiredManagedPeer {
+        DesiredManagedPeer {
+            public_key: public_key.clone(),
+            preshared_key: None,
+            allowed_ips: allowed_ips.to_vec(),
+            persistent_keepalive_seconds: None,
+            endpoint: None,
+        }
+    }
+
+    fn observed_wireguard_peer(
+        public_key: &PublicKey,
+        allowed_ips: &[NetworkPrefix],
+    ) -> crate::wireguard::ObservedWireGuardPeer {
+        crate::wireguard::ObservedWireGuardPeer {
+            public_key: public_key.clone(),
+            allowed_ips: allowed_ips.to_vec(),
+            persistent_keepalive_seconds: None,
+            endpoint: None,
+            latest_handshake: None,
+            rx_bytes: None,
+            tx_bytes: None,
+            preshared_key_configured: false,
+        }
+    }
+
+    fn wireguard_fixture(
+        peers: Vec<DesiredManagedPeer>,
+        observed_peers: Vec<crate::wireguard::ObservedWireGuardPeer>,
+    ) -> (DesiredManagedInterface, ObservedManagedInterface) {
+        let keypair = crate::wireguard::generate_keypair().unwrap();
+        let public_key = derive_public_key(&keypair.private_key).unwrap();
+        let mut wanted = DesiredManagedInterface {
+            addresses: Vec::new(),
+            routes: Vec::new(),
+            ..desired()
+        };
+        wanted.wireguard = Some(DesiredWireGuardConfiguration {
+            private_key: keypair.private_key,
+            listen_port: 51820,
+            peers,
+            manage_all_peers: true,
+        });
+        let mut state = observed();
+        state.admin_up = Some(true);
+        state.wireguard = Some(ObservedWireGuardDevice {
+            interface: name(),
+            public_key: Some(public_key),
+            listen_port: Some(51820),
+            peers: observed_peers,
+        });
+        (wanted, state)
+    }
+
+    /// Applies the plan's peer patches under the backend's overlap rule so a
+    /// plan that would be refused is a test failure rather than a simulation.
+    fn assert_peer_patch_sequence_applies(
+        planned: &[Mutation],
+        initial: &[crate::wireguard::ObservedWireGuardPeer],
+    ) {
+        let mut peers: Vec<(PublicKey, Vec<NetworkPrefix>)> = initial
+            .iter()
+            .map(|peer| (peer.public_key.clone(), peer.allowed_ips.clone()))
+            .collect();
+        for mutation in planned {
+            let Mutation::ConfigureWireGuard(patch) = mutation else {
+                continue;
+            };
+            let Some(peer) = &patch.peer else {
+                continue;
+            };
+            match peer {
+                PeerMutation::Remove { public_key } => {
+                    peers.retain(|(key, _)| key != public_key);
+                }
+                PeerMutation::Add(added) => {
+                    assert!(peers.iter().all(|(key, _)| key != &added.public_key));
+                    for (_, held) in &peers {
+                        for wanted in &added.allowed_ips {
+                            for current in held {
+                                assert!(
+                                    !prefixes_overlap(wanted, current),
+                                    "{wanted} overlaps another peer's {current}"
+                                );
+                            }
+                        }
+                    }
+                    peers.push((added.public_key.clone(), added.allowed_ips.clone()));
+                }
+                PeerMutation::Update(update) => {
+                    if let FieldUpdate::Set(ips) = &update.allowed_ips {
+                        for (_, held) in peers.iter().filter(|(key, _)| key != &update.public_key) {
+                            for wanted in ips {
+                                for current in held {
+                                    assert!(
+                                        !prefixes_overlap(wanted, current),
+                                        "{wanted} overlaps another peer's {current}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let entry = peers
+                        .iter_mut()
+                        .find(|(key, _)| key == &update.public_key)
+                        .expect("an update targets an existing peer");
+                    match &update.allowed_ips {
+                        FieldUpdate::Set(ips) => entry.1 = ips.clone(),
+                        FieldUpdate::Clear => entry.1.clear(),
+                        FieldUpdate::Keep => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn existing_desired_peers_can_swap_allowed_ip_prefixes() {
+        let first_key =
+            PublicKey::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()).unwrap();
+        let second_key =
+            PublicKey::new("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into()).unwrap();
+        assert!(first_key.expose() < second_key.expose());
+        let first_old: Vec<NetworkPrefix> = vec!["10.9.0.2/32".parse().unwrap()];
+        let second_old: Vec<NetworkPrefix> = vec!["10.9.0.3/32".parse().unwrap()];
+        let (wanted, state) = wireguard_fixture(
+            vec![
+                desired_peer(&first_key, &second_old),
+                desired_peer(&second_key, &first_old),
+            ],
+            vec![
+                observed_wireguard_peer(&first_key, &first_old),
+                observed_wireguard_peer(&second_key, &second_old),
+            ],
+        );
+        let planned = plan_execution(&wanted, &state, None).unwrap();
+        assert_peer_patch_sequence_applies(
+            &planned.mutations,
+            &state.wireguard.as_ref().unwrap().peers,
+        );
+        let applied = planned
+            .mutations
+            .iter()
+            .filter(|mutation| {
+                matches!(
+                    mutation,
+                    Mutation::ConfigureWireGuard(WireGuardDevicePatch {
+                        peer: Some(PeerMutation::Update(patch)),
+                        ..
+                    }) if matches!(patch.allowed_ips, FieldUpdate::Set(_))
+                )
+            })
+            .count();
+        assert_eq!(applied, 2, "both peers receive their swapped prefixes");
+    }
+
+    #[test]
+    fn a_new_peer_can_take_a_prefix_an_existing_peer_is_moving_off() {
+        let new_key =
+            PublicKey::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()).unwrap();
+        let existing_key =
+            PublicKey::new("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into()).unwrap();
+        assert!(new_key.expose() < existing_key.expose());
+        let held: Vec<NetworkPrefix> = vec!["10.9.0.2/32".parse().unwrap()];
+        let moved: Vec<NetworkPrefix> = vec!["10.9.0.4/32".parse().unwrap()];
+        let (wanted, state) = wireguard_fixture(
+            vec![
+                desired_peer(&new_key, &held),
+                desired_peer(&existing_key, &moved),
+            ],
+            vec![observed_wireguard_peer(&existing_key, &held)],
+        );
+        let planned = plan_execution(&wanted, &state, None).unwrap();
+        assert_peer_patch_sequence_applies(
+            &planned.mutations,
+            &state.wireguard.as_ref().unwrap().peers,
+        );
+        let clear = planned
+            .mutations
+            .iter()
+            .position(|mutation| {
+                matches!(
+                    mutation,
+                    Mutation::ConfigureWireGuard(WireGuardDevicePatch {
+                        peer: Some(PeerMutation::Update(patch)),
+                        ..
+                    }) if patch.public_key == existing_key
+                        && matches!(patch.allowed_ips, FieldUpdate::Clear)
+                )
+            })
+            .expect("the existing peer releases its prefix first");
+        let add = planned
+            .mutations
+            .iter()
+            .position(|mutation| {
+                matches!(
+                    mutation,
+                    Mutation::ConfigureWireGuard(WireGuardDevicePatch {
+                        peer: Some(PeerMutation::Add(peer)),
+                        ..
+                    }) if peer.public_key == new_key
+                )
+            })
+            .expect("the new peer is added");
+        assert!(clear < add);
+    }
+
     #[test]
     fn a_route_induced_by_a_desired_address_is_already_present() {
         let mut wanted = desired();
@@ -832,6 +1092,21 @@ mod tests {
         via_gateway.routes[0].gateway = Some("10.0.0.254".parse().unwrap());
         let plan = plan_execution(&via_gateway, &state, None).unwrap();
         assert!(matches!(plan.mutations.as_slice(), [Mutation::AddRoute(_)]));
+    }
+
+    #[test]
+    fn an_absent_route_induced_by_a_desired_address_does_not_loop() {
+        let mut wanted = desired();
+        wanted.routes = vec![ManagedRoute {
+            destination: "10.0.0.0/24".parse().unwrap(),
+            gateway: None,
+            presence: ResourcePresence::Absent,
+        }];
+        let mut state = observed();
+        state.admin_up = Some(true);
+        state.addresses = vec!["10.0.0.1/24".parse().unwrap()];
+        let plan = plan_execution(&wanted, &state, None).unwrap();
+        assert!(plan.mutations.is_empty(), "{:?}", plan.mutations);
     }
 
     #[test]

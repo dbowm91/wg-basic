@@ -5,8 +5,8 @@
 
 use crate::{
     domain::{
-        InterfaceName, NetworkPolicyMode, NetworkPrefix, MAX_TUNNEL_INGRESS_INTERFACES,
-        MAX_TUNNEL_INGRESS_PREFIXES,
+        InterfaceName, NetworkPolicyMode, NetworkPrefix, MAX_NETWORK_POLICY_SOURCE_PREFIXES,
+        MAX_TUNNEL_INGRESS_INTERFACES, MAX_TUNNEL_INGRESS_PREFIXES,
     },
     reconcile::ApplyStatus,
 };
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Upper bound on caller-supplied source prefixes.
-pub(crate) const MAX_PREFIXES: usize = 64;
+pub(crate) const MAX_PREFIXES: usize = MAX_NETWORK_POLICY_SOURCE_PREFIXES;
 /// Upper bound on the downstream prefixes a routed-LAN policy may approve.
 ///
 /// The allowlist becomes one filter rule per source and destination pair, so

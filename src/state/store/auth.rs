@@ -22,7 +22,7 @@
 //! not cause the kernel to be reconciled. `auth_writes_never_advance_the_desired_generation`
 //! pins that.
 
-use super::StateStore;
+use super::{sql::stored_bool, StateStore};
 use crate::{
     domain::{CsrfToken, PasswordVerifier, PrincipalId, SessionId, SessionTokenDigest},
     state::error::StateError,
@@ -222,7 +222,7 @@ impl StateStore {
             verifier: PasswordVerifier::parse(verifier).map_err(|_| {
                 StateError::Corrupt("stored credential verifier is not a usable PHC string")
             })?,
-            enabled: enabled == 1,
+            enabled: stored_bool(enabled, "stored principal enabled flag is invalid")?,
             created_at,
             updated_at,
         }))
@@ -264,7 +264,7 @@ impl StateStore {
                 verifier: PasswordVerifier::parse(verifier).map_err(|_| {
                     StateError::Corrupt("stored credential verifier is not a usable PHC string")
                 })?,
-                enabled: enabled == 1,
+                enabled: stored_bool(enabled, "stored principal enabled flag is invalid")?,
                 created_at,
                 updated_at,
             });

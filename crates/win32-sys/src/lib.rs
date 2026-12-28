@@ -536,6 +536,15 @@ pub fn service_exists(name: &str) -> Result<bool, SysError> {
     ffi::service_exists(name)
 }
 
+/// The binary command line registered for the named service.
+///
+/// Only the product's two service names are accepted, matching the other
+/// SCM wrappers.
+pub fn service_command(name: &str) -> Result<String, SysError> {
+    owned_service_name(name)?;
+    ffi::service_command(name)
+}
+
 /// Whether the named service is in any state other than stopped.
 ///
 /// A service that is stopping still holds its executable open, so only

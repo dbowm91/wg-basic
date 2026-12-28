@@ -465,7 +465,10 @@ mod tests {
         let mut ipv6_only = state();
         let prefix = NetworkPrefix::new("2001:db8::/64".parse().unwrap());
         ipv6_only.interfaces[0].tunnel_prefixes.push(prefix.clone());
-        ipv6_only.network_policy.as_mut().unwrap().source_prefixes = vec![prefix];
+        let policy = ipv6_only.network_policy.as_mut().unwrap();
+        policy.source_prefixes = vec![prefix];
+        // An IPv6-only policy has no IPv4 source prefix to masquerade.
+        policy.masquerade = false;
         assert_eq!(
             validate_desired_state(&ipv6_only),
             Err(StateValidationError::NetworkPolicyIpv4PrefixRequired)

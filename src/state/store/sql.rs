@@ -17,6 +17,20 @@ use ipnet::IpNet;
 use rusqlite::{Connection, OptionalExtension};
 use std::net::{IpAddr, SocketAddr};
 
+/// Decodes a persisted SQLite boolean column, refusing any value other than 0/1.
+pub(super) fn stored_bool(value: i64, message: &'static str) -> Result<bool, StateError> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(StateError::Corrupt(message)),
+    }
+}
+
+/// Decodes a persisted SQLite integer column as a `u16`, refusing overflow.
+pub(super) fn stored_u16(value: i64, message: &'static str) -> Result<u16, StateError> {
+    u16::try_from(value).map_err(|_| StateError::Corrupt(message))
+}
+
 // ---------------------------------------------------------------------------
 // Row reading. Row structs intentionally have no `Debug` derive so that a
 // future field addition cannot silently expose secret material through logging.

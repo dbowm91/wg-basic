@@ -396,6 +396,14 @@ fn stop_network_service() -> Result<(), String> {
     stop_owned_service(service_endpoint("wg-basic-netd.service", false)?)
 }
 
+/// Reports what a best-effort service stop actually established.
+fn stopped_services_outcome(result: Result<(), String>) -> String {
+    match result {
+        Ok(()) => "services were stopped".to_owned(),
+        Err(error) => format!("services may remain running (stop failed: {error})"),
+    }
+}
+
 fn stop_owned_services() -> Result<(), String> {
     use eggup_service::{Ownership, ServiceManager};
     for endpoint in [
@@ -1442,58 +1450,61 @@ fn create_state_backup(
     if fs::symlink_metadata(&source).is_ok() {
         return Err("state backup temporary path is already occupied".into());
     }
-    let source_text = source.to_str().ok_or("state backup path is invalid")?;
-    let backup = run_as_management(&[
-        "state",
-        "backup",
-        source_text,
-        "--state",
-        crate::distribution::STATE_PATH,
-    ])?;
-    if !backup.success() {
-        return Err("management service could not create a consistent state backup".into());
+    let result = (|| -> Result<PathBuf, String> {
+        let source_text = source.to_str().ok_or("state backup path is invalid")?;
+        let backup = run_as_management(&[
+            "state",
+            "backup",
+            source_text,
+            "--state",
+            crate::distribution::STATE_PATH,
+        ])?;
+        if !backup.success() {
+            return Err("management service could not create a consistent state backup".into());
+        }
+        let verify = run_as_management(&["state", "verify", source_text])?;
+        if !verify.success() {
+            return Err("pre-update state backup did not validate".into());
+        }
+        if read_state_identity(&source)? != *expected_identity {
+            return Err("pre-update backup identity differs from the locked state".into());
+        }
+        let user = nix::unistd::User::from_name("wg-basic")
+            .map_err(|_| "management account lookup failed")?
+            .ok_or("management account is missing")?;
+        let metadata =
+            fs::symlink_metadata(&source).map_err(|_| "pre-update state backup is missing")?;
+        if !metadata.file_type().is_file()
+            || metadata.uid() != user.uid.as_raw()
+            || metadata.mode() & 0o777 != 0o600
+            || metadata.nlink() != 1
+        {
+            return Err("pre-update state backup ownership or mode is unsafe".into());
+        }
+        let destination = transaction_dir.join("state-pre-update.db");
+        durable_copy(&source, &destination, 0o600)?;
+        let copied_digest =
+            eggup_core::hash_file(&destination).map_err(|_| "pre-update backup digest failed")?;
+        let source_digest =
+            eggup_core::hash_file(&source).map_err(|_| "pre-update backup source digest failed")?;
+        if copied_digest != source_digest {
+            let _ = fs::remove_file(&destination);
+            return Err("pre-update backup copy changed bytes".into());
+        }
+        fs::remove_file(&source).map_err(|_| "temporary state backup could not be removed")?;
+        File::open(state_dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| "state backup cleanup could not be made durable")?;
+        Ok(destination)
+    })();
+    if result.is_err() {
+        // The staging copy belongs to this operation alone; a failed attempt
+        // must not leave a secret-bearing database file in the state directory.
+        if fs::remove_file(&source).is_ok() {
+            let _ = File::open(state_dir).and_then(|dir| dir.sync_all());
+        }
     }
-    let verify = run_as_management(&["state", "verify", source_text])?;
-    if !verify.success() {
-        let _ = fs::remove_file(&source);
-        return Err("pre-update state backup did not validate".into());
-    }
-    if read_state_identity(&source)? != *expected_identity {
-        let _ = fs::remove_file(&source);
-        return Err("pre-update backup identity differs from the locked state".into());
-    }
-    let user = nix::unistd::User::from_name("wg-basic")
-        .map_err(|_| "management account lookup failed")?
-        .ok_or("management account is missing")?;
-    let metadata =
-        fs::symlink_metadata(&source).map_err(|_| "pre-update state backup is missing")?;
-    if !metadata.file_type().is_file()
-        || metadata.uid() != user.uid.as_raw()
-        || metadata.mode() & 0o777 != 0o600
-        || metadata.nlink() != 1
-    {
-        let _ = fs::remove_file(&source);
-        return Err("pre-update state backup ownership or mode is unsafe".into());
-    }
-    let destination = transaction_dir.join("state-pre-update.db");
-    if let Err(error) = durable_copy(&source, &destination, 0o600) {
-        let _ = fs::remove_file(&source);
-        return Err(error);
-    }
-    let copied_digest =
-        eggup_core::hash_file(&destination).map_err(|_| "pre-update backup digest failed")?;
-    let source_digest =
-        eggup_core::hash_file(&source).map_err(|_| "pre-update backup source digest failed")?;
-    if copied_digest != source_digest {
-        let _ = fs::remove_file(&destination);
-        let _ = fs::remove_file(&source);
-        return Err("pre-update backup copy changed bytes".into());
-    }
-    fs::remove_file(&source).map_err(|_| "temporary state backup could not be removed")?;
-    File::open(state_dir)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|_| "state backup cleanup could not be made durable")?;
-    Ok(destination)
+    result
 }
 
 fn restore_state_backup(
@@ -1506,57 +1517,67 @@ fn restore_state_backup(
         ".wg-basic-restore-{transaction_id}-{}.db",
         uuid::Uuid::new_v4()
     ));
-    durable_copy(backup, &restore_path, 0o600)?;
-    let user = nix::unistd::User::from_name("wg-basic")
-        .map_err(|_| "management account lookup failed")?
-        .ok_or("management account is missing")?;
-    let group = nix::unistd::Group::from_name("wg-basic")
-        .map_err(|_| "management group lookup failed")?
-        .ok_or("management group is missing")?;
-    nix::unistd::chown(&restore_path, Some(user.uid), Some(group.gid))
-        .map_err(|_| "state restore file ownership could not be assigned")?;
-    let staged = fs::symlink_metadata(&restore_path)
-        .map_err(|_| "state restore staging file cannot be inspected")?;
-    if !staged.file_type().is_file()
-        || staged.uid() != user.uid.as_raw()
-        || staged.mode() & 0o777 != 0o600
-        || staged.nlink() != 1
-    {
-        return Err("state restore staging file ownership or mode is unsafe".into());
+    let result = (|| -> Result<(), String> {
+        durable_copy(backup, &restore_path, 0o600)?;
+        let user = nix::unistd::User::from_name("wg-basic")
+            .map_err(|_| "management account lookup failed")?
+            .ok_or("management account is missing")?;
+        let group = nix::unistd::Group::from_name("wg-basic")
+            .map_err(|_| "management group lookup failed")?
+            .ok_or("management group is missing")?;
+        nix::unistd::chown(&restore_path, Some(user.uid), Some(group.gid))
+            .map_err(|_| "state restore file ownership could not be assigned")?;
+        let staged = fs::symlink_metadata(&restore_path)
+            .map_err(|_| "state restore staging file cannot be inspected")?;
+        if !staged.file_type().is_file()
+            || staged.uid() != user.uid.as_raw()
+            || staged.mode() & 0o777 != 0o600
+            || staged.nlink() != 1
+        {
+            return Err("state restore staging file ownership or mode is unsafe".into());
+        }
+        let restore_text = restore_path
+            .to_str()
+            .ok_or("state restore path is invalid")?;
+        let backup_verification =
+            run_as_management_program(old_binary, &["state", "verify", restore_text])?;
+        if !backup_verification.success() {
+            return Err("pre-update state backup failed offline validation".into());
+        }
+        let backup_identity = read_state_identity_program(old_binary, &restore_path)?;
+        let restored = run_as_management_program(
+            old_binary,
+            &[
+                "state",
+                "restore",
+                restore_text,
+                "--state",
+                crate::distribution::STATE_PATH,
+            ],
+        )?;
+        if !restored.success() {
+            return Err("compatible pre-update state could not be restored".into());
+        }
+        let restored_identity =
+            read_state_identity_program(old_binary, Path::new(crate::distribution::STATE_PATH))?;
+        if restored_identity != backup_identity {
+            return Err("restored pre-update state did not pass integrity validation".into());
+        }
+        fs::remove_file(&restore_path)
+            .map_err(|_| "state restore staging file could not be removed")?;
+        File::open(state_dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| "state restore staging cleanup could not be made durable")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        // A failed restore must not leave its secret-bearing staging copy in
+        // the state directory; keep the original error either way.
+        if fs::remove_file(&restore_path).is_ok() {
+            let _ = File::open(state_dir).and_then(|dir| dir.sync_all());
+        }
     }
-    let restore_text = restore_path
-        .to_str()
-        .ok_or("state restore path is invalid")?;
-    let backup_verification =
-        run_as_management_program(old_binary, &["state", "verify", restore_text])?;
-    if !backup_verification.success() {
-        return Err("pre-update state backup failed offline validation".into());
-    }
-    let backup_identity = read_state_identity_program(old_binary, &restore_path)?;
-    let restored = run_as_management_program(
-        old_binary,
-        &[
-            "state",
-            "restore",
-            restore_text,
-            "--state",
-            crate::distribution::STATE_PATH,
-        ],
-    )?;
-    if !restored.success() {
-        return Err("compatible pre-update state could not be restored".into());
-    }
-    let restored_identity =
-        read_state_identity_program(old_binary, Path::new(crate::distribution::STATE_PATH))?;
-    if restored_identity != backup_identity {
-        return Err("restored pre-update state did not pass integrity validation".into());
-    }
-    fs::remove_file(&restore_path)
-        .map_err(|_| "state restore staging file could not be removed")?;
-    File::open(state_dir)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|_| "state restore staging cleanup could not be made durable")?;
-    Ok(())
+    result
 }
 
 fn parse_digest(value: &str) -> Result<[u8; 32], String> {
@@ -1574,7 +1595,7 @@ fn parse_digest(value: &str) -> Result<[u8; 32], String> {
 
 fn health_endpoint_token() -> Result<String, String> {
     use std::{
-        io::{Read, Write},
+        io::Write,
         net::{SocketAddr, TcpStream},
         thread,
         time::Instant,
@@ -1594,12 +1615,10 @@ fn health_endpoint_token() -> Result<String, String> {
     stream
         .write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nConnection: close\r\n\r\n")
         .map_err(|_| "candidate health request failed")?;
-    let mut response = [0; 4096];
-    let count = stream
-        .read(&mut response)
-        .map_err(|_| "candidate health response failed")?;
-    let response = std::str::from_utf8(&response[..count])
-        .map_err(|_| "candidate health response was invalid")?;
+    let response = crate::distribution::read_http_response(&mut stream, 4096)
+        .map_err(|error| format!("candidate health response failed: {error}"))?;
+    let response =
+        std::str::from_utf8(&response).map_err(|_| "candidate health response was invalid")?;
     let (headers, body) = response
         .split_once("\r\n\r\n")
         .ok_or("candidate health response was incomplete")?;
@@ -2524,9 +2543,10 @@ pub fn recover() -> Result<(), String> {
                 }
             })
         {
-            let _ = stop_owned_services();
+            let stop = stop_owned_services();
             return Err(format!(
-                "terminal recovery artifacts are invalid; services were stopped: {error}"
+                "terminal recovery artifacts are invalid; {}: {error}",
+                stopped_services_outcome(stop)
             ));
         }
         let receipt = match crate::distribution::validate_owned_installation() {
@@ -2566,16 +2586,17 @@ pub fn recover() -> Result<(), String> {
             .ok_or("terminal transaction lacks typed state evidence; manual recovery required")?;
         let identity = read_state_identity(Path::new(crate::distribution::STATE_PATH))?;
         if !terminal_state_compatible(journal.phase, previous, &identity) {
-            let _ = stop_owned_services();
-            return Err(
-                "terminal state identity is incompatible with its journal; services were stopped"
-                    .into(),
-            );
+            let stop = stop_owned_services();
+            return Err(format!(
+                "terminal state identity is incompatible with its journal; {}",
+                stopped_services_outcome(stop)
+            ));
         }
         if let Err(error) = validate_running_product_health(&identity) {
-            let _ = stop_owned_services();
+            let stop = stop_owned_services();
             return Err(format!(
-                "terminal product health is unproven; services were stopped: {error}"
+                "terminal product health is unproven; {}: {error}",
+                stopped_services_outcome(stop)
             ));
         }
         recover_terminal_eggup_lock(&journal)?;

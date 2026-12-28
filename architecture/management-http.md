@@ -55,7 +55,9 @@ Login uses its 4 KiB bound. Product JSON mutations each use an explicit 8 KiB
 bound; read routes accept no body. `GET /api/v1/meta` returns a version hint and
 release URL. `GET /metrics/json` and `GET /metrics/prometheus` answer only when
 `serve` was started with `--metrics`; otherwise they are `404`. Both return the
-same low-cardinality aggregates (no per-client labels). Static shell/enrollment
+same low-cardinality aggregates (no per-client labels), served from the worker's
+last published read snapshot rather than a worker command; the reachability
+gauge reports recorded evidence, not a live netd dial. Static shell/enrollment
 assets answer only
 `GET` and are matched exactly from a closed table — there is no prefix rule, so
 `/assets/` and `/assets/app.css.map` are `404`. Client IDs must be canonical lowercase
@@ -323,7 +325,11 @@ generation, no filesystem path, no desired-state fact, no backend failure detail
 Its admission budget is **independent** of login and mutation admission: a
 burst of unauthenticated liveness probes is shed before the management worker
 queue, so it cannot occupy the slots those commands use. A shed probe returns
-the same unavailable answer the surface already uses for overload.
+the same unavailable answer the surface already uses for overload. `/healthz`
+and the metrics routes read the worker's last published read snapshot and
+submit no worker command at all; that snapshot is refreshed on startup, on
+expiry/reconciliation, and after every committed product mutation, so the
+answer can be stale by one worker step but never consumes queue capacity.
 
 Both classes are served with `200`. "Degraded" describes the appliance, not the
 request: the request *was* answered. Serving it as `503` would conflate "the

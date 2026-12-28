@@ -327,6 +327,41 @@ fn out_of_range_amnezia_profile_rows_are_corrupt_not_truncated() {
 }
 
 #[test]
+fn out_of_range_stored_integers_and_flags_are_corrupt_not_coerced() {
+    for (table, column, value) in [
+        ("managed_interfaces", "admin_up", 2i64),
+        ("managed_interfaces", "listen_port", 70_000i64),
+        ("managed_interfaces", "manage_all_peers", 2i64),
+        ("peers", "persistent_keepalive_seconds", 70_000i64),
+        ("network_policy", "ipv4_forwarding_required", 2i64),
+        ("network_policy", "ipv6_forwarding_required", 2i64),
+        ("network_policy", "masquerade", 2i64),
+    ] {
+        let temp = TempDir::new();
+        let store = StateStore::initialize(temp.db()).unwrap();
+        store
+            .mutate(INITIAL_DESIRED_GENERATION, |_| Ok(sample_state()))
+            .unwrap();
+        drop(store);
+
+        let connection = rusqlite::Connection::open(temp.db()).unwrap();
+        connection
+            .execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .unwrap();
+        connection
+            .execute(&format!("UPDATE {table} SET {column} = ?1"), [value])
+            .unwrap();
+        drop(connection);
+
+        let reopened = StateStore::open(temp.db()).unwrap();
+        assert!(
+            matches!(reopened.load(), Err(StateError::Corrupt(_))),
+            "{table}.{column} overflow must fail closed rather than coerce"
+        );
+    }
+}
+
+#[test]
 fn desired_state_round_trips_through_the_store_with_every_relationship() {
     let temp = TempDir::new();
     let store = StateStore::initialize(temp.db()).unwrap();

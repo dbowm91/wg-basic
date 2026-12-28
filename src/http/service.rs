@@ -330,27 +330,17 @@ impl ManagementService {
     }
 
     async fn aggregate_metrics(&self) -> AggregateMetrics {
-        let health = self.api.worker_health().await;
-        let snapshot = self.api.worker().product_snapshot().await;
-        let (clients_total, clients_enabled) = match snapshot {
-            Ok(snapshot) => {
-                let enabled = snapshot
-                    .clients
-                    .iter()
-                    .filter(|client| client.settings.enabled.is_enabled())
-                    .count();
-                (snapshot.clients.len(), enabled)
-            }
-            Err(_) => (0, 0),
-        };
-        let backend_reachable = health
-            .as_ref()
-            .map(|value| value.netd_reachable)
-            .unwrap_or(false);
-        AggregateMetrics {
-            clients_total,
-            clients_enabled,
-            backend_reachable,
+        match self.api.worker().metrics_snapshot().await {
+            Ok((health, clients_total, clients_enabled)) => AggregateMetrics {
+                clients_total,
+                clients_enabled,
+                backend_reachable: health.netd_reachable,
+            },
+            Err(_) => AggregateMetrics {
+                clients_total: 0,
+                clients_enabled: 0,
+                backend_reachable: false,
+            },
         }
     }
 
@@ -1494,7 +1484,7 @@ fn format_prometheus_exposition(snapshot: AggregateMetrics, version: &str) -> St
          # HELP wg_basic_clients_enabled Clients enabled in desired state.\n\
          # TYPE wg_basic_clients_enabled gauge\n\
          wg_basic_clients_enabled {}\n\
-         # HELP wg_basic_netd_reachable Whether netd answered the worker health probe.\n\
+         # HELP wg_basic_netd_reachable Whether recorded management evidence shows netd answered the last reconcile.\n\
          # TYPE wg_basic_netd_reachable gauge\n\
          wg_basic_netd_reachable {reachable}\n\
          # HELP wg_basic_info wg-basic build metadata.\n\

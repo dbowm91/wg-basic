@@ -33,6 +33,42 @@ enum FileAction {
     },
 }
 
+/// Command line this installer registers for the management service.
+fn serve_command() -> String {
+    let exe = Path::new(BIN_DIR).join(windows::BINARY_NAME);
+    format!(
+        "\"{}\" serve --state {} --socket {}",
+        exe.display(),
+        windows::DEFAULT_STATE_PATH,
+        windows::DEFAULT_PIPE
+    )
+}
+
+/// Command line this installer registers for the privileged daemon.
+fn netd_command() -> String {
+    let exe = Path::new(BIN_DIR).join(windows::BINARY_NAME);
+    format!(
+        "\"{}\" netd --socket {} --allow-user {}",
+        exe.display(),
+        windows::DEFAULT_PIPE,
+        windows::SERVE_ACCOUNT
+    )
+}
+
+/// Refuses to adopt, stop, or delete a same-named service registered for
+/// another program. A matching command line is the identity contract for both
+/// crash recovery and uninstall.
+fn verify_service_owned(name: &str, expected: &str) -> Result<(), String> {
+    let observed = wg_basic_win32_sys::service_command(name)
+        .map_err(|error| format!("querying {name} service command: {error}"))?;
+    if observed != expected {
+        return Err(format!(
+            "service {name} is registered for another program; refusing to adopt or remove it"
+        ));
+    }
+    Ok(())
+}
+
 pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
     refuse_wrong_sku()?;
     if !windows::dll_matches_pin(dll) {
@@ -90,6 +126,15 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
             .map_err(|error| format!("querying serve service: {error}"))?;
         let netd_registered = wg_basic_win32_sys::service_exists(windows::NETD_SERVICE)
             .map_err(|error| format!("querying netd service: {error}"))?;
+        // A same-named service registered for another program is foreign: it
+        // must not be adopted, stopped, or rolled back as this installation's
+        // own.
+        if serve_registered {
+            verify_service_owned(windows::SERVE_SERVICE, &serve_command())?;
+        }
+        if netd_registered {
+            verify_service_owned(windows::NETD_SERVICE, &netd_command())?;
+        }
         // A fresh install must not silently adopt and reset an unrelated
         // pre-existing local account with the serve account's name.
         if !serve_registered {
@@ -158,7 +203,6 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
                 }
             }
         }
-        let exe = Path::new(BIN_DIR).join(windows::BINARY_NAME);
         let serve_sid = wg_basic_win32_sys::lookup_account_sid(windows::SERVE_ACCOUNT)
             .map_err(|error| error.to_string())?;
         wg_basic_win32_sys::restrict_to_sid(Path::new(STATE_DIR), &serve_sid)
@@ -167,12 +211,7 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
             wg_basic_win32_sys::install_service(&wg_basic_win32_sys::ServiceSpec {
                 name: windows::NETD_SERVICE,
                 display: "wg-basic netd",
-                command: format!(
-                    "\"{}\" netd --socket {} --allow-user {}",
-                    exe.display(),
-                    windows::DEFAULT_PIPE,
-                    windows::SERVE_ACCOUNT
-                ),
+                command: netd_command(),
                 account: None,
             })
             .map_err(|error| error.to_string())?;
@@ -182,12 +221,7 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
             wg_basic_win32_sys::install_service(&wg_basic_win32_sys::ServiceSpec {
                 name: windows::SERVE_SERVICE,
                 display: "wg-basic",
-                command: format!(
-                    "\"{}\" serve --state {} --socket {}",
-                    exe.display(),
-                    windows::DEFAULT_STATE_PATH,
-                    windows::DEFAULT_PIPE
-                ),
+                command: serve_command(),
                 account: Some((windows::SERVE_ACCOUNT.to_owned(), password.clone())),
             })
             .map_err(|error| error.to_string())?;
@@ -336,6 +370,18 @@ pub fn uninstall() -> Result<(), String> {
                     path.display()
                 ));
             }
+        }
+    }
+    // Only services this installation registered may be stopped and deleted;
+    // a same-named foreign service is left untouched and stops the uninstall.
+    for (name, expected) in [
+        (windows::SERVE_SERVICE, serve_command()),
+        (windows::NETD_SERVICE, netd_command()),
+    ] {
+        if wg_basic_win32_sys::service_exists(name)
+            .map_err(|error| format!("querying {name} service: {error}"))?
+        {
+            verify_service_owned(name, &expected)?;
         }
     }
     wg_basic_win32_sys::stop_service(windows::SERVE_SERVICE)

@@ -623,6 +623,16 @@ impl<'a> ProductService<'a> {
         }
         if loaded
             .state
+            .network_policy
+            .as_ref()
+            .is_some_and(|policy| policy.egress_interface == command.interface_name)
+        {
+            return Err(ProductError::InvalidAmneziaSetup(
+                "the egress interface cannot be the tunnel interface",
+            ));
+        }
+        if loaded
+            .state
             .interfaces
             .iter()
             .any(|interface| interface.listen_port == Some(command.listen_port))
@@ -1314,8 +1324,10 @@ impl<'a> ProductService<'a> {
         command: SetClientEnabledCommand,
     ) -> Result<(ProductClient, ProductMutationReceipt), ProductError> {
         let now = crate::state::now_seconds();
-        if let Some(Some(deadline)) = command.expires_at {
-            validate_expiry(Some(deadline), now)?;
+        if command.enabled.is_enabled() {
+            if let Some(Some(deadline)) = command.expires_at {
+                validate_expiry(Some(deadline), now)?;
+            }
         }
         let loaded = self.store.load_product().map_err(ProductError::State)?;
         if loaded.generation != command.expected_generation {
@@ -1349,8 +1361,10 @@ impl<'a> ProductService<'a> {
                     .get_mut(&client_id)
                     .ok_or(StateError::Corrupt("no such managed client"))?;
                 record.settings.enabled = enabled;
-                if let Some(expires_at) = command.expires_at {
-                    record.expires_at = expires_at;
+                if enabled.is_enabled() {
+                    if let Some(expires_at) = command.expires_at {
+                        record.expires_at = expires_at;
+                    }
                 }
                 record.settings.updated_at = crate::state::now_seconds();
                 let next = state.clone();

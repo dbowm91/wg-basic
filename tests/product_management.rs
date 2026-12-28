@@ -446,6 +446,37 @@ fn amnezia_setup_refuses_a_tunnel_prefix_that_overlaps_an_existing_pool() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn amnezia_setup_refuses_the_egress_interface_name() {
+    let Setup { store, .. } = setup(|_| {});
+    let service = service(&store);
+    let error = service
+        .setup_amnezia_server(AmneziaServerSetupCommand {
+            principal_id: admin(&service),
+            expected_generation: store.current_generation().unwrap(),
+            interface_name: "eth0".parse().unwrap(),
+            tunnel_prefix: NetworkPrefix::new("10.9.0.0/24".parse().unwrap()),
+            listen_port: 51821,
+            advertised_endpoint: wg_basic::product::AdvertisedEndpoint::new(
+                "vpn.example.com",
+                51821,
+            )
+            .unwrap(),
+            amnezia_profile: wg_basic::domain::AmneziaInterfaceProfile::recommended(),
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, ProductError::InvalidAmneziaSetup(message) if message.contains("egress")),
+        "{error:?}"
+    );
+    assert_eq!(
+        store.load().unwrap().state.interfaces.len(),
+        1,
+        "a refused AmneziaWG setup commits nothing"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn amnezia_setup_after_host_only_keeps_ingress_empty() {
     let Setup { store, .. } = setup(|command| {
         command.ipv4_forwarding_required = false;
@@ -1337,6 +1368,38 @@ fn a_reassignment_onto_another_clients_address_is_refused_atomically() {
         "10.8.0.2/32",
         "a refused reassignment must leave the original address in place"
     );
+}
+
+#[test]
+fn out_of_range_stored_client_enabled_flag_is_corrupt_not_disabled() {
+    let Setup {
+        scratch,
+        store,
+        principal: _principal,
+    } = setup(|_| {});
+    let client = {
+        let service = service(&store);
+        create(&service, "corrupt-enabled")
+    };
+    drop(store);
+
+    let connection = rusqlite::Connection::open(scratch.db()).unwrap();
+    connection
+        .execute_batch("PRAGMA ignore_check_constraints = ON;")
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE client_product_settings SET enabled = 2 WHERE client_id = ?1",
+            [client.client_id.to_string()],
+        )
+        .unwrap();
+    drop(connection);
+
+    let reopened = StateStore::open(scratch.db()).unwrap();
+    assert!(matches!(
+        reopened.load_product(),
+        Err(StateError::Corrupt(_))
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -2231,6 +2294,56 @@ fn a_past_deadline_is_refused_and_a_due_client_is_disabled_in_id_order() {
         .unwrap();
     assert_eq!(enabled.0.expiry_state, wg_basic::product::ExpiryState::None);
     assert!(enabled.0.settings.enabled.is_enabled());
+}
+
+#[test]
+fn disabling_a_client_neither_validates_nor_applies_a_deadline() {
+    let installed = setup(|_| {});
+    let service = installed.service();
+    let future = now_seconds() + 600;
+    let client = create_with(&service, "scheduled", Some(future), None, None).unwrap();
+    assert_eq!(client.expires_at, Some(future));
+
+    for supplied in [
+        Some(Some(now_seconds() - 60)),
+        Some(Some(future + 600)),
+        Some(None),
+        None,
+    ] {
+        let (disabled, _) = service
+            .set_client_enabled(SetClientEnabledCommand {
+                principal_id: admin(&service),
+                expected_generation: installed.store.current_generation().unwrap(),
+                client_id: client.client_id,
+                enabled: wg_basic::product::ClientEnabled::Disabled,
+                expires_at: supplied,
+            })
+            .unwrap();
+        assert_eq!(disabled.expires_at, Some(future));
+        assert!(!disabled.settings.enabled.is_enabled());
+    }
+
+    let refused = service.set_client_enabled(SetClientEnabledCommand {
+        principal_id: admin(&service),
+        expected_generation: installed.store.current_generation().unwrap(),
+        client_id: client.client_id,
+        enabled: wg_basic::product::ClientEnabled::Enabled,
+        expires_at: Some(Some(now_seconds() - 60)),
+    });
+    assert!(matches!(refused, Err(ProductError::InvalidClientExpiry)));
+
+    let replacement = future + 300;
+    let (enabled, _) = service
+        .set_client_enabled(SetClientEnabledCommand {
+            principal_id: admin(&service),
+            expected_generation: installed.store.current_generation().unwrap(),
+            client_id: client.client_id,
+            enabled: wg_basic::product::ClientEnabled::Enabled,
+            expires_at: Some(Some(replacement)),
+        })
+        .unwrap();
+    assert_eq!(enabled.expires_at, Some(replacement));
+    assert!(enabled.settings.enabled.is_enabled());
 }
 
 #[test]

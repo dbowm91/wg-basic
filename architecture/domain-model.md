@@ -199,6 +199,10 @@ validates. `"wg0"` and 15-char names pass; 16-char names and
 | repeated peer/client id (snapshot-global) | `DuplicatePeerId` / `DuplicateClientId` |
 | policy references unknown interface / empty prefixes / unspecified or multicast prefix | `NetworkPolicyUnknownInterface` / `NetworkPolicyEmptySourcePrefixes` / `NetworkPolicyInvalidPrefix` |
 | policy enables IPv6 forwarding without an IPv6 source prefix, or disables it without an IPv4 source prefix | `NetworkPolicyIpv6PrefixRequired` / `NetworkPolicyIpv4PrefixRequired` |
+| policy egress names a managed interface | `NetworkPolicyEgressIsManagedInterface` |
+| policy carries more than 64 source prefixes / repeats a source prefix | `NetworkPolicyTooManySourcePrefixes` / `NetworkPolicyDuplicateSourcePrefix` |
+| policy lists an IPv6 link-local source prefix | `NetworkPolicyLinkLocalSourcePrefix` |
+| policy enables masquerade without an IPv4 source prefix | `NetworkPolicyMasqueradeRequiresIpv4Source` |
 
 ## How upper layers consume it
 

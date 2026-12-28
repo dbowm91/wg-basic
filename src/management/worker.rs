@@ -517,6 +517,54 @@ impl WorkerConfig {
     }
 }
 
+/// The last read-only snapshot the worker published for queue-free readers.
+///
+/// `/healthz` and the metrics route must not consume a bounded worker-queue
+/// slot, so the worker publishes this snapshot whenever health or client
+/// counts can have changed. A reader observes the most recent published
+/// answer; it never submits a command and never dials netd.
+#[derive(Clone, Debug)]
+struct ReadSnapshot {
+    health: ManagementHealth,
+    clients_total: usize,
+    clients_enabled: usize,
+}
+
+impl ReadSnapshot {
+    fn capture(runtime: &ManagementRuntime) -> Self {
+        let health = runtime.health();
+        let (clients_total, clients_enabled) =
+            match ProductService::new(runtime.store()).list_clients() {
+                Ok(clients) => {
+                    let enabled = clients
+                        .iter()
+                        .filter(|client| client.settings.enabled.is_enabled())
+                        .count();
+                    (clients.len(), enabled)
+                }
+                Err(_) => (0, 0),
+            };
+        Self {
+            health,
+            clients_total,
+            clients_enabled,
+        }
+    }
+}
+
+fn publish_read_snapshot(runtime: &ManagementRuntime, target: &Mutex<Option<ReadSnapshot>>) {
+    let snapshot = ReadSnapshot::capture(runtime);
+    if let Ok(mut slot) = target.lock() {
+        *slot = Some(snapshot);
+    }
+}
+
+fn clear_read_snapshot(target: &Mutex<Option<ReadSnapshot>>) {
+    if let Ok(mut slot) = target.lock() {
+        *slot = None;
+    }
+}
+
 /// The async-side handle to the worker.
 ///
 /// Cheap to clone and safe to share: every clone submits through the same
@@ -534,6 +582,9 @@ pub struct WorkerClient {
     deadline: Duration,
     /// The flag that tells the worker thread to leave its loop.
     stopping: Arc<AtomicBool>,
+    /// The worker-published snapshot read by queue-free health and metrics
+    /// callers.
+    read_snapshot: Arc<Mutex<Option<ReadSnapshot>>>,
 }
 
 impl WorkerClient {
@@ -552,18 +603,40 @@ impl WorkerClient {
         self.await_reply(answer).await
     }
 
-    /// Projects the safe management health snapshot.
+    /// Projects the last management health snapshot published by the worker.
     ///
     /// This is the only way a request handler can observe management state, and
     /// it returns a projection that carries no receipt, error string, or key
-    /// material.
+    /// material. Reading it submits no command, so an unauthenticated liveness
+    /// burst cannot occupy a bounded management-worker slot.
     pub async fn health(&self) -> Result<ManagementHealth, WorkerError> {
-        let (reply, answer) = oneshot::channel();
-        self.admit(WorkerCommand::Health { reply }).await?;
-        match self.await_reply(answer).await? {
-            Ok(health) => Ok(health),
-            Err(failed) => Err(WorkerError::Failed(failed)),
+        self.read_snapshot().map(|snapshot| snapshot.health)
+    }
+
+    /// Returns the worker-published health and client counts for metrics.
+    ///
+    /// Like [`Self::health`], this is a queue-free read of the most recent
+    /// published snapshot; it never submits a worker command or dials netd.
+    pub(crate) async fn metrics_snapshot(
+        &self,
+    ) -> Result<(ManagementHealth, usize, usize), WorkerError> {
+        let snapshot = self.read_snapshot()?;
+        Ok((
+            snapshot.health,
+            snapshot.clients_total,
+            snapshot.clients_enabled,
+        ))
+    }
+
+    fn read_snapshot(&self) -> Result<ReadSnapshot, WorkerError> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(WorkerError::Stopped);
         }
+        let snapshot = self
+            .read_snapshot
+            .lock()
+            .map_err(|_| WorkerError::Stopped)?;
+        snapshot.clone().ok_or(WorkerError::Stopped)
     }
 
     /// Provisions or resets the local administrator, revoking every session.
@@ -968,12 +1041,14 @@ pub fn spawn(config: WorkerConfig) -> Result<WorkerStartup, ManagementError> {
     let (sender, receiver) = mpsc::channel(capacity);
     let (startup_tx, startup_rx) = std_mpsc::sync_channel(1);
     let stopping = Arc::new(AtomicBool::new(false));
+    let read_snapshot = Arc::new(Mutex::new(None));
 
     let join = thread::Builder::new()
         .name("wg-basic-management-worker".to_owned())
         .spawn({
             let stopping = Arc::clone(&stopping);
-            move || run(config, receiver, startup_tx, stopping)
+            let read_snapshot = Arc::clone(&read_snapshot);
+            move || run(config, receiver, startup_tx, stopping, read_snapshot)
         })
         .map_err(|_| ManagementError::WorkerStartFailed)?;
 
@@ -981,6 +1056,7 @@ pub fn spawn(config: WorkerConfig) -> Result<WorkerStartup, ManagementError> {
         sender: Arc::new(Mutex::new(Some(sender))),
         deadline,
         stopping,
+        read_snapshot,
     };
 
     match startup_rx.recv() {
@@ -1050,6 +1126,7 @@ fn run(
     mut receiver: mpsc::Receiver<WorkerCommand>,
     startup: std_mpsc::SyncSender<StartupOutcome>,
     stopping: Arc<AtomicBool>,
+    read_snapshot: Arc<Mutex<Option<ReadSnapshot>>>,
 ) {
     let runtime = match ManagementRuntime::open(&config.state_path, &config.socket) {
         Ok(runtime) => runtime,
@@ -1110,13 +1187,17 @@ fn run(
         },
     };
 
+    // Publish the startup read snapshot before reporting readiness, so the
+    // first `/healthz` or metrics scrape never races an empty cache.
+    publish_read_snapshot(&runtime, &read_snapshot);
     if startup.send(StartupOutcome::Ready { reconcile }).is_err() {
         // The caller gave up on the handshake. Nothing is waiting for this
         // worker, so drop the runtime instead of serving nobody.
         return;
     }
 
-    serve(runtime, &mut receiver, &stopping);
+    serve(runtime, &mut receiver, &stopping, &read_snapshot);
+    clear_read_snapshot(&read_snapshot);
 }
 
 /// Builds the safe product snapshot from durable state.
@@ -1342,7 +1423,7 @@ fn product_failure(error: ProductCommandError) -> ProductFailure {
 /// The clock is the worker's wall clock. A step that happens while this
 /// thread is asleep is noticed when that sleep ends, because the sleep is a
 /// monotonic wait for a duration computed up front. There is no poll.
-fn expire_due(runtime: &ManagementRuntime) -> Result<(), ManagementError> {
+fn expire_due(runtime: &ManagementRuntime) -> Result<bool, ManagementError> {
     let service = ProductService::new(runtime.store());
     let expired = service
         .expire_due_clients(crate::state::now_seconds())
@@ -1352,10 +1433,11 @@ fn expire_due(runtime: &ManagementRuntime) -> Result<(), ManagementError> {
                 "client expiry could not be committed",
             )),
         })?;
+    let changed = !expired.is_empty();
     for (_, receipt) in expired {
         let _ = runtime.reconcile_after_commit(receipt.generation);
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// How long to sleep until the next expiry check.
@@ -1387,6 +1469,7 @@ fn serve(
     runtime: ManagementRuntime,
     receiver: &mut mpsc::Receiver<WorkerCommand>,
     stopping: &AtomicBool,
+    read_snapshot: &Mutex<Option<ReadSnapshot>>,
 ) {
     // One current-thread timer. It exists so a stored deadline can wake this
     // thread. It does not accept commands and it does not run a fixed loop.
@@ -1407,7 +1490,9 @@ fn serve(
             }
             // After startup, an expiry failure must not take the listener down.
             // The next wake tries the same clients again.
-            let _ = expire_due(&runtime);
+            if matches!(expire_due(&runtime), Ok(true)) {
+                publish_read_snapshot(&runtime, read_snapshot);
+            }
             let command = if let Some(wait) = expiry_wait(&runtime) {
                 tokio::select! {
                     biased;
@@ -1507,52 +1592,66 @@ fn serve(
                 }
                 WorkerCommand::SetupServer { command, reply } => {
                     let service = ProductService::new(runtime.store());
-                    let _ = reply.send(
-                        run_product_mutation(&runtime, || service.setup_server(command))
-                            .map(|(server, receipt)| SetupReply { server, receipt })
-                            .map_err(product_failure),
-                    );
+                    let result = run_product_mutation(&runtime, || service.setup_server(command))
+                        .map(|(server, receipt)| SetupReply { server, receipt })
+                        .map_err(product_failure);
+                    if result.is_ok() {
+                        publish_read_snapshot(&runtime, read_snapshot);
+                    }
+                    let _ = reply.send(result);
                 }
                 WorkerCommand::SetupAmneziaServer { command, reply } => {
                     let service = ProductService::new(runtime.store());
-                    let _ = reply.send(
+                    let result =
                         run_product_mutation(&runtime, || service.setup_amnezia_server(command))
                             .map(|(server, receipt)| SetupReply { server, receipt })
-                            .map_err(product_failure),
-                    );
+                            .map_err(product_failure);
+                    if result.is_ok() {
+                        publish_read_snapshot(&runtime, read_snapshot);
+                    }
+                    let _ = reply.send(result);
                 }
                 WorkerCommand::CreateClient { command, reply } => {
                     let service = ProductService::new(runtime.store());
-                    let _ = reply.send(
-                        run_product_mutation(&runtime, || service.create_client(command))
-                            .map(|(client, receipt)| ClientMutationReply { client, receipt })
-                            .map_err(product_failure),
-                    );
+                    let result = run_product_mutation(&runtime, || service.create_client(command))
+                        .map(|(client, receipt)| ClientMutationReply { client, receipt })
+                        .map_err(product_failure);
+                    if result.is_ok() {
+                        publish_read_snapshot(&runtime, read_snapshot);
+                    }
+                    let _ = reply.send(result);
                 }
                 WorkerCommand::UpdateClient { command, reply } => {
                     let service = ProductService::new(runtime.store());
-                    let _ = reply.send(
-                        run_product_mutation(&runtime, || service.update_client(command))
-                            .map(|(client, receipt)| ClientMutationReply { client, receipt })
-                            .map_err(product_failure),
-                    );
+                    let result = run_product_mutation(&runtime, || service.update_client(command))
+                        .map(|(client, receipt)| ClientMutationReply { client, receipt })
+                        .map_err(product_failure);
+                    if result.is_ok() {
+                        publish_read_snapshot(&runtime, read_snapshot);
+                    }
+                    let _ = reply.send(result);
                 }
                 WorkerCommand::SetClientEnabled { command, reply } => {
                     let service = ProductService::new(runtime.store());
-                    let _ = reply.send(
+                    let result =
                         run_product_mutation(&runtime, || service.set_client_enabled(command))
                             .map(|(client, receipt)| ClientMutationReply { client, receipt })
-                            .map_err(product_failure),
-                    );
+                            .map_err(product_failure);
+                    if result.is_ok() {
+                        publish_read_snapshot(&runtime, read_snapshot);
+                    }
+                    let _ = reply.send(result);
                 }
                 WorkerCommand::DeleteClient { command, reply } => {
                     let service = ProductService::new(runtime.store());
-                    let _ = reply.send(
-                        service
-                            .delete_client(command)
-                            .map(|pending| reconcile_receipt(&runtime, pending))
-                            .map_err(|error| product_failure(error.into())),
-                    );
+                    let result = service
+                        .delete_client(command)
+                        .map(|pending| reconcile_receipt(&runtime, pending))
+                        .map_err(|error| product_failure(error.into()));
+                    if result.is_ok() {
+                        publish_read_snapshot(&runtime, read_snapshot);
+                    }
+                    let _ = reply.send(result);
                 }
                 WorkerCommand::ClientConfig { client_id, reply } => {
                     let store = runtime.store();
@@ -1599,6 +1698,9 @@ fn serve(
                     let result = ProductService::new(runtime.store())
                         .consume_enrollment_link(capability_id, &token)
                         .map_err(|error| ProductFailure::classify(&error));
+                    if result.is_ok() {
+                        publish_read_snapshot(&runtime, read_snapshot);
+                    }
                     let _ = reply.send(result);
                 }
             }
@@ -1928,6 +2030,7 @@ mod tests {
             sender: Arc::new(Mutex::new(Some(sender))),
             deadline: Duration::from_secs(5),
             stopping: Arc::new(AtomicBool::new(false)),
+            read_snapshot: Arc::new(Mutex::new(None)),
         };
 
         // Occupy the only slot with a command nobody will ever answer.
@@ -1976,6 +2079,7 @@ mod tests {
             sender: Arc::new(Mutex::new(Some(sender))),
             deadline: Duration::from_secs(5),
             stopping: Arc::new(AtomicBool::new(false)),
+            read_snapshot: Arc::new(Mutex::new(None)),
         };
 
         // Fill the queue so an admission would be refused.
@@ -2221,5 +2325,114 @@ mod tests {
             None,
             "no stored deadline means no wake timer"
         );
+    }
+
+    #[test]
+    fn read_snapshot_capture_reports_health_and_client_counts_from_the_store() {
+        let temp = TempDir::new();
+        let mut state = minimal_managed_state();
+        let peer_id = crate::domain::PeerId::new();
+        let client_id = crate::domain::ClientId::new();
+        let address: ipnet::IpNet = "10.8.0.2/32".parse().unwrap();
+        let interface = &mut state.interfaces[0];
+        interface
+            .tunnel_prefixes
+            .push("10.8.0.0/24".parse().unwrap());
+        interface.manage_all_peers = true;
+        interface.peers.push(crate::domain::DesiredPeer {
+            id: peer_id,
+            public_key: crate::domain::PublicKey::new(
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            )
+            .unwrap(),
+            private_key: None,
+            preshared_key: None,
+            allowed_ips: vec![crate::domain::NetworkPrefix::new(address)],
+            persistent_keepalive_seconds: None,
+            endpoint: None,
+        });
+        interface.clients.push(crate::domain::DesiredClient {
+            id: client_id,
+            peer_id,
+            assigned_address: address,
+            assigned_ipv6_address: None,
+            route_policy: Default::default(),
+            dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
+        });
+
+        let store = StateStore::initialize(temp.db()).unwrap();
+        let generation = store.load().unwrap().generation;
+        store
+            .mutate_product(generation, None, |_, product| {
+                let mut record = crate::state::ClientProductRecord::new(
+                    crate::product::ClientLabel::new("counted").unwrap(),
+                    1_700_000_000,
+                );
+                record.settings.enabled = crate::product::ClientEnabled::Disabled;
+                product.clients.insert(client_id, record);
+                Ok((
+                    state,
+                    crate::state::ProductAudit::client(
+                        crate::product::AuditAction::ClientCreate,
+                        client_id,
+                    ),
+                ))
+            })
+            .unwrap();
+        drop(store);
+
+        let runtime = ManagementRuntime::open(&temp.db(), absent_socket(&temp)).unwrap();
+        let snapshot = ReadSnapshot::capture(&runtime);
+        assert!(snapshot.health.database_healthy);
+        assert_eq!((snapshot.clients_total, snapshot.clients_enabled), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn health_and_metrics_read_the_published_snapshot_without_consuming_the_queue() {
+        use crate::management::ConvergenceState;
+        let (sender, mut receiver) = mpsc::channel(1);
+        let snapshot = ReadSnapshot {
+            health: ManagementHealth {
+                database_healthy: true,
+                netd_reachable: true,
+                installation_id: None,
+                current_desired_generation: None,
+                last_converged_generation: None,
+                convergence: ConvergenceState::Converged,
+                last_failure_category: None,
+            },
+            clients_total: 3,
+            clients_enabled: 2,
+        };
+        let client = WorkerClient {
+            sender: Arc::new(Mutex::new(Some(sender))),
+            deadline: Duration::from_secs(5),
+            stopping: Arc::new(AtomicBool::new(false)),
+            read_snapshot: Arc::new(Mutex::new(Some(snapshot))),
+        };
+        let (occupied, _unanswered) = oneshot::channel();
+        client
+            .admit(WorkerCommand::Health { reply: occupied })
+            .await
+            .expect("the only slot is occupied");
+        let (refused, _unanswered) = oneshot::channel();
+        assert!(matches!(
+            client
+                .admit(WorkerCommand::ProbeBackend { reply: refused })
+                .await,
+            Err(WorkerError::Saturated)
+        ));
+
+        assert_eq!(
+            client.health().await.unwrap().convergence,
+            ConvergenceState::Converged
+        );
+        let (health, total, enabled) = client.metrics_snapshot().await.unwrap();
+        assert!(health.netd_reachable);
+        assert_eq!((total, enabled), (3, 2));
+        // Read-only routes never touched the queue: the one admitted command is
+        // still the only thing in it.
+        assert!(receiver.try_recv().is_ok());
+        assert!(receiver.try_recv().is_err());
     }
 }

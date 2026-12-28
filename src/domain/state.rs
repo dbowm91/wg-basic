@@ -241,6 +241,12 @@ pub const MAX_TUNNEL_INGRESS_INTERFACES: usize = 16;
 /// Largest total number of source prefixes carried by tunnel ingress entries.
 pub const MAX_TUNNEL_INGRESS_PREFIXES: usize = 64;
 
+/// Largest number of source prefixes a network policy may declare.
+///
+/// The policy is rendered into a filter rule per source prefix, so it is
+/// bounded rather than open-ended.
+pub const MAX_NETWORK_POLICY_SOURCE_PREFIXES: usize = 64;
+
 /// One tunnel interface that contributes client source prefixes to gateway forward rules.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -350,12 +356,22 @@ pub enum StateValidationError {
     DuplicateInterfaceName(InterfaceName),
     #[error("network policy references {0}, which is not a managed interface")]
     NetworkPolicyUnknownInterface(InterfaceName),
+    #[error("network policy egress {0} is a managed interface")]
+    NetworkPolicyEgressIsManagedInterface(InterfaceName),
+    #[error("network policy carries at most {MAX_NETWORK_POLICY_SOURCE_PREFIXES} source prefixes")]
+    NetworkPolicyTooManySourcePrefixes,
+    #[error("network policy lists a source prefix more than once")]
+    NetworkPolicyDuplicateSourcePrefix,
+    #[error("network policy source prefixes must not be IPv6 link-local")]
+    NetworkPolicyLinkLocalSourcePrefix,
     #[error("network policy source prefixes must be valid unicast prefixes")]
     NetworkPolicyInvalidPrefix,
     #[error("IPv6 forwarding requires an IPv6 source prefix")]
     NetworkPolicyIpv6PrefixRequired,
     #[error("an IPv4 source prefix is required when IPv6 forwarding is not enabled")]
     NetworkPolicyIpv4PrefixRequired,
+    #[error("IPv4 masquerade requires an IPv4 source prefix")]
+    NetworkPolicyMasqueradeRequiresIpv4Source,
     #[error("IPv6 network policy source prefix is outside its managed tunnel prefix")]
     NetworkPolicyIpv6PrefixNotManaged,
     #[error("network policy requires at least one source prefix")]
@@ -485,13 +501,29 @@ pub fn validate_desired_state(state: &DesiredState) -> Result<(), StateValidatio
                 policy.wireguard_interface.clone(),
             ));
         };
+        if names.contains(&policy.egress_interface) {
+            return Err(StateValidationError::NetworkPolicyEgressIsManagedInterface(
+                policy.egress_interface.clone(),
+            ));
+        }
         if policy.source_prefixes.is_empty() {
             return Err(StateValidationError::NetworkPolicyEmptySourcePrefixes);
         }
-        if policy.source_prefixes.iter().any(|prefix| {
-            prefix.network().addr().is_unspecified() || prefix.network().addr().is_multicast()
-        }) {
-            return Err(StateValidationError::NetworkPolicyInvalidPrefix);
+        if policy.source_prefixes.len() > MAX_NETWORK_POLICY_SOURCE_PREFIXES {
+            return Err(StateValidationError::NetworkPolicyTooManySourcePrefixes);
+        }
+        let mut seen_source_prefixes = std::collections::HashSet::new();
+        for prefix in &policy.source_prefixes {
+            let addr = prefix.network().addr();
+            if addr.is_unspecified() || addr.is_multicast() {
+                return Err(StateValidationError::NetworkPolicyInvalidPrefix);
+            }
+            if matches!(addr, IpAddr::V6(v6) if v6.is_unicast_link_local()) {
+                return Err(StateValidationError::NetworkPolicyLinkLocalSourcePrefix);
+            }
+            if !seen_source_prefixes.insert(prefix) {
+                return Err(StateValidationError::NetworkPolicyDuplicateSourcePrefix);
+            }
         }
         if policy.ipv6_forwarding_required
             && !policy
@@ -508,6 +540,14 @@ pub fn validate_desired_state(state: &DesiredState) -> Result<(), StateValidatio
                 .any(|prefix| prefix.network().addr().is_ipv4())
         {
             return Err(StateValidationError::NetworkPolicyIpv4PrefixRequired);
+        }
+        if policy.masquerade
+            && !policy
+                .source_prefixes
+                .iter()
+                .any(|prefix| prefix.network().addr().is_ipv4())
+        {
+            return Err(StateValidationError::NetworkPolicyMasqueradeRequiresIpv4Source);
         }
         if policy
             .source_prefixes
@@ -1315,17 +1355,21 @@ mod tests {
 
         let mut too_many_prefixes = policy_state(NetworkPolicyMode::Gateway);
         let mut prefixes = vec![NetworkPrefix::new("10.8.0.0/24".parse::<IpNet>().unwrap())];
-        for index in 0..MAX_TUNNEL_INGRESS_PREFIXES {
+        for index in 0..(MAX_NETWORK_POLICY_SOURCE_PREFIXES - 1) {
             prefixes.push(NetworkPrefix::new(
                 format!("10.0.{index}.0/24").parse::<IpNet>().unwrap(),
             ));
         }
+        // The policy itself stays within its own source bound; the ingress
+        // entry repeats one declared prefix to exceed the ingress bound.
+        let mut ingress_prefixes = prefixes.clone();
+        ingress_prefixes.push(prefixes[0].clone());
         too_many_prefixes.interfaces[0].tunnel_prefixes = prefixes.clone();
         let policy = too_many_prefixes.network_policy.as_mut().unwrap();
-        policy.source_prefixes = prefixes.clone();
+        policy.source_prefixes = prefixes;
         policy.tunnel_ingress = vec![TunnelIngressPolicy {
             interface: "wg0".parse().unwrap(),
-            source_prefixes: prefixes,
+            source_prefixes: ingress_prefixes,
         }];
         assert_eq!(
             validate_desired_state(&too_many_prefixes),
@@ -1346,6 +1390,94 @@ mod tests {
         assert_eq!(
             validate_desired_state(&desired),
             Err(StateValidationError::NetworkPolicyRoutedLanTooManyDestinations)
+        );
+    }
+
+    #[test]
+    fn the_policy_egress_must_not_be_a_managed_interface() {
+        let mut desired = policy_state(NetworkPolicyMode::Gateway);
+        desired.network_policy.as_mut().unwrap().egress_interface = "wg0".parse().unwrap();
+        assert_eq!(
+            validate_desired_state(&desired),
+            Err(StateValidationError::NetworkPolicyEgressIsManagedInterface(
+                "wg0".parse().unwrap()
+            ))
+        );
+
+        let mut second = desired.interfaces[0].clone();
+        second.id = InterfaceId::new();
+        second.name = "wg1".parse().unwrap();
+        second.listen_port = Some(51821);
+        second.peers.clear();
+        second.clients.clear();
+        second.tunnel_prefixes = vec!["10.9.0.0/24".parse().unwrap()];
+        let mut with_second = policy_state(NetworkPolicyMode::Gateway);
+        with_second.interfaces.push(second);
+        with_second
+            .network_policy
+            .as_mut()
+            .unwrap()
+            .egress_interface = "wg1".parse().unwrap();
+        assert_eq!(
+            validate_desired_state(&with_second),
+            Err(StateValidationError::NetworkPolicyEgressIsManagedInterface(
+                "wg1".parse().unwrap()
+            ))
+        );
+    }
+
+    #[test]
+    fn policy_source_prefixes_are_bounded_unique_and_unicast() {
+        let mut too_many = policy_state(NetworkPolicyMode::Gateway);
+        too_many.network_policy.as_mut().unwrap().source_prefixes = (0
+            ..=MAX_NETWORK_POLICY_SOURCE_PREFIXES)
+            .map(|index| NetworkPrefix::new(format!("10.0.{index}.0/24").parse::<IpNet>().unwrap()))
+            .collect();
+        assert_eq!(
+            validate_desired_state(&too_many),
+            Err(StateValidationError::NetworkPolicyTooManySourcePrefixes)
+        );
+
+        let mut duplicate = policy_state(NetworkPolicyMode::Gateway);
+        duplicate
+            .network_policy
+            .as_mut()
+            .unwrap()
+            .source_prefixes
+            .push("10.8.0.0/24".parse().unwrap());
+        assert_eq!(
+            validate_desired_state(&duplicate),
+            Err(StateValidationError::NetworkPolicyDuplicateSourcePrefix)
+        );
+
+        let mut link_local = policy_state(NetworkPolicyMode::Gateway);
+        link_local.interfaces[0]
+            .tunnel_prefixes
+            .push("fe80::/64".parse().unwrap());
+        let policy = link_local.network_policy.as_mut().unwrap();
+        policy.source_prefixes = vec!["fe80::/64".parse().unwrap()];
+        policy.ipv6_forwarding_required = true;
+        assert_eq!(
+            validate_desired_state(&link_local),
+            Err(StateValidationError::NetworkPolicyLinkLocalSourcePrefix)
+        );
+    }
+
+    #[test]
+    fn masquerade_requires_an_ipv4_source_prefix() {
+        let mut desired = policy_state(NetworkPolicyMode::Gateway);
+        desired.interfaces[0]
+            .tunnel_prefixes
+            .push("fd77::/64".parse().unwrap());
+        let policy = desired.network_policy.as_mut().unwrap();
+        policy.source_prefixes = vec!["fd77::/64".parse().unwrap()];
+        policy.ipv6_forwarding_required = true;
+        assert_eq!(validate_desired_state(&desired), Ok(()));
+
+        desired.network_policy.as_mut().unwrap().masquerade = true;
+        assert_eq!(
+            validate_desired_state(&desired),
+            Err(StateValidationError::NetworkPolicyMasqueradeRequiresIpv4Source)
         );
     }
 }

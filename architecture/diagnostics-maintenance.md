@@ -233,9 +233,12 @@ refuses to delete). Actual purge:
    any interface or firewall action (or any plan failure) refuses the purge;
 5. delete exactly the verified wg-basic artifacts: the database, its `-wal` /
    `-shm` sidecars, `<state>.pre-restore`, pre-migration snapshots below the
-   current schema version, and known `.<name>.backup|restore.<pid>`
-   temporaries — each re-checked (regular, owned, `0600`-masked) immediately
-   before removal.
+   current schema version, known `.<name>.backup|restore.<pid|uuid>`
+   temporaries, crash-left pre-migration partials
+   (`<state>.pre-migration-v<N>.partial.<uuid>`), and updater staging copies
+   (`.wg-basic-update-<uuid>.db`,
+   `.wg-basic-restore-<transaction-uuid>-<uuid>.db`) — each re-checked
+   (regular, owned, `0600`-masked) immediately before removal.
 
 | Refusal | Reason |
 |---|---|

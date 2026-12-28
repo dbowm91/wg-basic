@@ -1483,6 +1483,8 @@ pub enum InstallError {
     ReceiptCorrupt,
     #[error("installed content is modified or foreign; refused")]
     Modified,
+    #[error("candidate binary identity or version does not match this installer release")]
+    CandidateIdentityMismatch,
     #[error("the management service account does not exist")]
     ServiceIdentityMissing,
     #[error("the management service account is renamed, reused, or reserved")]

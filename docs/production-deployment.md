@@ -93,7 +93,7 @@ are enabled:
   `clients_total`, `clients_enabled`, `backend_reachable`).
 - `GET /metrics/prometheus` — Prometheus text exposition with the same
   aggregates (`wg_basic_clients_total`, `wg_basic_clients_enabled`,
-  `wg_basic_netd_reachable`, `wg_basic_info{version=...}`).
+  `wg_basic_netd_reachable` — recorded reachability from management evidence, not a live probe — and `wg_basic_info{version=...}`).
 
 There are no per-client labels, names, addresses, or keys on either route.
 Without `--metrics`, both paths return `404`. Keep scraping on loopback or

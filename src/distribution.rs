@@ -1162,9 +1162,99 @@ fn require_completed_transition(
     }
 }
 
+/// Reads one bounded HTTP response from a stream, through the end of its body.
+///
+/// A `Content-Length` header bounds the read to that exact body; without one,
+/// the response ends at EOF as with `Connection: close`. A response larger
+/// than `limit` bytes, a malformed header, or a truncated body is an error so
+/// a split TCP read can never be mistaken for a bad health answer.
+pub(crate) fn read_http_response(
+    reader: &mut impl std::io::Read,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    let mut response = Vec::new();
+    let mut buffer = [0u8; 1024];
+    let header_end = loop {
+        if let Some(position) = response.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+        if response.len() >= limit {
+            return Err("response headers exceed the response bound".into());
+        }
+        let wanted = (limit - response.len()).min(buffer.len());
+        let read = reader
+            .read(&mut buffer[..wanted])
+            .map_err(|_| "response read failed")?;
+        if read == 0 {
+            return Err("response ended before the headers were complete".into());
+        }
+        response.extend_from_slice(&buffer[..read]);
+    };
+    let headers = std::str::from_utf8(&response[..header_end])
+        .map_err(|_| "response headers were not valid UTF-8")?;
+    let content_length = headers
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| {
+            value
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| "response carried an invalid Content-Length".to_owned())
+        })
+        .transpose()?;
+    if let Some(length) = content_length {
+        let total = header_end
+            .checked_add(length)
+            .ok_or_else(|| "response length overflow".to_owned())?;
+        if total > limit {
+            return Err("response exceeds the response bound".into());
+        }
+        if response.len() > total {
+            response.truncate(total);
+        }
+        let mut remaining = total - response.len();
+        while remaining > 0 {
+            let wanted = remaining.min(buffer.len());
+            let read = reader
+                .read(&mut buffer[..wanted])
+                .map_err(|_| "response read failed")?;
+            if read == 0 {
+                return Err("response body ended before Content-Length".into());
+            }
+            response.extend_from_slice(&buffer[..read]);
+            remaining -= read;
+        }
+    } else {
+        loop {
+            let remaining = limit - response.len();
+            if remaining == 0 {
+                let mut extra = [0u8; 1];
+                match reader
+                    .read(&mut extra)
+                    .map_err(|_| "response read failed")?
+                {
+                    0 => break,
+                    _ => return Err("response exceeds the response bound".into()),
+                }
+            }
+            let wanted = remaining.min(buffer.len());
+            let read = reader
+                .read(&mut buffer[..wanted])
+                .map_err(|_| "response read failed")?;
+            if read == 0 {
+                break;
+            }
+            response.extend_from_slice(&buffer[..read]);
+        }
+    }
+    Ok(response)
+}
+
 fn check_health_endpoint() -> Result<(), String> {
     use std::{
-        io::{Read, Write},
+        io::Write,
         net::{SocketAddr, TcpStream},
         thread,
         time::{Duration, Instant},
@@ -1184,12 +1274,10 @@ fn check_health_endpoint() -> Result<(), String> {
     stream
         .write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nConnection: close\r\n\r\n")
         .map_err(|_| "post-install health request failed")?;
-    let mut response = [0u8; 4096];
-    let count = stream
-        .read(&mut response)
-        .map_err(|_| "post-install health response failed")?;
-    let response = std::str::from_utf8(&response[..count])
-        .map_err(|_| "post-install health response was invalid")?;
+    let response = read_http_response(&mut stream, 4096)
+        .map_err(|error| format!("post-install health response failed: {error}"))?;
+    let response =
+        std::str::from_utf8(&response).map_err(|_| "post-install health response was invalid")?;
     if !response.starts_with("HTTP/1.1 200") && !response.starts_with("HTTP/1.0 200") {
         return Err("post-install management health endpoint did not return HTTP 200".into());
     }
@@ -1618,6 +1706,86 @@ mod tests {
     fn non_root_install_refuses_before_any_install_action() {
         assert!(require_effective_root(1000).is_err());
         assert!(require_effective_root(0).is_ok());
+    }
+
+    struct ChunkedReader {
+        chunks: Vec<Vec<u8>>,
+        index: usize,
+        offset: usize,
+    }
+
+    impl std::io::Read for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            loop {
+                let Some(chunk) = self.chunks.get(self.index) else {
+                    return Ok(0);
+                };
+                if self.offset >= chunk.len() {
+                    self.index += 1;
+                    self.offset = 0;
+                    continue;
+                }
+                let count = (chunk.len() - self.offset).min(buf.len());
+                if count == 0 {
+                    return Ok(0);
+                }
+                buf[..count].copy_from_slice(&chunk[self.offset..self.offset + count]);
+                self.offset += count;
+                return Ok(count);
+            }
+        }
+    }
+
+    fn chunked(bytes: &[u8], size: usize) -> ChunkedReader {
+        ChunkedReader {
+            chunks: bytes.chunks(size).map(<[u8]>::to_vec).collect(),
+            index: 0,
+            offset: 0,
+        }
+    }
+
+    #[test]
+    fn reads_http_response_across_split_tcp_reads_and_honours_content_length() {
+        let body = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\ndegraded";
+        for chunk_size in [1usize, 3, 7, 64] {
+            let mut reader = chunked(body, chunk_size);
+            assert_eq!(read_http_response(&mut reader, 4096).unwrap(), body);
+        }
+
+        // Bytes after Content-Length belong to a later response, not this one.
+        let trailing = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA";
+        let mut reader = chunked(trailing, 1);
+        assert_eq!(
+            read_http_response(&mut reader, 4096).unwrap(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        );
+
+        // Without Content-Length the close-delimited body ends at EOF.
+        let close_delimited = b"HTTP/1.0 200 OK\r\n\r\nok";
+        let mut reader = chunked(close_delimited, 2);
+        assert_eq!(
+            read_http_response(&mut reader, 4096).unwrap(),
+            close_delimited
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_or_oversized_http_responses() {
+        let invalid_length = b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n";
+        assert!(read_http_response(&mut chunked(invalid_length, 1), 4096).is_err());
+
+        let truncated = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nok";
+        assert!(read_http_response(&mut chunked(truncated, 1), 4096).is_err());
+
+        let oversized = b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n";
+        assert!(read_http_response(&mut chunked(oversized, 1), 4096).is_err());
+
+        let mut too_long_body = b"HTTP/1.0 200 OK\r\n\r\n".to_vec();
+        too_long_body.extend(std::iter::repeat_n(b'x', 100));
+        assert!(read_http_response(&mut chunked(&too_long_body, 8), 64).is_err());
+
+        let incomplete_headers = b"HTTP/1.1 200 OK\r\nContent-Length: 2";
+        assert!(read_http_response(&mut chunked(incomplete_headers, 2), 4096).is_err());
     }
 
     #[test]

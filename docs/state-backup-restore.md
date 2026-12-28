@@ -95,8 +95,10 @@ program writes a recovery snapshot named `<state>.pre-migration-v<N>`, where
 with no pending migration do not get a snapshot. Existing snapshots are kept,
 not overwritten, so wg-basic does not accumulate repeated automatic backups.
 
-Migration snapshots contain the same secrets as the live database. Protect
-them in the same way.
+A snapshot is staged as `<state>.pre-migration-v<N>.partial.<uuid>` and the
+staging file is removed on success or failure; a crash-left partial is
+recognized and removed by `state purge`. Migration snapshots contain the same
+secrets as the live database. Protect them in the same way.
 
 ## Purge
 
@@ -115,8 +117,12 @@ recorded as converged, and a fresh no-op `netd` plan proving that owned
 networking is gone. Stop `serve` before purge and keep `netd` available for the
 plan. To perform the purge, repeat the command without `--dry-run`.
 
-Service and maintenance lock files may remain after purge. Keeping them avoids
-locking a different inode if the state path is later recreated.
+Purge also removes crash-left updater staging files
+(`.wg-basic-update-<uuid>.db` and
+`.wg-basic-restore-<transaction-uuid>-<uuid>.db`), which the updater itself
+removes on every failure path. Service and maintenance lock files may remain
+after purge. Keeping them avoids locking a different inode if the state path is
+later recreated.
 
 ## Durability limits
 

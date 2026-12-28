@@ -521,12 +521,35 @@ fn allowed_hosts_for(canonical: &CanonicalOrigin, extra_loopback: &[&str]) -> Ve
 
 /// Normalizes a `Host` header for comparison.
 ///
-/// Lowercases and strips a trailing dot, because `vpn.example.com.` and
-/// `vpn.example.com` are the same name to DNS and a browser may send either. It
-/// deliberately does **not** strip a port or a bracket: those change which
-/// origin is being addressed and must be compared.
+/// Lowercases and strips a DNS trailing dot from the host name, because
+/// `vpn.example.com.` and `vpn.example.com` are the same name to DNS and a
+/// browser may send either. It deliberately does **not** strip a port or a
+/// bracket: those change which origin is being addressed and must be compared,
+/// so a trailing dot before an explicit port is stripped from the host part
+/// while the port survives.
 pub(crate) fn normalize_host(host: &str) -> String {
     let trimmed = host.trim();
+    if trimmed.starts_with('[') {
+        return trimmed.to_ascii_lowercase();
+    }
+    if let Some((host_part, port_part)) = trimmed.rsplit_once(':') {
+        if !host_part.contains(':') {
+            let host = host_part
+                .strip_suffix('.')
+                .unwrap_or(host_part)
+                .to_ascii_lowercase();
+            if port_part.parse::<u16>().is_ok() {
+                return format!("{host}:{port_part}");
+            }
+            // A client that appends a root dot to the whole authority
+            // (`127.0.0.1:8000.`) still names the same origin.
+            if let Some(port) = port_part.strip_suffix('.') {
+                if port.parse::<u16>().is_ok() {
+                    return format!("{host}:{port}");
+                }
+            }
+        }
+    }
     trimmed
         .strip_suffix('.')
         .unwrap_or(trimmed)
@@ -743,5 +766,17 @@ mod tests {
             normalize_host("vpn.example.com:8443"),
             "vpn.example.com:8443"
         );
+        // A root dot on the host name before an explicit port is still the
+        // same host, and the port stays exactly as sent.
+        assert_eq!(
+            normalize_host("VPN.Example.COM.:443"),
+            "vpn.example.com:443"
+        );
+        assert_eq!(normalize_host("[::1]:8000"), "[::1]:8000");
+        assert_eq!(normalize_host("127.0.0.1:8000."), "127.0.0.1:8000");
+        let policy =
+            OriginPolicy::behind_https_proxy(bind(8000), "https://vpn.example.com").unwrap();
+        assert!(policy.accepts_host("vpn.example.com.:443"));
+        assert!(policy.accepts_host("VPN.Example.COM."));
     }
 }

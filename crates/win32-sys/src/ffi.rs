@@ -73,14 +73,15 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW,
-    SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW, SC_ACTION, SC_ACTION_RESTART,
-    SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_SHUTDOWN,
-    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS,
-    SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-    SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED,
-    SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatus,
+    RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
+    QUERY_SERVICE_CONFIGW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_CONNECT,
+    SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS,
+    SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE,
+    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
+    SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows_sys::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOEXW};
 use windows_sys::Win32::System::Threading::{
@@ -1929,6 +1930,80 @@ pub fn service_exists(name: &str) -> Result<bool, SysError> {
                 Err(error)
             }
         })
+}
+
+/// The binary command line registered for a service.
+///
+/// The SCM writes the fixed configuration structure and its strings into
+/// one caller-supplied buffer; a query with no buffer reports the required
+/// size. The configuration can change between the two calls, so a size
+/// shortfall is retried a bounded number of times, and the returned pointer
+/// is bounded to the buffer that owns it before decoding.
+pub fn service_command(name: &str) -> Result<String, SysError> {
+    const MAX_BUFFER_BYTES: u32 = 256 * 1024;
+    const ATTEMPTS: usize = 4;
+    with_service_access(name, SERVICE_QUERY_CONFIG, |service| unsafe {
+        let mut size = 0u32;
+        for attempt in 0..ATTEMPTS {
+            let mut buffer: Vec<u64> = if size == 0 {
+                Vec::new()
+            } else {
+                vec![0u64; (size as usize).div_ceil(8)]
+            };
+            let capacity = (buffer.len() * 8) as u32;
+            let mut needed = 0u32;
+            let queried = QueryServiceConfigW(
+                service,
+                if buffer.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()
+                },
+                capacity,
+                &mut needed,
+            );
+            if queried == FALSE {
+                let code = GetLastError();
+                if code != ERROR_INSUFFICIENT_BUFFER || attempt + 1 == ATTEMPTS {
+                    return Err(SysError::os("QueryServiceConfigW", code));
+                }
+                if needed == 0 || needed > MAX_BUFFER_BYTES {
+                    return Err(SysError::os("QueryServiceConfigW", code));
+                }
+                size = needed;
+                continue;
+            }
+            if buffer.len() * 8 < std::mem::size_of::<QUERY_SERVICE_CONFIGW>() {
+                return Err(SysError::invalid("service command"));
+            }
+            let config = &*buffer.as_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+            if config.lpBinaryPathName.is_null() {
+                return Err(SysError::invalid("service command"));
+            }
+            let base = buffer.as_ptr() as usize;
+            let end = base + buffer.len() * 8;
+            let pointer = config.lpBinaryPathName as usize;
+            if pointer < base || pointer >= end {
+                return Err(SysError::invalid("service command"));
+            }
+            let max_units = (end - pointer) / 2;
+            let mut length = 0usize;
+            while length < max_units && *config.lpBinaryPathName.add(length) != 0 {
+                length += 1;
+            }
+            if length == max_units {
+                return Err(SysError::invalid("service command"));
+            }
+            return Ok(String::from_utf16_lossy(std::slice::from_raw_parts(
+                config.lpBinaryPathName,
+                length,
+            )));
+        }
+        Err(SysError::os(
+            "QueryServiceConfigW",
+            ERROR_INSUFFICIENT_BUFFER,
+        ))
+    })
 }
 
 pub fn delete_service(name: &str) -> Result<(), SysError> {

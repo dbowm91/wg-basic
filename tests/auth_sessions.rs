@@ -554,6 +554,32 @@ async fn the_raw_token_is_absent_from_the_database_after_a_worker_login() {
 }
 
 #[test]
+fn out_of_range_stored_principal_enabled_flag_is_corrupt() {
+    let scratch = Scratch::new();
+    let store = StateStore::initialize(scratch.db()).unwrap();
+    {
+        let auth = AuthService::new(&store);
+        auth.set_password("admin", PASSWORD).unwrap();
+    }
+    drop(store);
+
+    let connection = rusqlite::Connection::open(scratch.db()).unwrap();
+    connection
+        .execute_batch("PRAGMA ignore_check_constraints = ON;")
+        .unwrap();
+    connection
+        .execute("UPDATE admin_principals SET enabled = 2", [])
+        .unwrap();
+    drop(connection);
+
+    let reopened = StateStore::open(scratch.db()).unwrap();
+    assert!(matches!(
+        reopened.principal_by_username("admin"),
+        Err(wg_basic::state::StateError::Corrupt(_))
+    ));
+}
+
+#[test]
 fn the_argon2id_policy_is_the_roadmap_minimum() {
     // Asserted against the crate's own constants rather than a literal so a
     // silent downgrade fails here instead of in production.

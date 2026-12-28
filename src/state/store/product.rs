@@ -19,7 +19,7 @@
 
 use super::{
     desired::{load_desired_for_transaction, write_desired_for_transaction},
-    sql::read_generation,
+    sql::{read_generation, stored_bool},
     StateStore,
 };
 use crate::{
@@ -710,7 +710,7 @@ pub(crate) fn read_product_at_schema(
                     settings: ClientProductSettings {
                         label: ClientLabel::new(label)
                             .map_err(|_| StateError::Corrupt("invalid client label"))?,
-                        enabled: if enabled == 1 {
+                        enabled: if stored_bool(enabled, "invalid client enabled state")? {
                             ClientEnabled::Enabled
                         } else {
                             ClientEnabled::Disabled

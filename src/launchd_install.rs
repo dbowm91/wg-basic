@@ -13,6 +13,7 @@
 //! receipts — is pure logic in [`crate::launchd`].
 
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -166,13 +167,39 @@ pub fn host_target() -> String {
     format!("{}-apple-darwin", std::env::consts::ARCH)
 }
 
-/// Reads an owned executable, refusing a symlink and a non-regular file.
+/// Reads an owned executable, refusing a symlink, non-regular file, empty
+/// file, or a file without any execute bit.
 fn read_owned_binary(path: &Path) -> Result<Vec<u8>, InstallError> {
     let metadata = std::fs::symlink_metadata(path).map_err(|_| InstallError::Io)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.mode() & 0o111 == 0 {
         return Err(InstallError::Modified);
     }
-    std::fs::read(path).map_err(|_| InstallError::Io)
+    let bytes = std::fs::read(path).map_err(|_| InstallError::Io)?;
+    if bytes.is_empty() {
+        return Err(InstallError::EmptyArtifact);
+    }
+    Ok(bytes)
+}
+
+/// Proves a candidate binary names this product and this installer's release.
+///
+/// The helper (`wireguard-go`) has no CLI contract in this repository, so only
+/// executable-file metadata is proved for it; the main binary must answer
+/// `--version` with exactly `wg-basic <version>`.
+fn verify_binary_identity(path: &Path) -> Result<(), InstallError> {
+    let candidate = std::fs::canonicalize(path).map_err(|_| InstallError::Io)?;
+    let output = eggup_core::run_bounded(
+        &eggup_core::CommandSpec::new(&candidate)
+            .arg("--version")
+            .timeout(Duration::from_secs(3))
+            .max_output_bytes(1024),
+    )
+    .map_err(|_| InstallError::CandidateIdentityMismatch)?;
+    let expected = format!("wg-basic {}\n", crate::release::PACKAGE_VERSION);
+    if !output.success() || !output.stderr().is_empty() || output.stdout() != expected.as_bytes() {
+        return Err(InstallError::CandidateIdentityMismatch);
+    }
+    Ok(())
 }
 
 /// Installs the Darwin deployment under an explicit root.
@@ -188,6 +215,7 @@ pub fn install(root: &Path, binary: &Path, helper: &Path) -> Result<InstalledSta
     }
     let binary_bytes = read_owned_binary(binary)?;
     let helper_bytes = read_owned_binary(helper)?;
+    verify_binary_identity(binary)?;
     let target = host_target();
     // Resolve and probe before touching the layout: a missing service account
     // or unreadable launchd state refuses the install with nothing changed.
@@ -388,6 +416,8 @@ pub fn uninstall(root: &Path) -> Result<(), InstallError> {
             }
         }
     }
+    // A draining daemon must not keep the socket while owned files are removed.
+    wait_for_socket_release(root)?;
     launchd::uninstall_preserving_state(root)
 }
 

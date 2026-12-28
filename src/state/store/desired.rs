@@ -10,7 +10,7 @@ use super::{
         lifecycle_label, ownership_label, parse_ipaddr, parse_ipnet, parse_lifecycle,
         parse_ownership, parse_prefix, parse_prefix_column, parse_presence, parse_socket_addr,
         prefix_strings, presence_label, read_generation, read_installation, read_interface_row,
-        InterfaceRow,
+        stored_bool, stored_u16, InterfaceRow,
     },
     StateStore,
 };
@@ -444,11 +444,17 @@ fn assemble_interface(
         amnezia_profile,
         ownership,
         lifecycle,
-        admin_up: row.admin_up.map(|value| value == 1),
+        admin_up: row
+            .admin_up
+            .map(|value| stored_bool(value, "invalid interface admin_up"))
+            .transpose()?,
         private_key: PrivateKey::new(row.private_key)
             .map_err(|_| StateError::Corrupt("invalid private key"))?,
-        listen_port: row.listen_port.map(|value| value as u16),
-        manage_all_peers: row.manage_all_peers == 1,
+        listen_port: row
+            .listen_port
+            .map(|value| stored_u16(value, "invalid interface listen port"))
+            .transpose()?,
+        manage_all_peers: stored_bool(row.manage_all_peers, "invalid interface manage_all_peers")?,
         tunnel_prefixes,
         addresses,
         routes,
@@ -501,7 +507,10 @@ fn assemble_peer(connection: &Connection, peer_id: &str) -> Result<DesiredPeer, 
             .transpose()
             .map_err(|_| StateError::Corrupt("invalid peer preshared key"))?,
         allowed_ips,
-        persistent_keepalive_seconds: row.4.map(|value| value as u16),
+        persistent_keepalive_seconds: row
+            .4
+            .map(|value| stored_u16(value, "invalid peer keepalive"))
+            .transpose()?,
         endpoint: row.5.as_deref().map(parse_socket_addr).transpose()?,
     })
 }
@@ -570,8 +579,14 @@ fn read_network_policy(
     Ok(Some(DesiredNetworkPolicy {
         wireguard_interface,
         mode: parse_policy_mode(&mode)?,
-        ipv4_forwarding_required: forwarding_required == 1,
-        ipv6_forwarding_required: ipv6_forwarding_required == 1,
+        ipv4_forwarding_required: stored_bool(
+            forwarding_required,
+            "invalid network policy ipv4 forwarding",
+        )?,
+        ipv6_forwarding_required: stored_bool(
+            ipv6_forwarding_required,
+            "invalid network policy ipv6 forwarding",
+        )?,
         egress_interface: egress
             .parse()
             .map_err(|_| StateError::Corrupt("invalid policy egress"))?,
@@ -580,7 +595,7 @@ fn read_network_policy(
             "SELECT prefix FROM network_policy_source_prefixes ORDER BY position",
         )?)?,
         destination_prefixes,
-        masquerade: masquerade == 1,
+        masquerade: stored_bool(masquerade, "invalid network policy masquerade")?,
         tunnel_ingress: if schema_version >= 11 {
             read_tunnel_ingress(connection)?
         } else {
@@ -711,12 +726,14 @@ fn write_desired(transaction: &Transaction<'_>, state: &DesiredState) -> Result<
     transaction
         .execute("DELETE FROM network_policy_source_prefixes", [])
         .map_err(StateError::database)?;
-    transaction
-        .execute("DELETE FROM network_policy_tunnel_ingress", [])
-        .ok();
-    transaction
-        .execute("DELETE FROM interface_amnezia_profiles", [])
-        .ok();
+    if schema_version >= 11 {
+        transaction
+            .execute("DELETE FROM network_policy_tunnel_ingress", [])
+            .map_err(StateError::database)?;
+        transaction
+            .execute("DELETE FROM interface_amnezia_profiles", [])
+            .map_err(StateError::database)?;
+    }
     if schema_version >= 8 {
         transaction
             .execute("DELETE FROM network_policy_destination_prefixes", [])
