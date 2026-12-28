@@ -631,6 +631,69 @@ fn a_truncated_database_is_refused_by_the_integrity_check() {
 }
 
 #[test]
+fn readonly_verification_reports_a_foreign_key_violation_instead_of_failing() {
+    let temp = TempDir::new();
+    let (store, destination) = seed_and_backup(&temp, 2);
+    drop(store);
+
+    // An orphan session row is a foreign-key violation that still leaves the
+    // database structurally sound and readable.
+    insert_orphan_session(&destination);
+
+    let verified = verify_candidate_readonly(&destination)
+        .expect("a readable candidate yields a verification report");
+    assert!(verified.integrity_ok, "quick_check is still ok");
+    assert!(
+        !verified.foreign_keys_ok,
+        "the orphan row must be reported as a failed foreign-key check"
+    );
+    assert!(
+        matches!(
+            validate_candidate(&destination),
+            Err(StateError::IntegrityCheckFailed)
+        ),
+        "restore validation must still fail closed on the same candidate"
+    );
+}
+
+#[test]
+fn state_status_and_verify_report_a_foreign_key_violation() {
+    let temp = TempDir::new();
+    let path = temp.db();
+    drop(StateStore::initialize(&path).unwrap());
+    insert_orphan_session(&path);
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_wg-basic"))
+        .args(["state", "status", "--state"])
+        .arg(&path)
+        .output()
+        .expect("state status runs");
+    assert!(
+        status.status.success(),
+        "state status failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let stdout = String::from_utf8(status.stdout).unwrap();
+    assert!(stdout.contains("integrity:          ok"), "{stdout}");
+    assert!(stdout.contains("foreign keys:       failed"), "{stdout}");
+
+    let verify = std::process::Command::new(env!("CARGO_BIN_EXE_wg-basic"))
+        .args(["state", "verify"])
+        .arg(&path)
+        .output()
+        .expect("state verify runs");
+    assert_eq!(
+        verify.status.code(),
+        Some(0),
+        "a readable candidate report is a successful command: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let stdout = String::from_utf8(verify.stdout).unwrap();
+    assert!(stdout.contains("integrity:          ok"), "{stdout}");
+    assert!(stdout.contains("foreign keys:       failed"), "{stdout}");
+}
+
+#[test]
 fn a_schema_newer_than_the_binary_is_refused_before_anything_is_replaced() {
     let temp = TempDir::new();
     let (store, destination) = seed_and_backup(&temp, 2);
@@ -856,6 +919,17 @@ fn execute_sql(path: &Path, sql: &str) {
     connection
         .execute_batch(sql)
         .expect("fixture SQL must apply");
+}
+
+/// Injects one orphan session row for the foreign-key verification fixtures.
+fn insert_orphan_session(path: &Path) {
+    execute_sql(
+        path,
+        "PRAGMA foreign_keys = OFF;
+         INSERT INTO admin_sessions
+             (id, principal_id, token_digest, csrf_token, created_at, expires_at)
+         VALUES ('orphan-session', 'missing-principal', 'digest', 'csrf', 0, 1);",
+    );
 }
 
 fn stamp_user_version(path: &Path, version: i64) {

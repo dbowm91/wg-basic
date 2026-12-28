@@ -81,8 +81,8 @@ impl OwnerTag {
     pub fn classify(&self, observed: Option<&str>) -> AliasMatch {
         match observed {
             None => AliasMatch::Absent,
+            Some(alias) if alias == self.as_str() => AliasMatch::Owned,
             Some(alias) => match alias.parse::<Self>() {
-                Ok(tag) if tag == *self => AliasMatch::Owned,
                 Ok(tag) if tag.installation_id == self.installation_id => {
                     AliasMatch::ForeignInterface
                 }
@@ -150,13 +150,21 @@ impl FromStr for OwnerTag {
         if parts.next().is_some() {
             return Err(OwnerTagError::UnknownFormat);
         }
+        let installation_id: InstallationId = installation
+            .parse()
+            .map_err(|_| OwnerTagError::InvalidIdentity)?;
+        let interface_id: InterfaceId = interface
+            .parse()
+            .map_err(|_| OwnerTagError::InvalidIdentity)?;
+        // The wire form is canonical lowercase hyphenated UUIDs; `Uuid::parse_str`
+        // also accepts uppercase, simple, braced, and URN spellings, which would
+        // otherwise deserialize and classify as the same tag.
+        if installation_id.to_string() != installation || interface_id.to_string() != interface {
+            return Err(OwnerTagError::InvalidIdentity);
+        }
         Ok(Self {
-            installation_id: installation
-                .parse()
-                .map_err(|_| OwnerTagError::InvalidIdentity)?,
-            interface_id: interface
-                .parse()
-                .map_err(|_| OwnerTagError::InvalidIdentity)?,
+            installation_id,
+            interface_id,
         })
     }
 }
@@ -296,6 +304,39 @@ mod tests {
             expected.classify(Some(&other_install)),
             AliasMatch::ForeignInstallation
         );
+    }
+
+    #[test]
+    fn non_canonical_uuid_spellings_are_rejected_and_never_owned() {
+        let expected = tag();
+        let installation = expected.installation_id().to_string();
+        let interface = expected.interface_id().to_string();
+
+        let canonical = format!("wg-basic:v1:{installation}:{interface}");
+        assert_eq!(expected.classify(Some(&canonical)), AliasMatch::Owned);
+
+        let uppercase = format!(
+            "wg-basic:v1:{}:{}",
+            installation.to_uppercase(),
+            interface.to_uppercase()
+        );
+        assert!(matches!(
+            uppercase.parse::<OwnerTag>(),
+            Err(OwnerTagError::InvalidIdentity)
+        ));
+        assert_eq!(expected.classify(Some(&uppercase)), AliasMatch::Unrelated);
+
+        let simple = format!(
+            "wg-basic:v1:{}:{}",
+            installation.replace('-', ""),
+            interface.replace('-', "")
+        );
+        assert!(matches!(
+            simple.parse::<OwnerTag>(),
+            Err(OwnerTagError::InvalidIdentity)
+        ));
+        assert_eq!(expected.classify(Some(&simple)), AliasMatch::Unrelated);
+        assert!(expected.classify(Some(&canonical)).proves_ownership());
     }
 
     #[test]

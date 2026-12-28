@@ -131,12 +131,12 @@ impl ManagementError {
 /// Maps a transport error onto a retry decision.
 ///
 /// When the error came from a netd reply, the [`ProtocolError`] is preserved as
-/// the payload and classification is exact. Only genuine transport failures —
-/// a missing or refused connection, which is normal while netd starts — fall
-/// back to the lossy [`std::io::ErrorKind`].
-///
-/// Collapsing every failure into "unavailable" would both retry genuine
-/// ownership conflicts and record a misleading health category.
+/// the payload and classification is exact. A raw transport error without that
+/// payload is not a reply: a missing or refused connection, an unusable socket
+/// path, or another OS-level failure all mean netd did not answer, so they stay
+/// unavailable (or a timeout) rather than being recorded as a refusal netd
+/// produced. The one exception is a malformed or uncorrelated reply: bytes did
+/// arrive, so something answered and the failure is a rejection.
 pub(super) fn classify_io(error: std::io::Error) -> ManagementError {
     use std::io::ErrorKind as Kind;
     if let Some(protocol_error) = error
@@ -146,15 +146,9 @@ pub(super) fn classify_io(error: std::io::Error) -> ManagementError {
         return classify_protocol(*protocol_error);
     }
     match error.kind() {
-        Kind::NotFound
-        | Kind::ConnectionRefused
-        | Kind::ConnectionReset
-        | Kind::ConnectionAborted
-        | Kind::BrokenPipe
-        | Kind::Interrupted => ManagementError::BackendUnavailable,
         Kind::TimedOut | Kind::WouldBlock => ManagementError::BackendTimeout,
-        Kind::PermissionDenied => ManagementError::Unauthorized,
-        _ => ManagementError::Rejected,
+        Kind::InvalidData => ManagementError::Rejected,
+        _ => ManagementError::BackendUnavailable,
     }
 }
 
@@ -204,6 +198,49 @@ mod tests {
             ManagementError::Conflict.classify(),
             FailureClass::Conflict,
             "ownership conflicts must not be retried"
+        );
+    }
+
+    #[test]
+    fn raw_transport_failures_do_not_claim_the_service_answered() {
+        use std::io::ErrorKind as Kind;
+        for kind in [
+            Kind::NotFound,
+            Kind::ConnectionRefused,
+            Kind::ConnectionReset,
+            Kind::ConnectionAborted,
+            Kind::BrokenPipe,
+            Kind::Interrupted,
+            Kind::UnexpectedEof,
+            Kind::PermissionDenied,
+            Kind::InvalidInput,
+            Kind::Other,
+        ] {
+            let classified = classify_io(std::io::Error::new(kind, "x"));
+            assert!(
+                matches!(classified, ManagementError::BackendUnavailable),
+                "{kind:?}: {classified:?}"
+            );
+            assert_eq!(
+                classified.evidence_category(),
+                Some(AttemptDisposition::BackendUnavailable),
+                "{kind:?}"
+            );
+            assert_eq!(
+                classified.classify(),
+                FailureClass::BackendUnavailable,
+                "{kind:?}"
+            );
+        }
+
+        // A malformed or uncorrelated reply means something answered with
+        // bytes that are not a valid response, which is a rejection rather
+        // than an outage.
+        let malformed = classify_io(std::io::Error::new(Kind::InvalidData, "x"));
+        assert!(matches!(malformed, ManagementError::Rejected));
+        assert_eq!(
+            malformed.evidence_category(),
+            Some(AttemptDisposition::Rejected)
         );
     }
 

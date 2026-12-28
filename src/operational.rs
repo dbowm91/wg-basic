@@ -25,7 +25,8 @@ pub fn set_format(format: LogFormat) {
 
 pub fn command_failure(message: &str) {
     if FORMAT.load(Ordering::Relaxed) == 1 {
-        emit(
+        let bounded = bounded_failure_message(message);
+        emit_event(
             "command.failed",
             Severity::Error,
             "operator",
@@ -34,10 +35,22 @@ pub fn command_failure(message: &str) {
             None,
             None,
             None,
+            Some(&bounded),
         );
     } else {
         eprintln!("wg-basic: {message}");
     }
+}
+
+/// Bounds the operator-facing failure reason carried by `command.failed`.
+fn bounded_failure_message(message: &str) -> String {
+    const MAX_CHARS: usize = 240;
+    if message.chars().count() <= MAX_CHARS {
+        return message.to_owned();
+    }
+    let mut bounded: String = message.chars().take(MAX_CHARS - 3).collect();
+    bounded.push_str("...");
+    bounded
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -64,6 +77,8 @@ struct Event<'a> {
     desired_generation: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stage: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<&'a str>,
 }
 
 #[allow(clippy::too_many_arguments)] // The fields are the deliberately closed event schema.
@@ -76,6 +91,31 @@ pub fn emit<'a>(
     resource: Option<(&'a str, &'a str)>,
     desired_generation: Option<u64>,
     stage: Option<&'static str>,
+) {
+    emit_event(
+        event_code,
+        severity,
+        role,
+        operation,
+        outcome,
+        resource,
+        desired_generation,
+        stage,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)] // The fields are the deliberately closed event schema.
+fn emit_event<'a>(
+    event_code: &'static str,
+    severity: Severity,
+    role: &'static str,
+    operation: &'static str,
+    outcome: &'static str,
+    resource: Option<(&'a str, &'a str)>,
+    desired_generation: Option<u64>,
+    stage: Option<&'static str>,
+    message: Option<&'a str>,
 ) {
     let timestamp_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -108,6 +148,7 @@ pub fn emit<'a>(
         resource_id: resource.map(|value| value.1),
         desired_generation,
         stage,
+        message,
     };
     if FORMAT.load(Ordering::Relaxed) == 1 {
         if let Ok(encoded) = serde_json::to_string(&event) {
@@ -158,6 +199,7 @@ mod tests {
             resource_id: None,
             desired_generation: Some(9),
             stage: Some("reconcile"),
+            message: None,
         };
         let encoded = serde_json::to_string(&event).unwrap();
         assert!(!encoded.contains('\n'));
@@ -165,5 +207,15 @@ mod tests {
         let decoded: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded["event_code"], "serve.started");
         assert_eq!(decoded["desired_generation"], 9);
+        assert!(decoded.get("message").is_none());
+    }
+
+    #[test]
+    fn failure_messages_are_bounded_to_the_documented_limit() {
+        let long = "x".repeat(500);
+        let bounded = bounded_failure_message(&long);
+        assert_eq!(bounded.chars().count(), 240);
+        assert!(bounded.ends_with("..."));
+        assert_eq!(bounded_failure_message("short"), "short");
     }
 }

@@ -147,7 +147,8 @@ validates. `"wg0"` and 15-char names pass; 16-char names and
   under the `MAX_OWNER_TAG_LENGTH = 255` kernel `IFALIASZ` bound. Derived only
   from format version + the two IDs; never from a name or label; not a secret.
 - `FromStr` errors: `TooLong`, `UnknownFormat` (bad prefix or extra `:` part),
-  `Incomplete` (fewer than two parts), `InvalidIdentity` (non-UUID part).
+  `Incomplete` (fewer than two parts), `InvalidIdentity` (non-UUID part or a
+  non-canonical UUID spelling).
 - `matches()` requires both halves to match; `classify(Option<&str>)` maps an
   observed alias to `AliasMatch::Owned | Absent | ForeignInterface |
   ForeignInstallation | Unrelated`. Only `Owned` `proves_ownership()`; every

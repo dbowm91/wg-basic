@@ -61,7 +61,8 @@ pub use store::product::{
     MAX_LIVE_ENROLLMENT_CAPABILITIES_PER_CLIENT,
 };
 pub use store::{
-    PrincipalRecord, SessionRecord, StateStore, StoredSession, MAX_LIVE_SESSIONS_PER_PRINCIPAL,
+    IntegrityVerdict, PrincipalRecord, SessionRecord, StateStore, StoredSession,
+    MAX_LIVE_SESSIONS_PER_PRINCIPAL,
 };
 
 /// Current Unix time in seconds, the same clock every stored timestamp uses.

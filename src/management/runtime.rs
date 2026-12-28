@@ -503,7 +503,7 @@ impl ManagementRuntime {
             // behaving unexpectedly, which is a different fault from being down
             // and an operator needs to be able to tell them apart.
             Ok(_) => BackendProbe {
-                answered: false,
+                answered: true,
                 service: None,
             },
             Err(_) => BackendProbe {
@@ -961,6 +961,48 @@ mod tests {
             Some(AttemptDisposition::StateConflict)
         );
         assert!(matches!(conflict.error, Some(ManagementError::Conflict)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_pong_reply_still_proves_the_backend_answered() {
+        let temp = TempDir::new();
+        let state = sample_state(InterfaceId::new());
+        let (runtime, _generation) = prepared_runtime(&temp, state);
+        let socket = temp.socket();
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let payload = crate::protocol::read_frame(&mut stream).unwrap();
+            let request: crate::protocol::RequestEnvelope =
+                serde_json::from_slice(&payload).unwrap();
+            assert!(matches!(request.operation, RequestOperation::Ping));
+            let response = crate::protocol::ResponseEnvelope {
+                protocol_version: crate::protocol::PROTOCOL_VERSION,
+                request_id: request.request_id,
+                result: Ok(ResponseBody::NetworkPolicyApplied(
+                    crate::firewall::FirewallApplyReceipt {
+                        wireguard_interface: "wg0".parse().unwrap(),
+                        status: crate::reconcile::ApplyStatus::NoChange,
+                        actions: Vec::new(),
+                        forwarding_changed: false,
+                        table_changed: false,
+                        failure: None,
+                        warnings: Vec::new(),
+                    },
+                )),
+            };
+            let encoded = serde_json::to_vec(&response).unwrap();
+            crate::protocol::write_frame(&mut stream, &encoded).unwrap();
+        });
+
+        let probe = runtime.probe_backend();
+        server.join().unwrap();
+        assert!(
+            probe.answered,
+            "a valid non-Pong reply proves the backend answered"
+        );
+        assert_eq!(probe.service, None);
     }
 
     #[test]

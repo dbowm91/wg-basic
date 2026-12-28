@@ -52,6 +52,15 @@ use std::{
 
 pub use auth::{PrincipalRecord, SessionRecord, StoredSession, MAX_LIVE_SESSIONS_PER_PRINCIPAL};
 
+/// The read-only SQLite integrity verdict for an open state database.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IntegrityVerdict {
+    /// Whether `PRAGMA quick_check` returned `ok`.
+    pub quick_check_ok: bool,
+    /// Whether `pragma_foreign_key_check` found no unresolved references.
+    pub foreign_keys_ok: bool,
+}
+
 /// The authoritative unprivileged application-state store.
 pub struct StateStore {
     path: PathBuf,
@@ -155,6 +164,28 @@ impl StateStore {
         connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(StateError::database)
+    }
+
+    /// Runs the read-only SQLite integrity checks against the open database.
+    ///
+    /// `quick_check` looks for structural corruption and `foreign_key_check`
+    /// finds rows whose references no longer resolve; neither writes to the
+    /// database. A check that cannot run at all reports `false` rather than
+    /// `ok` so an unconfirmable verdict cannot be mistaken for a passing one.
+    pub fn integrity_verdict(&self) -> Result<IntegrityVerdict, StateError> {
+        let connection = self.lock()?;
+        let quick_check_ok = connection
+            .query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
+            .is_ok_and(|verdict| verdict == "ok");
+        let foreign_keys_ok = connection
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .is_ok_and(|failures| failures == 0);
+        Ok(IntegrityVerdict {
+            quick_check_ok,
+            foreign_keys_ok,
+        })
     }
 
     /// The path this store was opened from.

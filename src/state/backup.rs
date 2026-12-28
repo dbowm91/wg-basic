@@ -123,10 +123,21 @@ pub struct CandidateVerification {
 }
 
 /// Verifies the candidate without applying migrations or writing to it.
+///
+/// The report is produced for any readable candidate with a positive schema
+/// version, even when its integrity or foreign-key checks fail; those verdicts
+/// are reported as booleans so the caller can render them. A candidate that
+/// cannot be opened, or whose schema version is not positive, is refused as an
+/// error, matching restore validation.
 pub fn verify_candidate_readonly(candidate: &Path) -> Result<CandidateVerification, StateError> {
-    verify_candidate(candidate)?;
+    verify_candidate_path(candidate)?;
     let connection = open_read_only(candidate)?;
+    let integrity_ok = quick_check_ok(&connection).unwrap_or(false);
+    let foreign_keys_ok = matches!(any_row(&connection, "PRAGMA foreign_key_check"), Ok(false));
     let schema_version = user_version(&connection)?;
+    if schema_version <= 0 {
+        return Err(StateError::SchemaVersionInvalid(schema_version));
+    }
     let supported_schema_version = schema::supported_version();
     let installation_id = read_installation_id(&connection)?;
     let generation = read_generation(&connection)?;
@@ -136,8 +147,8 @@ pub fn verify_candidate_readonly(candidate: &Path) -> Result<CandidateVerificati
         generation,
         schema_version,
         supported_schema_version,
-        integrity_ok: true,
-        foreign_keys_ok: true,
+        integrity_ok,
+        foreign_keys_ok,
         would_migrate: schema_version < supported_schema_version,
         too_new: schema_version > supported_schema_version,
     })
@@ -590,7 +601,8 @@ pub fn validate_candidate(candidate: &Path) -> Result<(), StateError> {
     Ok(())
 }
 
-fn verify_candidate(candidate: &Path) -> Result<(), StateError> {
+/// Validates the candidate's path, ownership, permissions, and sidecars.
+fn verify_candidate_path(candidate: &Path) -> Result<(), StateError> {
     let metadata = crate::state::privacy::inspect(candidate, current_uid()).map_err(|_| {
         StateError::MissingParent {
             path: candidate.display().to_string(),
@@ -624,16 +636,17 @@ fn verify_candidate(candidate: &Path) -> Result<(), StateError> {
             return Err(StateError::Busy);
         }
     }
+    Ok(())
+}
 
+fn verify_candidate(candidate: &Path) -> Result<(), StateError> {
+    verify_candidate_path(candidate)?;
     let connection = open_read_only(candidate)?;
     // `quick_check` is enough to reject a malformed or truncated file, and it
     // runs against the read-only handle so a candidate is never written. It
     // runs before the header reads so a damaged file reports an integrity
     // failure rather than a generic SQLite error.
-    let verdict: String = connection
-        .query_row("PRAGMA quick_check", [], |row| row.get(0))
-        .map_err(|_| StateError::IntegrityCheckFailed)?;
-    if verdict != "ok" {
+    if !quick_check_ok(&connection).map_err(|_| StateError::IntegrityCheckFailed)? {
         return Err(StateError::IntegrityCheckFailed);
     }
     if any_row(&connection, "PRAGMA foreign_key_check")? {
@@ -644,6 +657,12 @@ fn verify_candidate(candidate: &Path) -> Result<(), StateError> {
         return Err(StateError::SchemaVersionInvalid(schema_version));
     }
     Ok(())
+}
+
+fn quick_check_ok(connection: &rusqlite::Connection) -> Result<bool, rusqlite::Error> {
+    connection
+        .query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
+        .map(|verdict| verdict == "ok")
 }
 
 /// Refuses a backup destination that is not a safe, new, private path.

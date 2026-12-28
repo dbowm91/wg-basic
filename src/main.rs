@@ -1702,11 +1702,58 @@ fn append_listen_port_check(
 }
 
 #[cfg(target_os = "linux")]
+fn classify_ipv4_forwarding(
+    required: bool,
+    value: Result<String, std::io::Error>,
+) -> (
+    wg_basic::doctor::DoctorDisposition,
+    &'static str,
+    String,
+    &'static str,
+) {
+    use wg_basic::doctor::DoctorDisposition as D;
+    match (required, value) {
+        (false, Ok(setting)) => (
+            D::Pass,
+            "IPv4 forwarding is not required by desired state",
+            format!("read-only procfs value {}", setting.trim()),
+            "none",
+        ),
+        (true, Ok(setting)) => match setting.trim() {
+            "1" => (
+                D::Pass,
+                "required IPv4 forwarding is enabled",
+                "read-only procfs value 1".to_owned(),
+                "none",
+            ),
+            "0" => (
+                D::Fail,
+                "desired network policy requires IPv4 forwarding, but it is disabled",
+                "read-only procfs value 0".to_owned(),
+                "enable IPv4 forwarding through host configuration; doctor did not write the setting",
+            ),
+            other => (
+                D::Unknown,
+                "IPv4 forwarding state could not be determined",
+                format!("read-only procfs value {other:?} is not 0 or 1"),
+                "inspect the host IPv4 forwarding setting and correct it if needed",
+            ),
+        },
+        (_, Err(_)) => (
+            D::Unknown,
+            "IPv4 forwarding state could not be read",
+            "the expected procfs setting is unavailable".to_owned(),
+            "run doctor on the Linux host that owns the WireGuard network",
+        ),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn append_forwarding_check(
     checks: &mut Vec<wg_basic::doctor::DoctorCheck>,
     snapshot: &wg_basic::state::StateDiagnostic,
 ) {
-    use wg_basic::doctor::{DoctorCheck, DoctorCheckId as Id, DoctorDisposition as D};
+    use wg_basic::doctor::{DoctorCheck, DoctorCheckId as Id};
     let required = snapshot
         .desired
         .state
@@ -1714,32 +1761,7 @@ fn append_forwarding_check(
         .as_ref()
         .is_some_and(|policy| policy.ipv4_forwarding_required);
     let value = std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward");
-    let (disposition, summary, evidence, remediation) = match (required, value) {
-        (false, Ok(setting)) => (
-            D::Pass,
-            "IPv4 forwarding is not required by desired state",
-            format!("read-only procfs value {}", setting.trim()),
-            "none",
-        ),
-        (true, Ok(setting)) if setting.trim() == "1" => (
-            D::Pass,
-            "required IPv4 forwarding is enabled",
-            "read-only procfs value 1".to_owned(),
-            "none",
-        ),
-        (true, Ok(_)) => (
-            D::Fail,
-            "desired network policy requires IPv4 forwarding, but it is disabled",
-            "read-only procfs value 0".to_owned(),
-            "enable IPv4 forwarding through host configuration; doctor did not write the setting",
-        ),
-        (_, Err(_)) => (
-            D::Unknown,
-            "IPv4 forwarding state could not be read",
-            "the expected procfs setting is unavailable".to_owned(),
-            "run doctor on the Linux host that owns the WireGuard network",
-        ),
-    };
+    let (disposition, summary, evidence, remediation) = classify_ipv4_forwarding(required, value);
     checks.push(DoctorCheck::new(
         Id::Forwarding,
         disposition,
@@ -2223,7 +2245,8 @@ fn run_windows_netd(
     )
 }
 
-/// Reads a password from standard input, trimming exactly one trailing newline.
+/// Reads a password from standard input, trimming one trailing newline
+/// (`\n`, plus an optional preceding `\r`).
 ///
 /// Only the trailing newline a terminal or `echo` adds is removed; every other
 /// byte is preserved, because a silently altered password is a credential the
@@ -2239,11 +2262,18 @@ fn read_password_from_stdin() -> Result<String, String> {
     std::io::stdin()
         .read_to_end(&mut bytes)
         .map_err(|_| "could not read the password from standard input".to_owned())?;
+    trim_stdin_password(bytes)
+}
+
+/// Trims at most one trailing newline (`\n`, plus an optional preceding `\r`).
+///
+/// Every other byte is preserved: a CR without an LF is part of the password.
+fn trim_stdin_password(mut bytes: Vec<u8>) -> Result<String, String> {
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
-    }
-    if bytes.last() == Some(&b'\r') {
-        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
     }
     String::from_utf8(bytes)
         .map_err(|_| "the password on standard input is not valid UTF-8".to_owned())
@@ -2502,6 +2532,9 @@ fn run_state_action(action: StateCommand) -> Result<(), String> {
                 .map_err(|error| error.to_string())?;
             let convergence = store.convergence().map_err(|error| error.to_string())?;
             let schema_version = store.schema_version().map_err(|error| error.to_string())?;
+            let integrity = store
+                .integrity_verdict()
+                .map_err(|error| error.to_string())?;
             println!("database:           {}", store.path().display());
             println!("schema version:     {schema_version}");
             println!("installation id:    {}", metadata.installation_id);
@@ -2522,7 +2555,22 @@ fn run_state_action(action: StateCommand) -> Result<(), String> {
                 "last outcome:       {}",
                 convergence.last_outcome.as_deref().unwrap_or("none")
             );
-            println!("integrity:          ok");
+            println!(
+                "integrity:          {}",
+                if integrity.quick_check_ok {
+                    "ok"
+                } else {
+                    "failed"
+                }
+            );
+            println!(
+                "foreign keys:       {}",
+                if integrity.foreign_keys_ok {
+                    "ok"
+                } else {
+                    "failed"
+                }
+            );
             println!("\nThis projection never includes private or preshared keys.");
             Ok(())
         }
@@ -2979,6 +3027,24 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
+    fn stdin_password_trimming_keeps_a_lone_trailing_carriage_return() {
+        assert_eq!(
+            trim_stdin_password(b"secret\r".to_vec()).unwrap(),
+            "secret\r"
+        );
+        assert_eq!(
+            trim_stdin_password(b"secret\r\n".to_vec()).unwrap(),
+            "secret"
+        );
+        assert_eq!(trim_stdin_password(b"secret\n".to_vec()).unwrap(), "secret");
+        assert_eq!(trim_stdin_password(b"secret".to_vec()).unwrap(), "secret");
+        assert_eq!(
+            trim_stdin_password(b"secret\n\n".to_vec()).unwrap(),
+            "secret\n"
+        );
+    }
+
+    #[test]
     fn cli_roles_parse_without_starting_services() {
         Cli::command().debug_assert();
         assert!(Cli::try_parse_from(["wg-basic", "serve"]).is_ok());
@@ -3042,6 +3108,32 @@ mod tests {
                 "{rejected}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ipv4_forwarding_observation_distinguishes_disabled_from_unreadable_and_malformed() {
+        use wg_basic::doctor::DoctorDisposition as D;
+
+        let unreadable = classify_ipv4_forwarding(
+            true,
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")),
+        );
+        assert_eq!(unreadable.0, D::Unknown);
+
+        let enabled = classify_ipv4_forwarding(true, Ok("1\n".to_owned()));
+        assert_eq!(enabled.0, D::Pass);
+
+        let disabled = classify_ipv4_forwarding(true, Ok("0\n".to_owned()));
+        assert_eq!(disabled.0, D::Fail);
+        assert_eq!(disabled.2, "read-only procfs value 0");
+
+        let malformed = classify_ipv4_forwarding(true, Ok("2\n".to_owned()));
+        assert_eq!(malformed.0, D::Unknown);
+        assert!(malformed.2.contains("\"2\""), "{:?}", malformed.2);
+
+        let not_required = classify_ipv4_forwarding(false, Ok("0\n".to_owned()));
+        assert_eq!(not_required.0, D::Pass);
     }
 
     #[cfg(target_os = "linux")]

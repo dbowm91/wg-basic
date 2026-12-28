@@ -23,7 +23,9 @@ Part of the [architecture overview](overview.md). Role internals live in
 - Global `--log-format human|json` (default `human`). Operational events go to
   **stderr**; command results stay on **stdout**. JSON mode emits one object
   per line; failure text goes through `operational::command_failure`
-  (`src/operational.rs`). The binary writes no log files.
+  (`src/operational.rs`), which emits a `command.failed` event carrying the
+  operator-facing reason in a bounded `message` field (JSON) or `wg-basic:
+  <message>` (human). The binary writes no log files.
 - Any `Err(String)` from a role prints via `command_failure` and exits **2**.
   Targets other than Linux, macOS, or Windows Server refuse with
   `network service roles require Linux, macOS, or Windows Server` (exit 2);
@@ -174,7 +176,9 @@ and leaves the active transaction for its owner to finish.
 ## `state` (inspection, backup, restore, purge)
 
 - `status`: opens the store, prints identifiers, generations, convergence,
-  and `integrity: ok`. Never prints keys or row contents.
+  and read-only `integrity` and `foreign keys` verdicts (`ok` or `failed` from
+  `PRAGMA quick_check` and `pragma_foreign_key_check`). Never prints keys or
+  row contents.
 - `backup <destination>`: consistent snapshot; destination must not exist;
   created owner-only. Output warns the file holds VPN keys and must never be
   committed. Emits `state.backup_completed`.
@@ -187,7 +191,10 @@ and leaves the active transaction for its owner to finish.
   `state.restore_completed`.
 - `verify <candidate>`: read-only check (installation id, generation,
   schema, integrity, foreign keys, would-migrate, too-new). Modifies
-  nothing, migrates nothing, with a keys warning.
+  nothing, migrates nothing, with a keys warning. A readable candidate with
+  failed integrity or foreign-key checks still prints the report; an
+  unreadable candidate or one with a non-positive schema version is refused
+  as an error.
 - `purge`: uninstall/reset. Guards, in order: acquire service lease +
   exclusive maintenance lease; read-only snapshot; `--confirm-installation-id`
   must equal the DB's id; desired network must be **disabled** (a configured

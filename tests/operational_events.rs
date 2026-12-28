@@ -230,3 +230,26 @@ fn long_running_role_events_are_stderr_only_and_json_is_line_delimited() {
         .lines()
         .any(|line| line.starts_with("INFO serve serve.started")));
 }
+
+#[test]
+fn a_json_command_failure_carries_a_bounded_reason_on_stderr() {
+    let scratch = Scratch::new();
+    let missing = scratch.path("missing").join("state.db");
+    let output = Command::new(BINARY)
+        .args(["--log-format", "json", "state", "status", "--state"])
+        .arg(&missing)
+        .output()
+        .expect("the binary runs");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty(), "failure output stays on stderr");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let event: serde_json::Value =
+        serde_json::from_str(stderr.trim()).expect("one JSON event line");
+    assert_eq!(event["event_code"], "command.failed");
+    assert_eq!(event["severity"], "error");
+    let message = event["message"]
+        .as_str()
+        .expect("the failure reason is carried in message");
+    assert!(!message.is_empty());
+    assert!(message.chars().count() <= 240);
+}

@@ -49,7 +49,7 @@ exits with `report.exit_code()`.
 | `Nftables` | read-only nftables plan completed (also Pass when nothing is managed) | — | — | plan did not complete |
 | `WireGuard` | Generic Netlink observation succeeded (also Pass when nothing is managed) | — | — | interface absent / probe incomplete |
 | `ListenPort` | observed port matches configured port | managed port differs from desired | — | ambiguous (no managed interface observed, or no configured value) |
-| `Forwarding` | forwarding not required, or required and `/proc/.../ip_forward == 1` | — | required but `0` (remediation: enable via host config; doctor did not write it) | procfs unreadable, or no snapshot |
+| `Forwarding` | forwarding not required, or required and `/proc/.../ip_forward == 1` | — | required but `0` (remediation: enable via host config; doctor did not write it) | procfs unreadable/malformed, or no snapshot |
 | `Ipv6Forwarding` | not required, or required and fixed global IPv6 forwarding is `1` | — | required but `0` (the global value remains enabled after policy disable) | procfs unreadable/malformed, or no snapshot |
 | `ServiceLease` | lease free | a serve process holds the lease | — | lease could not be inspected safely |
 | `HttpPolicy` | only emitted when `--http-bind` is given and the same `ServeConfig` policy `serve` uses accepts the bind/origin | — | policy rejected | — |
@@ -93,12 +93,14 @@ owns retention. `--log-format json|human` selects rendering.
 
 Closed schema: `timestamp_unix_ms`, `event_code`, `severity`
 (info/warn/error), `role`, `operation`, `outcome`, plus optional
-`resource_kind`, `resource_id`, `desired_generation`, `stage`. JSON is one
-object per line with no ANSI escapes; human form is
-`SEVERITY role event_code operation=… outcome=… …`. `command_failure` prints
-`wg-basic: <message>` (human) or a `command.failed` event (JSON); every CLI
-failure exits `2`. `netd.request_rejected` and `security.rate_limited` are
-rate-limited to one event per second.
+`resource_kind`, `resource_id`, `desired_generation`, `stage`, and `message`.
+`message` appears only on `command.failed` and carries the operator-facing
+failure reason bounded to 240 characters. JSON is one object per line with no
+ANSI escapes; human form is `SEVERITY role event_code operation=… outcome=…
+…`. `command_failure` prints `wg-basic: <message>` (human) or a
+`command.failed` event (JSON); every CLI failure exits `2`.
+`netd.request_rejected` and `security.rate_limited` are rate-limited to one
+event per second.
 
 | Event code | Emitted by |
 |---|---|
@@ -193,13 +195,16 @@ ordinary owner-tag rules, failing closed on foreign or same-name resources
 
 Read-only report — installation, generation, schema vs. supported schema,
 integrity, foreign-key status, `would_migrate`, `too_new` — without migrating
-or modifying the candidate. Output warns the file contains VPN credentials.
+or modifying the candidate. Output warns the file contains VPN credentials. A
+readable candidate with failed integrity or foreign-key checks still yields
+the report with `failed` verdicts; an unreadable candidate or one with a
+non-positive schema version is refused as an error.
 
 ## Disable / enable / purge
 
 `state status`, `network status`, and `state verify` are read-only projections
-(identifiers, generations, outcome categories, integrity verdicts — never
-keys or row contents). The mutating workflows are guarded as follows.
+(identifiers, generations, outcome categories, integrity/foreign-key verdicts
+— never keys or row contents). The mutating workflows are guarded as follows.
 
 ### `network disable` / `network enable` (schema v5 switch)
 
