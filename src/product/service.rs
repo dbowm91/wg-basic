@@ -29,7 +29,7 @@ use crate::{
     product::{
         allocator::{AddressRequest, AllocationContext, AllocationError},
         model::{
-            AdvertisedEndpoint, AuditAction, ClientEnabled, ClientLabel, DegradedCategory,
+            AdvertisedEndpoint, AuditAction, AuditResourceKind, ClientEnabled, ClientLabel,
             ProductClient, ProductMutationReceipt, ProductServer,
         },
     },
@@ -429,6 +429,12 @@ impl<'a> ProductService<'a> {
             default_client_route_policy,
         } = command;
 
+        if egress_interface == interface_name {
+            return Err(ProductError::InvalidServerSetup(
+                "the egress interface cannot be the tunnel interface",
+            ));
+        }
+
         let ipv4_prefix = match tunnel_prefix.network() {
             IpNet::V4(v4) => v4,
             IpNet::V6(_) => return Err(ProductError::Allocation(super::AllocationError::NotIpv4)),
@@ -585,6 +591,11 @@ impl<'a> ProductService<'a> {
         &self,
         command: AmneziaServerSetupCommand,
     ) -> Result<SetupResult, ProductError> {
+        if !cfg!(target_os = "linux") {
+            return Err(ProductError::InvalidAmneziaSetup(
+                "AmneziaWG is supported on Linux only",
+            ));
+        }
         command
             .amnezia_profile
             .validate()
@@ -680,18 +691,38 @@ impl<'a> ProductService<'a> {
                 }
 
                 policy.source_prefixes.push(tunnel_prefix.clone());
-                let wg_sources: Vec<_> = wg_interface.tunnel_prefixes.clone();
-                let wg_name = wg_interface.name.clone();
-                policy.tunnel_ingress = vec![
-                    crate::domain::TunnelIngressPolicy {
-                        interface: wg_name,
-                        source_prefixes: wg_sources,
-                    },
-                    crate::domain::TunnelIngressPolicy {
-                        interface: interface_name.clone(),
-                        source_prefixes: vec![tunnel_prefix.clone()],
-                    },
-                ];
+                // Tunnel ingress drives gateway forward/NAT rules only; a
+                // host-only policy must carry none, and a family whose
+                // forwarding is disabled must not be named as an ingress
+                // source.
+                if policy.mode == NetworkPolicyMode::Gateway {
+                    let wg_sources: Vec<_> = wg_interface
+                        .tunnel_prefixes
+                        .iter()
+                        .filter(|prefix| {
+                            (prefix.network().addr().is_ipv4() || policy.ipv6_forwarding_required)
+                                && policy.source_prefixes.contains(prefix)
+                        })
+                        .cloned()
+                        .collect();
+                    let wg_name = wg_interface.name.clone();
+                    let mut tunnel_ingress = Vec::new();
+                    if !wg_sources.is_empty() {
+                        tunnel_ingress.push(crate::domain::TunnelIngressPolicy {
+                            interface: wg_name,
+                            source_prefixes: wg_sources,
+                        });
+                    }
+                    if tunnel_prefix.network().addr().is_ipv4()
+                        && policy.source_prefixes.contains(&tunnel_prefix)
+                    {
+                        tunnel_ingress.push(crate::domain::TunnelIngressPolicy {
+                            interface: interface_name.clone(),
+                            source_prefixes: vec![tunnel_prefix.clone()],
+                        });
+                    }
+                    policy.tunnel_ingress = tunnel_ingress;
+                }
 
                 next.interfaces.push(DesiredInterface {
                     id: interface_id,
@@ -841,6 +872,7 @@ impl<'a> ProductService<'a> {
         let now = crate::state::now_seconds();
         validate_expiry(command.expires_at, now)?;
         validate_mtu(command.mtu)?;
+        validate_dns_servers(&command.dns_servers)?;
         if matches!(command.preshared_key, Some(PresharedKeyRequest::Clear)) {
             return Err(ProductError::InvalidPresharedKey);
         }
@@ -1051,6 +1083,9 @@ impl<'a> ProductService<'a> {
         }
         if let Some(Some(mtu)) = command.mtu {
             validate_mtu(Some(mtu))?;
+        }
+        if let Some(dns_servers) = &command.dns_servers {
+            validate_dns_servers(dns_servers)?;
         }
         let generated = match command.preshared_key {
             Some(PresharedKeyRequest::Generate) => {
@@ -1456,15 +1491,14 @@ impl<'a> ProductService<'a> {
         &self,
         principal_id: Option<crate::domain::PrincipalId>,
         resource_id: impl ToString,
-        category: DegradedCategory,
+        resource_kind: AuditResourceKind,
     ) -> Result<(), ProductError> {
-        let _ = category;
         self.store
             .append_audit_event(
                 principal_id,
                 ProductAudit {
                     action: AuditAction::EnforcementDegraded,
-                    resource_kind: crate::product::model::AuditResourceKind::Client,
+                    resource_kind,
                     resource_id: Some(resource_id.to_string()),
                 },
             )
@@ -1736,6 +1770,10 @@ pub enum ProductError {
     Allocation(#[from] super::AllocationError),
     #[error("the network policy mode is inconsistent with the rest of the setup: {0}")]
     InvalidNetworkPolicyMode(&'static str),
+    #[error("server setup is invalid: {0}")]
+    InvalidServerSetup(&'static str),
+    #[error("a client DNS server must be a unicast address")]
+    InvalidClientDnsServers,
     #[error("the client expiry is not in the future")]
     InvalidClientExpiry,
     #[error("the client MTU is outside 1280 through 9000")]
@@ -1762,6 +1800,16 @@ fn validate_expiry(expires_at: Option<i64>, now: i64) -> Result<(), ProductError
 fn validate_mtu(mtu: Option<u16>) -> Result<(), ProductError> {
     if mtu.is_some_and(|value| !(1280..=9000).contains(&value)) {
         return Err(ProductError::InvalidClientMtu);
+    }
+    Ok(())
+}
+
+fn validate_dns_servers(dns_servers: &[IpAddr]) -> Result<(), ProductError> {
+    if dns_servers
+        .iter()
+        .any(|address| address.is_unspecified() || address.is_multicast())
+    {
+        return Err(ProductError::InvalidClientDnsServers);
     }
     Ok(())
 }
@@ -1818,7 +1866,9 @@ impl ProductError {
             ProductError::InvalidNetworkPolicyMode(_) => StateError::Validation(
                 crate::domain::StateValidationError::NetworkPolicyModeInvalid,
             ),
-            ProductError::InvalidClientExpiry
+            ProductError::InvalidServerSetup(_)
+            | ProductError::InvalidClientDnsServers
+            | ProductError::InvalidClientExpiry
             | ProductError::InvalidClientMtu
             | ProductError::InvalidPresharedKey
             | ProductError::AmneziaAlreadyConfigured

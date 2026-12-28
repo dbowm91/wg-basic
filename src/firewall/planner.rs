@@ -21,7 +21,8 @@ pub(crate) struct TableObservation {
     pub(crate) rule_count: usize,
     pub(crate) chain_names: BTreeSet<String>,
     pub(crate) chains: BTreeMap<String, serde_json::Value>,
-    pub(crate) rules: BTreeMap<String, serde_json::Value>,
+    /// Rules grouped by owning chain, in kernel listing order.
+    pub(crate) rules: BTreeMap<String, Vec<serde_json::Value>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -212,10 +213,11 @@ pub(crate) fn expected_objects(
     hash: &str,
 ) -> (
     BTreeMap<String, serde_json::Value>,
-    BTreeMap<String, serde_json::Value>,
+    BTreeMap<String, Vec<serde_json::Value>>,
 ) {
     let mut chains = BTreeMap::new();
-    let mut rules = BTreeMap::new();
+    let mut forward_rules = Vec::new();
+    let mut postrouting_rules = Vec::new();
     chains.insert(
         "forward".to_owned(),
         serde_json::json!({
@@ -251,8 +253,7 @@ pub(crate) fn expected_objects(
         .enumerate()
     {
         let return_comment = format!("{owner}:rule:return:{index}:{hash}");
-        rules.insert(
-            return_comment.clone(),
+        forward_rules.push(
             serde_json::json!({
                 "family": "inet",
                 "table": TABLE_NAME,
@@ -285,8 +286,7 @@ pub(crate) fn expected_objects(
             }
         });
         let allow_comment = format!("{owner}:rule:allow:{index}:{hash}");
-        rules.insert(
-            allow_comment.clone(),
+        forward_rules.push(
             serde_json::json!({
                 "family": "inet",
                 "table": TABLE_NAME,
@@ -305,8 +305,7 @@ pub(crate) fn expected_objects(
         for (index, prefix) in policy.sorted_ipv4_prefixes().iter().enumerate() {
             let network = prefix.network();
             let nat_comment = format!("{owner}:rule:nat:{index}:{hash}");
-            rules.insert(
-                nat_comment.clone(),
+            postrouting_rules.push(
                 serde_json::json!({
                     "family": "inet",
                     "table": TABLE_NAME,
@@ -327,8 +326,7 @@ pub(crate) fn expected_objects(
         .enumerate()
     {
         let drop_comment = format!("{owner}:rule:drop:{index}:{hash}");
-        rules.insert(
-            drop_comment.clone(),
+        forward_rules.push(
             serde_json::json!({
                 "family": "inet",
                 "table": TABLE_NAME,
@@ -340,6 +338,13 @@ pub(crate) fn expected_objects(
                 ]
             }),
         );
+    }
+    let mut rules = BTreeMap::new();
+    if !forward_rules.is_empty() {
+        rules.insert("forward".to_owned(), forward_rules);
+    }
+    if !postrouting_rules.is_empty() {
+        rules.insert("postrouting".to_owned(), postrouting_rules);
     }
     (chains, rules)
 }
@@ -504,9 +509,14 @@ mod tests {
         let (interface, policy) = fixture();
         let hash = policy_hash(&policy, &interface);
         let (chains, mut rules) = expected_objects(&owner(), &policy, &interface, &hash);
-        rules
-            .get_mut(&format!("{}:rule:allow:0:{hash}", owner()))
-            .unwrap()["expr"][0]["match"]["right"] = serde_json::json!("wg-other");
+        let allow_comment = format!("{}:rule:allow:0:{hash}", owner());
+        let allow = rules
+            .get_mut("forward")
+            .unwrap()
+            .iter_mut()
+            .find(|rule| rule["comment"].as_str() == Some(allow_comment.as_str()))
+            .unwrap();
+        allow["expr"][0]["match"]["right"] = serde_json::json!("wg-other");
         let observation = FirewallObservation {
             forwarding_enabled: true,
             ipv6_forwarding_enabled: None,
@@ -529,6 +539,37 @@ mod tests {
                 .actions,
             vec![FirewallActionKind::ReplaceOwnedNftablesTable]
         );
+    }
+
+    #[test]
+    fn reordered_owned_rules_are_drift_even_when_counts_and_markers_match() {
+        let (interface, policy) = fixture();
+        let hash = policy_hash(&policy, &interface);
+        let (chains, mut rules) = expected_objects(&owner(), &policy, &interface, &hash);
+        rules.get_mut("forward").unwrap().reverse();
+        let observation = FirewallObservation {
+            forwarding_enabled: true,
+            ipv6_forwarding_enabled: None,
+            table: TableObservation {
+                present: true,
+                owned: true,
+                legacy_marker: false,
+                rule_markers: policy.rule_markers(&owner(), &hash, &interface),
+                chain_count: 2,
+                rule_count: rules.values().map(Vec::len).sum(),
+                chain_names: BTreeSet::from(["forward".to_owned(), "postrouting".to_owned()]),
+                chains,
+                rules,
+            },
+        };
+        assert_eq!(
+            plan_firewall(&owner(), &interface, Some(&policy), &observation)
+                .unwrap()
+                .summary
+                .actions,
+            vec![FirewallActionKind::ReplaceOwnedNftablesTable]
+        );
+        assert!(!matches_policy(&owner(), Some(&policy), &interface, &observation).unwrap());
     }
 
     #[test]
@@ -573,11 +614,13 @@ mod tests {
         );
         let allow_v6 = rules
             .values()
+            .flatten()
             .find(|rule| rule.to_string().contains("ip6"))
             .expect("IPv6 allow rule is rendered");
         assert!(allow_v6.to_string().contains("2001:db8:42::"));
         let nat_rules = rules
             .values()
+            .flatten()
             .filter(|rule| rule.to_string().contains("masquerade"))
             .collect::<Vec<_>>();
         assert_eq!(nat_rules.len(), 1);

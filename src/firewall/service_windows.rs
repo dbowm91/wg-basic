@@ -5,7 +5,7 @@
 
 use super::policy::{
     DesiredNetworkPolicy, FirewallActionKind, FirewallApplyReceipt, FirewallError, FirewallFailure,
-    FirewallPlanSummary, Ipv4Forwarding, NatMode,
+    FirewallPlanSummary, Ipv4Forwarding, Ipv6Forwarding, NatMode,
 };
 use crate::domain::{InstallationId, InterfaceName, NetworkPolicyMode};
 use crate::platform::windows::{self, DefaultRoute, ForwardingRecord, NatDecision, ObservedNat};
@@ -74,10 +74,7 @@ impl FirewallService {
         policy: Option<&DesiredNetworkPolicy>,
     ) -> Result<FirewallPlanSummary, FirewallError> {
         if let Some(policy) = policy {
-            policy.validate(wireguard_interface)?;
-            if policy.mode == NetworkPolicyMode::RoutedLan {
-                return Err(FirewallError::Unsupported);
-            }
+            validate_windows_policy(policy, wireguard_interface)?;
         }
         let live_ipv4 = wg_basic_win32_sys::ipv4_forwarding_enabled()
             .map_err(|_| FirewallError::BackendFailure)?;
@@ -111,10 +108,7 @@ impl FirewallService {
         policy: Option<&DesiredNetworkPolicy>,
     ) -> Result<FirewallApplyReceipt, FirewallError> {
         if let Some(policy) = policy {
-            policy.validate(wireguard_interface)?;
-            if policy.mode == NetworkPolicyMode::RoutedLan {
-                return Err(FirewallError::Unsupported);
-            }
+            validate_windows_policy(policy, wireguard_interface)?;
         }
         match policy {
             Some(policy) if policy.mode == NetworkPolicyMode::Gateway => {
@@ -452,6 +446,27 @@ fn verify_gateway(
     }
     wg_basic_win32_sys::filter_installed(filter_name, filter_port)
         .map_err(|_| FirewallError::BackendFailure)
+}
+
+/// Validates the shared policy against what the Windows backend can actually
+/// observe and apply.
+///
+/// M005 leaves IPv6 forwarding unchanged by gateway apply and the Win32
+/// observation reports it as not observed. Because the shared policy requires
+/// `Ipv6Forwarding::Required` with any IPv6 source prefix, accepting it here
+/// would report `Applied` without enabling or verifying it; refuse instead.
+fn validate_windows_policy(
+    policy: &DesiredNetworkPolicy,
+    wireguard_interface: &InterfaceName,
+) -> Result<(), FirewallError> {
+    policy.validate(wireguard_interface)?;
+    if policy.mode == NetworkPolicyMode::RoutedLan {
+        return Err(FirewallError::Unsupported);
+    }
+    if policy.ipv6_forwarding == Ipv6Forwarding::Required {
+        return Err(FirewallError::Unsupported);
+    }
+    Ok(())
 }
 
 fn failure_from(error: &FirewallError) -> FirewallFailure {

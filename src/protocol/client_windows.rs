@@ -13,13 +13,28 @@ pub fn request(
     operation: RequestOperation,
     request_id: u64,
 ) -> io::Result<ResponseBody> {
+    request_within(path, operation, request_id, CLIENT_IO_TIMEOUT)
+}
+
+/// Sends one request with an explicit transport timeout instead of the default
+/// client inactivity bound.
+///
+/// Callers that hold an outer wall-clock budget (the startup backend probe)
+/// pass the remaining budget so one stalled attempt cannot consume the whole
+/// wait.
+pub fn request_within(
+    path: impl AsRef<Path>,
+    operation: RequestOperation,
+    request_id: u64,
+    timeout: Duration,
+) -> io::Result<ResponseBody> {
     let name = path
         .as_ref()
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pipe name is not Unicode"))?;
     let mut stream = TimedPipe {
         file: wg_basic_win32_sys::connect_pipe(name)?,
-        timeout: CLIENT_IO_TIMEOUT,
+        timeout,
     };
     let request = RequestEnvelope {
         protocol_version: PROTOCOL_VERSION,

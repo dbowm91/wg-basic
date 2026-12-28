@@ -191,6 +191,9 @@ pub(crate) fn plan_execution(
         LinkLifecycle::Present => {
             let created = observed.ifindex.is_none();
             if created {
+                if observed.duplicate_owner_tag {
+                    return Err(ReconcileError::OwnerTagDuplicated);
+                }
                 if desired.ownership != OwnershipDeclaration::Managed {
                     return Err(ReconcileError::OwnershipRequired);
                 }
@@ -1136,6 +1139,29 @@ mod tests {
                 .any(|mutation| matches!(mutation, Mutation::CreateWireGuardLink { owner_tag } if *owner_tag == desired.owner_tag)),
             "a new link must be created carrying its durable owner tag"
         );
+    }
+
+    #[test]
+    fn a_duplicate_owner_tag_prevents_creating_a_second_tagged_link() {
+        let desired = desired();
+        let mut observed = ObservedManagedInterface {
+            interface: name(),
+            ifindex: None,
+            link_kind: None,
+            admin_up: None,
+            link_mtu: None,
+            addresses: Vec::new(),
+            routes: Vec::new(),
+            unsupported_route_count: 0,
+            interface_alias: None,
+            duplicate_owner_tag: true,
+            wireguard: None,
+        };
+        observed.duplicate_owner_tag = true;
+        assert!(matches!(
+            plan_execution(&desired, &observed, None),
+            Err(ReconcileError::OwnerTagDuplicated)
+        ));
     }
 
     #[test]

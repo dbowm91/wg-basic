@@ -10,18 +10,18 @@ use crate::{
 };
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
-/// Per-read inactivity bound. A trickling peer is separately bounded by the
-/// absolute frame deadline in the framing module.
+/// Per-operation inactivity bound. A trickling peer is separately bounded by
+/// the absolute frame deadline in the framing module, and a stalled response
+/// writer is bounded by the same per-write timeout.
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
-const PEEK_POLL: Duration = Duration::from_millis(10);
 
 pub struct SocketServer {
     listener: wg_basic_win32_sys::PipeListener,
@@ -84,8 +84,8 @@ impl SocketServer {
                         self.listener.disconnect();
                         continue;
                     }
-                    let mut stream = accepted.io;
-                    if self.handle_connection(&mut stream).is_err() {
+                    let stream = accepted.io;
+                    if self.handle_connection(&stream).is_err() {
                         crate::operational::emit(
                             "netd.request_rejected",
                             crate::operational::Severity::Warn,
@@ -121,11 +121,12 @@ impl SocketServer {
         Ok(())
     }
 
-    fn handle_connection(&self, stream: &mut File) -> io::Result<()> {
-        let payload = {
-            let mut reader = PeekingPipe { pipe: &*stream };
-            read_frame_within(&mut reader, FRAME_READ_DEADLINE)?
+    fn handle_connection(&self, stream: &File) -> io::Result<()> {
+        let mut peer = TimedPipe {
+            pipe: stream,
+            timeout: IO_TIMEOUT,
         };
+        let payload = read_frame_within(&mut peer, FRAME_READ_DEADLINE)?;
         let request = serde_json::from_slice::<RequestEnvelope>(&payload).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "malformed protocol request")
         })?;
@@ -141,7 +142,7 @@ impl SocketServer {
         );
         let encoded = serde_json::to_vec(&response)
             .map_err(|_| io::Error::other("could not encode protocol response"))?;
-        write_frame(stream, &encoded)
+        write_frame(&mut peer, &encoded)
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -149,44 +150,28 @@ impl SocketServer {
     }
 }
 
-/// Reads one byte stream from the named pipe without pulling more than the
-/// framing layer asks for.
+/// Applies the per-operation inactivity bound to the accepted pipe handle.
 ///
-/// The accepted handle is synchronous, so peeking first keeps the per-read
-/// inactivity timeout while still letting `read_frame_within` bound a peer
-/// that trickles the frame.
-struct PeekingPipe<'a> {
+/// The handle is opened for overlapped I/O, so both reads and writes are
+/// cancelled and reaped when the timeout expires instead of blocking the
+/// single-threaded accept loop forever.
+struct TimedPipe<'a> {
     pipe: &'a File,
+    timeout: Duration,
 }
 
-impl Read for PeekingPipe<'_> {
+impl Read for TimedPipe<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        let deadline = Instant::now() + IO_TIMEOUT;
-        loop {
-            match wg_basic_win32_sys::peek_pipe(self.pipe) {
-                Ok(Some(0)) => {
-                    if Instant::now() >= deadline {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "pipe read timed out",
-                        ));
-                    }
-                    thread::sleep(PEEK_POLL);
-                }
-                // A closed peer or available bytes both read through; a
-                // disconnect between peek and read is EOF, not an error.
-                Ok(_) => {
-                    return match self.pipe.read(buffer) {
-                        Ok(read) => Ok(read),
-                        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(0),
-                        Err(error) => Err(error),
-                    };
-                }
-                Err(error) => return Err(io::Error::other(error.to_string())),
-            }
-        }
+        wg_basic_win32_sys::read_pipe(self.pipe, buffer, self.timeout)
+    }
+}
+
+impl Write for TimedPipe<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        wg_basic_win32_sys::write_pipe(self.pipe, buffer, self.timeout)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }

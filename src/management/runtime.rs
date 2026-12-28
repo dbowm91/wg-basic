@@ -150,8 +150,12 @@ impl ManagementRuntime {
                 }
             }
             if let Some(error) = attempt.error {
-                let disposition = aggregate_disposition
-                    .or(attempt.disposition)
+                // The terminal attempt's own category explains this failure;
+                // an earlier non-converged aggregate status must not overwrite
+                // a later conflict or authorization refusal.
+                let disposition = attempt
+                    .disposition
+                    .or(aggregate_disposition)
                     .unwrap_or(AttemptDisposition::FailedBeforeMutation);
                 self.store.record_attempt_result(generation, &disposition)?;
                 crate::operational::emit(
@@ -1278,11 +1282,19 @@ mod tests {
         socket: &Path,
         statuses: Vec<AggregateStatus>,
     ) -> thread::JoinHandle<Vec<String>> {
+        start_scripted_netd(socket, statuses.into_iter().map(Ok).collect())
+    }
+
+    #[cfg(unix)]
+    fn start_scripted_netd(
+        socket: &Path,
+        replies: Vec<Result<AggregateStatus, crate::protocol::ProtocolError>>,
+    ) -> thread::JoinHandle<Vec<String>> {
         use std::os::unix::net::UnixListener;
         let listener = UnixListener::bind(socket).expect("bind fake netd socket");
         thread::spawn(move || {
             let mut seen = Vec::new();
-            for status in statuses {
+            for reply in replies {
                 let (mut stream, _) = listener.accept().expect("accept request");
                 let payload = crate::protocol::read_frame(&mut stream).expect("read request");
                 let request: crate::protocol::RequestEnvelope =
@@ -1294,35 +1306,40 @@ mod tests {
                 };
                 let interface = intent.desired_interface.interface.clone();
                 seen.push(interface.as_str().to_owned());
-                let body = InstallationNetworkApplyBody {
-                    installation_id: intent.installation_id,
-                    generation: intent.generation,
-                    status,
-                    interface: crate::reconcile::ApplyReceipt {
-                        interface: interface.clone(),
-                        status: crate::reconcile::ApplyStatus::NoChange,
-                        planned_actions: Vec::new(),
-                        completed_actions: 0,
-                        failed_action: None,
-                        failure: None,
-                        observed_after: None,
-                    },
-                    firewall: crate::firewall::FirewallApplyReceipt {
-                        wireguard_interface: interface,
-                        status: crate::reconcile::ApplyStatus::NoChange,
-                        actions: Vec::new(),
-                        forwarding_changed: false,
-                        table_changed: false,
-                        failure: None,
-                        warnings: Vec::new(),
-                    },
-                    failed_layer: None,
-                    observed_after: true,
+                let result = match reply {
+                    Ok(status) => Ok(ResponseBody::InstallationNetworkApplied(
+                        InstallationNetworkApplyBody {
+                            installation_id: intent.installation_id,
+                            generation: intent.generation,
+                            status,
+                            interface: crate::reconcile::ApplyReceipt {
+                                interface: interface.clone(),
+                                status: crate::reconcile::ApplyStatus::NoChange,
+                                planned_actions: Vec::new(),
+                                completed_actions: 0,
+                                failed_action: None,
+                                failure: None,
+                                observed_after: None,
+                            },
+                            firewall: crate::firewall::FirewallApplyReceipt {
+                                wireguard_interface: interface,
+                                status: crate::reconcile::ApplyStatus::NoChange,
+                                actions: Vec::new(),
+                                forwarding_changed: false,
+                                table_changed: false,
+                                failure: None,
+                                warnings: Vec::new(),
+                            },
+                            failed_layer: None,
+                            observed_after: true,
+                        },
+                    )),
+                    Err(error) => Err(error),
                 };
                 let response = crate::protocol::ResponseEnvelope {
                     protocol_version: crate::protocol::PROTOCOL_VERSION,
                     request_id,
-                    result: Ok(ResponseBody::InstallationNetworkApplied(body)),
+                    result,
                 };
                 let encoded = serde_json::to_vec(&response).expect("encode response");
                 crate::protocol::write_frame(&mut stream, &encoded).expect("write response");
@@ -1406,6 +1423,36 @@ mod tests {
         assert_eq!(
             convergence.last_outcome.as_deref(),
             Some("verification_failed")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_error_disposition_is_recorded_instead_of_the_earlier_aggregate_status() {
+        let temp = TempDir::new();
+        let state = two_interface_state(InterfaceId::new(), InterfaceId::new());
+        let (runtime, generation) = prepared_runtime(&temp, state);
+        let server = start_scripted_netd(
+            &temp.socket(),
+            vec![
+                Ok(AggregateStatus::VerificationFailed),
+                Err(crate::protocol::ProtocolError::Conflict),
+            ],
+        );
+
+        let result = runtime.reconcile_current();
+        assert!(matches!(result, Err(ManagementError::Conflict)));
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["wg0".to_owned(), "wg1".to_owned()]
+        );
+        let convergence = runtime.store().convergence().unwrap();
+        assert_eq!(convergence.last_converged_generation, None);
+        assert_eq!(convergence.last_attempted_generation, Some(generation));
+        assert_eq!(
+            convergence.last_outcome.as_deref(),
+            Some("state_conflict"),
+            "the terminal conflict wins over the earlier verification failure"
         );
     }
 

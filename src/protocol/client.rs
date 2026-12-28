@@ -9,16 +9,31 @@ use super::wire::{
     ProtocolError, RequestEnvelope, RequestOperation, ResponseBody, ResponseEnvelope,
     PROTOCOL_VERSION,
 };
-use std::{io, os::unix::net::UnixStream, path::Path};
+use std::{io, os::unix::net::UnixStream, path::Path, time::Duration};
 
 pub fn request(
     path: impl AsRef<Path>,
     operation: RequestOperation,
     request_id: u64,
 ) -> io::Result<ResponseBody> {
+    request_within(path, operation, request_id, CLIENT_IO_TIMEOUT)
+}
+
+/// Sends one request with an explicit transport timeout instead of the default
+/// client inactivity bound.
+///
+/// Callers that hold an outer wall-clock budget (the startup backend probe)
+/// pass the remaining budget so one stalled attempt cannot consume the whole
+/// wait.
+pub fn request_within(
+    path: impl AsRef<Path>,
+    operation: RequestOperation,
+    request_id: u64,
+    timeout: Duration,
+) -> io::Result<ResponseBody> {
     let mut stream = UnixStream::connect(path)?;
-    stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
     let request = RequestEnvelope {
         protocol_version: PROTOCOL_VERSION,
         request_id,

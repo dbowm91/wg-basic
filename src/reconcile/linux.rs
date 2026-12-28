@@ -312,18 +312,7 @@ impl LinuxNetlinkSession {
         }
         addresses.sort_by_key(ToString::to_string);
 
-        let scoped_query = RouteMessageBuilder::<IpAddr>::new()
-            .output_interface(ifindex)
-            .build();
-        let mut collected = collect_routes_for_ifindex(handle, scoped_query, ifindex).await?;
-        // Kernels that ignore RTA_OIF on a dump may still return routes in the
-        // scoped request; userspace always filters by ifindex. An empty result
-        // with no netlink messages at all may mean the filter was dropped, so
-        // fall back to the full main-table walk used before this optimization.
-        if !collected.saw_netlink_message {
-            collected =
-                collect_routes_for_ifindex(handle, RouteMessage::default(), ifindex).await?;
-        }
+        let collected = collect_routes_for_ifindex(handle, ifindex).await?;
         let mut routes = collected.routes;
         let unsupported_route_count = collected.unsupported_route_count;
         routes.sort_by_key(|route| {
@@ -544,34 +533,79 @@ impl LinuxNetlinkSession {
 struct CollectedRoutes {
     routes: Vec<ObservedRoute>,
     unsupported_route_count: usize,
-    /// True when the stream delivered at least one route netlink message.
-    saw_netlink_message: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RouteShape {
+    Supported,
+    Unsupported,
+    Unrelated,
+}
+
+/// Classifies one dumped route relative to a managed interface.
+///
+/// Only main-table unicast routes with an explicit output interface and
+/// optional same-family gateway are representable. Policy-table, multipath,
+/// metric-bearing, and non-unicast routes are counted as unsupported instead
+/// of being silently skipped; local-table routes are kernel-generated and
+/// excluded. A route can select the interface either through a top-level
+/// output interface or through a multipath next hop.
+fn classify_route(message: &RouteMessage, ifindex: u32) -> RouteShape {
+    if !route_uses_interface(message, ifindex) {
+        return RouteShape::Unrelated;
+    }
+    let table = route_table(message);
+    if table == 255 {
+        return RouteShape::Unrelated;
+    }
+    if table != 254
+        || message.header.kind != RouteType::Unicast
+        || message.attributes.iter().any(|attribute| {
+            matches!(
+                attribute,
+                RouteAttribute::MultiPath(_)
+                    | RouteAttribute::Metrics(_)
+                    | RouteAttribute::Priority(_)
+            )
+        })
+    {
+        return RouteShape::Unsupported;
+    }
+    RouteShape::Supported
+}
+
+fn route_uses_interface(message: &RouteMessage, ifindex: u32) -> bool {
+    message.attributes.iter().any(|attribute| match attribute {
+        RouteAttribute::Oif(index) => *index == ifindex,
+        RouteAttribute::MultiPath(next_hops) => next_hops
+            .iter()
+            .any(|next_hop| next_hop.interface_index == ifindex),
+        _ => false,
+    })
 }
 
 async fn collect_routes_for_ifindex(
     handle: &Handle,
-    query: RouteMessage,
     ifindex: u32,
 ) -> Result<CollectedRoutes, ReconcileError> {
     let mut routes = Vec::new();
     let mut unsupported_route_count = 0;
-    let mut saw_netlink_message = false;
-    let mut route_stream = handle.route().get(query).execute();
+    // A full dump is required: a scoped RTM_GETROUTE query reports only the
+    // main table's best routes and hides policy-table, multipath, and
+    // metric-bearing routes that must still be observed as unsupported shapes.
+    let mut route_stream = handle.route().get(RouteMessage::default()).execute();
     while let Some(message) = route_stream
         .try_next()
         .await
         .map_err(|_| ReconcileError::BackendFailure)?
     {
-        saw_netlink_message = true;
-        if route_output_interface(&message) != Some(ifindex) {
-            continue;
-        }
-        if route_table(&message) != 254 {
-            continue;
-        }
-        if message.header.kind != RouteType::Unicast {
-            unsupported_route_count += 1;
-            continue;
+        match classify_route(&message, ifindex) {
+            RouteShape::Unrelated => continue,
+            RouteShape::Unsupported => {
+                unsupported_route_count += 1;
+                continue;
+            }
+            RouteShape::Supported => {}
         }
         if let Some(route) = route_from_message(&message) {
             routes.push(route);
@@ -585,7 +619,6 @@ async fn collect_routes_for_ifindex(
     Ok(CollectedRoutes {
         routes,
         unsupported_route_count,
-        saw_netlink_message,
     })
 }
 
@@ -812,6 +845,7 @@ mod tests {
     use super::*;
     use crate::wireguard::amnezia_uapi::AmneziaUapiError;
     use crate::wireguard::WireGuardValidationError;
+    use rtnetlink::RouteNextHopBuilder;
 
     #[test]
     fn amnezia_uapi_failures_keep_their_category() {
@@ -834,5 +868,99 @@ mod tests {
     fn a_batched_failure_offset_maps_to_the_batch_mutation_index() {
         let failure = batch_error(2, 1, ReconcileError::BackendFailure);
         assert_eq!(failure.index, 3);
+    }
+
+    fn route_with_interface(ifindex: u32) -> RouteMessage {
+        RouteMessageBuilder::<IpAddr>::new()
+            .destination_prefix(IpAddr::V4(Ipv4Addr::new(10, 8, 0, 0)), 24)
+            .unwrap()
+            .output_interface(ifindex)
+            .build()
+    }
+
+    #[test]
+    fn route_shape_classification_excludes_local_and_flags_unsupported_shapes() {
+        let managed = 7;
+        let supported = route_with_interface(managed);
+        assert_eq!(classify_route(&supported, managed), RouteShape::Supported);
+
+        let other_interface = route_with_interface(8);
+        assert_eq!(
+            classify_route(&other_interface, managed),
+            RouteShape::Unrelated
+        );
+
+        let local_table = RouteMessageBuilder::<IpAddr>::new()
+            .destination_prefix(IpAddr::V4(Ipv4Addr::new(10, 8, 0, 1)), 32)
+            .unwrap()
+            .output_interface(managed)
+            .table_id(255)
+            .build();
+        assert_eq!(
+            classify_route(&local_table, managed),
+            RouteShape::Unrelated,
+            "local-table routes are excluded, not counted as unsupported"
+        );
+
+        let policy_table = RouteMessageBuilder::<IpAddr>::new()
+            .destination_prefix(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 0)), 24)
+            .unwrap()
+            .output_interface(managed)
+            .table_id(100)
+            .build();
+        assert_eq!(
+            classify_route(&policy_table, managed),
+            RouteShape::Unsupported
+        );
+
+        let multipath = RouteMessageBuilder::<IpAddr>::new()
+            .destination_prefix(IpAddr::V4(Ipv4Addr::new(10, 10, 0, 0)), 24)
+            .unwrap()
+            .multipath(vec![
+                RouteNextHopBuilder::new_ipv4().interface(managed).build(),
+                RouteNextHopBuilder::new_ipv4().interface(9).build(),
+            ])
+            .build();
+        assert_eq!(
+            classify_route(&multipath, managed),
+            RouteShape::Unsupported,
+            "multipath next hops select the interface and are still unsupported"
+        );
+        let multipath_other = RouteMessageBuilder::<IpAddr>::new()
+            .destination_prefix(IpAddr::V4(Ipv4Addr::new(10, 11, 0, 0)), 24)
+            .unwrap()
+            .multipath(vec![RouteNextHopBuilder::new_ipv4().interface(9).build()])
+            .build();
+        assert_eq!(
+            classify_route(&multipath_other, managed),
+            RouteShape::Unrelated
+        );
+
+        let mut with_metrics = route_with_interface(managed);
+        with_metrics
+            .attributes
+            .push(RouteAttribute::Metrics(Vec::new()));
+        assert_eq!(
+            classify_route(&with_metrics, managed),
+            RouteShape::Unsupported
+        );
+
+        let with_priority = RouteMessageBuilder::<IpAddr>::new()
+            .destination_prefix(IpAddr::V4(Ipv4Addr::new(10, 12, 0, 0)), 24)
+            .unwrap()
+            .output_interface(managed)
+            .priority(100)
+            .build();
+        assert_eq!(
+            classify_route(&with_priority, managed),
+            RouteShape::Unsupported
+        );
+
+        let mut non_unicast = route_with_interface(managed);
+        non_unicast.header.kind = RouteType::Local;
+        assert_eq!(
+            classify_route(&non_unicast, managed),
+            RouteShape::Unsupported
+        );
     }
 }

@@ -408,10 +408,10 @@ impl FirewallService {
     /// a valid, empty rules file, and PF never destroys an anchor object
     /// anyway — the kernel accumulates them.
     ///
-    /// A file the product **cannot read** is not evidence of anything: the
-    /// product does not claim a residue it did not observe, and it does not
-    /// remove an anchor it cannot prove it owns. A process that cannot read
-    /// the anchor file could not have written it either.
+    /// Genuine absence is reported as `Nothing`. A file or packet filter
+    /// that cannot be read is an apply failure, never evidence that nothing is
+    /// loaded: only a successfully read, non-product file or anchor can be
+    /// reported as foreign or empty.
     fn release_managed_anchor(
         &self,
         installation_id: InstallationId,
@@ -419,7 +419,7 @@ impl FirewallService {
         let anchor = pf::anchor_name(installation_id);
         let file = match pfctl::read_anchor_file(&anchor) {
             Ok(file) => file,
-            Err(_) => return Ok(AnchorRelease::Nothing),
+            Err(error) => return Err(map_apply_error(error)),
         };
         let owns = file
             .as_deref()
@@ -431,11 +431,12 @@ impl FirewallService {
         }
         // The file is not the product's, or there is no file at all. Anything
         // the anchor still holds belongs to somebody else, and the product
-        // does not remove it. A packet filter that cannot be read is not
-        // evidence of residue either.
+        // does not remove it. A genuine absence observation is `Nothing`;
+        // every other observation error is an apply failure.
         let observation = match pfctl::observe(&anchor) {
             Ok(observation) => observation,
-            Err(_) => return Ok(AnchorRelease::Nothing),
+            Err(pfctl::ObservationError::AnchorAbsent) => return Ok(AnchorRelease::Nothing),
+            Err(error) => return Err(map_observation_error(error)),
         };
         let holds_rules = observation
             .anchor_filter

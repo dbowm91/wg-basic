@@ -37,9 +37,9 @@ pub use auth::AuthorizationPolicy;
 pub use auth_windows::AuthorizationPolicy;
 pub use capability::{CapabilityState, NetworkCapabilitySnapshot};
 #[cfg(unix)]
-pub use client::request;
+pub use client::{request, request_within};
 #[cfg(windows)]
-pub use client_windows::request;
+pub use client_windows::{request, request_within};
 pub use framing::{read_frame, write_frame, MAX_FRAME_SIZE};
 #[cfg(unix)]
 pub use socket::SocketServer;

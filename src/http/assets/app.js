@@ -49,7 +49,7 @@
 
   function isPlaceholderEndpoint(value) {
     const endpoint = value.trim().toLowerCase();
-    return !endpoint || /example\.(com|org|net|test)/.test(endpoint);
+    return !endpoint || /(?:^|\.)example\.(?:com|org|net|test)(?::\d+)?$/.test(endpoint);
   }
 
   function refreshEndpointWarning() {
@@ -369,7 +369,6 @@
 
   async function submitSetup(event) {
     event.preventDefault(); clearBanner();
-    applyRemoteAccessPreset();
     const data = form("setup-form");
     if (isPlaceholderEndpoint(data.advertised_endpoint)) {
       message("Set a real public endpoint before saving.", "danger");

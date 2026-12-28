@@ -2035,7 +2035,7 @@ async fn a_backend_outage_after_commit_is_committed_but_degraded_and_restart_con
         .record_degraded_enforcement(
             Some(installation.principal),
             degraded.client.client_id,
-            degraded.receipt.enforcement.degraded_category().unwrap(),
+            wg_basic::product::AuditResourceKind::Client,
         )
         .expect("record the degraded outcome");
     let events = installation.store.audit_events(50).unwrap();

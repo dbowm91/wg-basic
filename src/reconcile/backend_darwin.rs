@@ -643,25 +643,14 @@ impl DarwinNetworkBackend {
             self.forget(interface.as_str());
             return Ok(());
         }
-        let proven = prove_ownership(&runtime, true).is_proven();
-        let supervised = self.stop_supervised(interface.as_str())?;
-        let stopped_by_receipt = if supervised {
-            false
-        } else {
-            stop_helper_by_receipt(&runtime)?
-        };
-        if proven || supervised || stopped_by_receipt {
-            self.wait_for_teardown(registry, interface, &runtime.utun_name)
-        } else {
-            // Nothing of ours is left that could release the device or prove
-            // it ours. Drop the stale claim so the next observation starts
-            // clean.
-            registry
-                .remove(interface)
-                .map_err(|_| ReconcileError::BackendFailure)?;
-            self.forget(interface.as_str());
-            Ok(())
+        if !self.stop_supervised(interface.as_str())? {
+            stop_helper_by_receipt(&runtime)?;
         }
+        // The device was observed present, so the receipt may be dropped only
+        // after the kernel device is observed to disappear. Even when no
+        // matching helper remains to signal, the receipt is the only durable
+        // ownership proof and must be kept for retry on timeout.
+        self.wait_for_teardown(registry, interface, &runtime.utun_name)
     }
 
     /// Forgets the retained desired state of one logical interface.

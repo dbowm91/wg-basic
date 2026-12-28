@@ -330,6 +330,8 @@ impl ProductFailure {
             ProductError::Key(_) => Self::Invalid,
             ProductError::Allocation(_) => Self::AddressUnavailable,
             ProductError::InvalidNetworkPolicyMode(_)
+            | ProductError::InvalidServerSetup(_)
+            | ProductError::InvalidClientDnsServers
             | ProductError::InvalidClientExpiry
             | ProductError::InvalidClientMtu
             | ProductError::InvalidPresharedKey
@@ -1017,21 +1019,28 @@ pub fn spawn(config: WorkerConfig) -> Result<WorkerStartup, ManagementError> {
 /// before it sends a request, so a platform that does not need the wait
 /// neither probes nor sleeps.
 fn wait_for_backend(socket: &Path, budget: Duration) -> bool {
-    use crate::protocol::{request, RequestOperation, ResponseBody};
+    use crate::protocol::{request_within, RequestOperation, ResponseBody};
     let deadline = std::time::Instant::now() + budget;
     loop {
-        if std::time::Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
             return false;
         }
-        if request(socket, RequestOperation::InspectCapabilities, u64::MAX)
-            .is_ok_and(|response| matches!(response, ResponseBody::Capabilities(_)))
+        if request_within(
+            socket,
+            RequestOperation::InspectCapabilities,
+            u64::MAX,
+            remaining,
+        )
+        .is_ok_and(|response| matches!(response, ResponseBody::Capabilities(_)))
         {
             return true;
         }
-        if std::time::Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
             return false;
         }
-        thread::sleep(BACKEND_PROBE_INTERVAL);
+        thread::sleep(BACKEND_PROBE_INTERVAL.min(remaining));
     }
 }
 
@@ -1795,6 +1804,28 @@ mod tests {
             &absent_socket(&temp),
             Duration::from_millis(200)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_startup_wait_bounds_a_stalled_backend_probe() {
+        use std::os::unix::net::UnixListener;
+        let temp = TempDir::new();
+        let socket = temp.path.join("stalled-netd.sock");
+        let listener = UnixListener::bind(&socket).expect("bind stalled socket");
+        let stall = thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                thread::sleep(Duration::from_secs(1));
+            }
+        });
+        let started = std::time::Instant::now();
+        assert!(!wait_for_backend(&socket, Duration::from_millis(100)));
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "a stalled probe must not outlive the startup budget: {:?}",
+            started.elapsed()
+        );
+        stall.join().unwrap();
     }
 
     #[tokio::test]

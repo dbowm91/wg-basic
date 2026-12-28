@@ -394,6 +394,24 @@ fn setup_validates_an_explicit_server_address_against_the_tunnel_pool() {
     );
 }
 
+fn amnezia_command(
+    service: &ProductService<'_>,
+    store: &StateStore,
+    prefix: &str,
+) -> AmneziaServerSetupCommand {
+    AmneziaServerSetupCommand {
+        principal_id: admin(service),
+        expected_generation: store.current_generation().unwrap(),
+        interface_name: "awg0".parse().unwrap(),
+        tunnel_prefix: NetworkPrefix::new(prefix.parse().unwrap()),
+        listen_port: 51821,
+        advertised_endpoint: wg_basic::product::AdvertisedEndpoint::new("vpn.example.com", 51821)
+            .unwrap(),
+        amnezia_profile: wg_basic::domain::AmneziaInterfaceProfile::recommended(),
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn amnezia_setup_refuses_a_tunnel_prefix_that_overlaps_an_existing_pool() {
     for prefix in ["10.8.0.0/25", "10.8.0.0/24"] {
@@ -424,6 +442,139 @@ fn amnezia_setup_refuses_a_tunnel_prefix_that_overlaps_an_existing_pool() {
             "a refused AmneziaWG setup commits nothing"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn amnezia_setup_after_host_only_keeps_ingress_empty() {
+    let Setup { store, .. } = setup(|command| {
+        command.ipv4_forwarding_required = false;
+        command.ipv6_forwarding_required = false;
+        command.masquerade = false;
+        command.mode = Some(NetworkPolicyMode::HostOnly);
+    });
+    let service = service(&store);
+    let command = amnezia_command(&service, &store, "10.9.0.0/24");
+    service
+        .setup_amnezia_server(command)
+        .expect("AmneziaWG setup is valid beside a host-only policy");
+    let state = store.load().unwrap().state;
+    assert_eq!(state.interfaces.len(), 2);
+    let policy = state.network_policy.as_ref().unwrap();
+    assert_eq!(policy.mode, NetworkPolicyMode::HostOnly);
+    assert!(
+        policy.tunnel_ingress.is_empty(),
+        "host-only policies carry no gateway ingress"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn amnezia_setup_with_ipv6_pool_without_forwarding_omits_ipv6_ingress() {
+    let Setup { store, .. } = setup(|command| {
+        command.ipv6_tunnel_prefix = Some(NetworkPrefix::new("2001:db8:42::/64".parse().unwrap()));
+        command.ipv6_forwarding_required = false;
+    });
+    let service = service(&store);
+    let command = amnezia_command(&service, &store, "10.9.0.0/24");
+    service
+        .setup_amnezia_server(command)
+        .expect("an IPv6 pool without forwarding must not block AmneziaWG setup");
+    let state = store.load().unwrap().state;
+    assert_eq!(state.interfaces.len(), 2);
+    let policy = state.network_policy.as_ref().unwrap();
+    assert_eq!(policy.mode, NetworkPolicyMode::Gateway);
+    assert_eq!(policy.tunnel_ingress.len(), 2);
+    for entry in &policy.tunnel_ingress {
+        assert!(
+            entry
+                .source_prefixes
+                .iter()
+                .all(|prefix| prefix.network().addr().is_ipv4()),
+            "IPv6 ingress requires IPv6 forwarding: {entry:?}"
+        );
+    }
+    let wireguard = policy
+        .tunnel_ingress
+        .iter()
+        .find(|entry| entry.interface.as_str() == "wg0")
+        .expect("wireguard ingress entry");
+    assert_eq!(
+        wireguard.source_prefixes,
+        vec![NetworkPrefix::new("10.8.0.0/24".parse().unwrap())]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn amnezia_setup_with_ipv6_forwarding_keeps_wireguard_v6_ingress_and_amnezia_v4_only() {
+    let Setup { store, .. } = setup(|command| {
+        command.ipv6_tunnel_prefix = Some(NetworkPrefix::new("2001:db8:42::/64".parse().unwrap()));
+        command.ipv6_forwarding_required = true;
+    });
+    let service = service(&store);
+    let command = amnezia_command(&service, &store, "10.9.0.0/24");
+    service
+        .setup_amnezia_server(command)
+        .expect("AmneziaWG setup beside an IPv6-forwarding gateway");
+    let state = store.load().unwrap().state;
+    let policy = state.network_policy.as_ref().unwrap();
+    assert_eq!(policy.tunnel_ingress.len(), 2);
+    let wireguard = policy
+        .tunnel_ingress
+        .iter()
+        .find(|entry| entry.interface.as_str() == "wg0")
+        .expect("wireguard ingress entry");
+    assert!(
+        wireguard
+            .source_prefixes
+            .iter()
+            .any(|prefix| prefix.network().addr().is_ipv6()),
+        "the WireGuard entry keeps its IPv6 pool when IPv6 forwarding is required"
+    );
+    let amnezia = policy
+        .tunnel_ingress
+        .iter()
+        .find(|entry| entry.interface.as_str() == "awg0")
+        .expect("amnezia ingress entry");
+    assert_eq!(amnezia.source_prefixes.len(), 1);
+    assert!(amnezia.source_prefixes[0].network().addr().is_ipv4());
+}
+
+#[test]
+fn amnezia_setup_is_gated_to_linux() {
+    let Setup { store, .. } = setup(|_| {});
+    let service = service(&store);
+    let generation = store.current_generation().unwrap();
+    let result = service.setup_amnezia_server(amnezia_command(&service, &store, "10.9.0.0/24"));
+    if cfg!(target_os = "linux") {
+        result.expect("AmneziaWG is supported on Linux");
+    } else {
+        assert!(
+            matches!(result, Err(ProductError::InvalidAmneziaSetup(_))),
+            "{result:?}"
+        );
+        assert_eq!(store.load().unwrap().state.interfaces.len(), 1);
+        assert_eq!(store.current_generation().unwrap(), generation);
+    }
+}
+
+#[test]
+fn setup_refuses_an_egress_interface_that_is_the_tunnel_interface() {
+    let scratch = Scratch::new("setup-egress-is-tunnel");
+    let store = store_at(&scratch);
+    let command = setup_command(&scratch, |command| {
+        command.interface_name = "wg0".parse().unwrap();
+        command.egress_interface = "wg0".parse().unwrap();
+    });
+    let generation = store.current_generation().unwrap();
+    let error = service(&store).setup_server(command).unwrap_err();
+    assert!(
+        matches!(error, ProductError::InvalidServerSetup(_)),
+        "{error:?}"
+    );
+    assert_eq!(store.current_generation().unwrap(), generation);
+    assert!(store.load().unwrap().state.interfaces.is_empty());
 }
 
 #[test]
@@ -977,6 +1128,56 @@ fn update_changes_label_dns_keepalive_and_route_policy_without_rotating_keys() {
 }
 
 #[test]
+fn invalid_client_dns_is_refused_without_committing() {
+    let Setup { store, .. } = setup(|_| {});
+    let service = service(&store);
+    let server = service.server().unwrap().expect("configured server");
+    let generation = store.current_generation().unwrap();
+    for dns_servers in [
+        vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED)],
+        vec![IpAddr::V6("ff02::1".parse().unwrap())],
+    ] {
+        let result = service.create_client(ClientCreateCommand {
+            principal_id: admin(&service),
+            expected_generation: generation,
+            interface_id: server.interface_id,
+            label: ClientLabel::new("bad-dns").unwrap(),
+            requested_address: None,
+            requested_ipv6_address: None,
+            route_policy: None,
+            dns_servers,
+            client_keepalive_seconds: None,
+            expires_at: None,
+            preshared_key: None,
+            mtu: None,
+            client_public_key: None,
+        });
+        assert!(
+            matches!(result, Err(ProductError::InvalidClientDnsServers)),
+            "{result:?}"
+        );
+        assert_eq!(store.current_generation().unwrap(), generation);
+        assert!(service.list_clients().unwrap().is_empty());
+    }
+
+    let client = create(&service, "valid");
+    let generation = store.current_generation().unwrap();
+    let result = service.update_client(ClientUpdateCommand {
+        principal_id: admin(&service),
+        expected_generation: generation,
+        client_id: client.client_id,
+        dns_servers: Some(vec![IpAddr::V6("ff02::1".parse().unwrap())]),
+        ..Default::default()
+    });
+    assert!(
+        matches!(result, Err(ProductError::InvalidClientDnsServers)),
+        "{result:?}"
+    );
+    assert_eq!(store.current_generation().unwrap(), generation);
+    assert!(service.list_clients().unwrap()[0].dns_servers.is_empty());
+}
+
+#[test]
 fn invalid_ipv6_client_route_is_rejected_without_advancing_generation() {
     let Setup { store, .. } = setup(|_| {});
     let service = service(&store);
@@ -1323,6 +1524,7 @@ fn whole_network_disable_preserves_configuration_and_enable_restores_same_intent
         .any(|event| event.action == wg_basic::product::AuditAction::NetworkEnable));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn whole_network_disable_and_enable_cover_both_managed_interfaces() {
     let Setup { store, .. } = setup(|_| {});

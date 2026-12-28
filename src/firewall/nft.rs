@@ -119,7 +119,7 @@ pub(crate) fn observe_firewall(
     let mut rule_count = 0;
     let mut chain_names = BTreeSet::new();
     let mut chains = BTreeMap::new();
-    let mut rules = BTreeMap::new();
+    let mut rules: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
     if let Some(objects) = json.get("nftables").and_then(serde_json::Value::as_array) {
         for object in objects {
             if let Some(chain) = object.get("chain") {
@@ -147,15 +147,19 @@ pub(crate) fn observe_firewall(
                 if let Some(observed) = observed.as_object_mut() {
                     observed.remove("handle");
                 }
-                let comment = rule
-                    .get("comment")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("__unmarked_rule_{rule_count}"));
                 if let Some(comment) = rule.get("comment").and_then(serde_json::Value::as_str) {
                     markers.insert(comment.to_owned());
                 }
-                rules.insert(comment, observed);
+                // Grouping by chain preserves each chain's kernel listing order,
+                // so a reordered rule list is still observed as drift.
+                let chain_name = rule
+                    .get("chain")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("__unmarked_chain");
+                rules
+                    .entry(chain_name.to_owned())
+                    .or_default()
+                    .push(observed);
             }
         }
     }

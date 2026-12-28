@@ -107,10 +107,10 @@ pub(super) fn convergence_state(
 /// of reachability would tell an operator the opposite of the truth about the
 /// component that is down.
 ///
-/// The rule is: a category that could only have been produced by a backend
-/// answer proves reachability; a category that means the backend never answered,
-/// or that the attempt failed before it could call out, disproves it; and no
-/// recorded outcome establishes nothing either way.
+/// The rule is: only a category that means the backend never answered disproves
+/// reachability; every other recorded category is a disposition netd answered to
+/// produce (an aggregate apply receipt can itself report `failed_before_mutation`),
+/// and no recorded outcome establishes nothing either way.
 pub(super) fn netd_reachability(
     record: &ConvergenceRecord,
     metadata: Option<&crate::state::InstallationMetadata>,
@@ -120,13 +120,11 @@ pub(super) fn netd_reachability(
         .as_deref()
         .and_then(AttemptDisposition::parse_category)
     {
-        // Either the backend was unreachable, or the attempt failed locally
-        // before it could reach the backend at all.
-        Some(AttemptDisposition::BackendUnavailable)
-        | Some(AttemptDisposition::FailedBeforeMutation) => false,
+        // Only an unavailable backend means netd did not answer.
+        Some(AttemptDisposition::BackendUnavailable) => false,
         // `partial_failure`, `verification_failed`, `state_conflict`,
-        // `unauthorized`, `rejected`, `superseded`, and `converged` are all
-        // dispositions the backend answered to produce.
+        // `unauthorized`, `rejected`, `superseded`, `failed_before_mutation`,
+        // and `converged` are all dispositions the backend answered to produce.
         Some(_) => true,
         // Nothing has been attempted, so reachability is not established. It is
         // also not disproven, so the recorded convergence evidence decides.
@@ -164,12 +162,13 @@ mod tests {
         // component that is down.
         assert!(!netd_reachability(&record, Some(&metadata)));
 
-        // A failure that never reached the backend proves nothing about it.
+        // A pre-mutation refusal can be a receipt netd itself returned, so it
+        // is evidence that the backend answered, not that it was unreachable.
         let record = ConvergenceRecord {
             last_outcome: Some("failed_before_mutation".into()),
             ..record
         };
-        assert!(!netd_reachability(&record, Some(&metadata)));
+        assert!(netd_reachability(&record, Some(&metadata)));
 
         // Every other category is a disposition the backend answered to produce.
         for category in [

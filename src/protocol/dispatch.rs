@@ -9,9 +9,9 @@ use super::wire::{
     PROTOCOL_VERSION,
 };
 use crate::aggregate::{ApplyRejection, GenerationRejection, IntentError, PlanRejection};
-use crate::firewall::FirewallError;
+use crate::firewall::{FirewallError, FirewallFailure};
 use crate::protocol::capability::NetworkCapabilitySnapshot;
-use crate::reconcile::ReconcileError;
+use crate::reconcile::{ApplyStatus, ReconcileError, SafeFailureCategory};
 use crate::wireguard::WireGuardValidationError;
 use std::path::Path;
 
@@ -154,6 +154,33 @@ fn map_firewall_error(error: FirewallError) -> ProtocolError {
     }
 }
 
+fn map_failure_category(failure: SafeFailureCategory) -> ProtocolError {
+    match failure {
+        SafeFailureCategory::PermissionDenied => ProtocolError::PermissionDenied,
+        SafeFailureCategory::Unsupported => ProtocolError::UnsupportedBackend,
+        SafeFailureCategory::Conflict => ProtocolError::Conflict,
+        SafeFailureCategory::KernelRejected => ProtocolError::KernelRejected,
+        SafeFailureCategory::BackendFailure => ProtocolError::BackendFailure,
+    }
+}
+
+fn map_firewall_failure(failure: FirewallFailure) -> ProtocolError {
+    match failure {
+        FirewallFailure::PermissionDenied => ProtocolError::PermissionDenied,
+        FirewallFailure::Unsupported => ProtocolError::UnsupportedBackend,
+        FirewallFailure::Conflict | FirewallFailure::AnchorConflict => ProtocolError::Conflict,
+        FirewallFailure::BackendFailure => ProtocolError::BackendFailure,
+        FirewallFailure::ForwardingDisabled
+        | FirewallFailure::FilterMissing
+        | FirewallFailure::FilterDrift
+        | FirewallFailure::MissingReturnRoute
+        | FirewallFailure::RouteConflict
+        | FirewallFailure::UnsupportedTopology
+        | FirewallFailure::GatewayAttachmentMissing
+        | FirewallFailure::NatDrift => ProtocolError::UnsupportedBackend,
+    }
+}
+
 fn map_intent_error(error: IntentError) -> ProtocolError {
     match error {
         IntentError::GenerationOutOfRange => ProtocolError::InvalidInput,
@@ -184,7 +211,18 @@ fn map_aggregate_error(error: ApplyRejection) -> ProtocolError {
             GenerationRejection::Stale { .. } => ProtocolError::Conflict,
         },
         ApplyRejection::Interface(inner) => map_reconcile_error(inner),
-        ApplyRejection::InterfaceLayerIncomplete { .. } => ProtocolError::InternalFailure,
+        ApplyRejection::InterfaceLayerIncomplete { receipt } => {
+            // Partial progress needs a retryable partial-failure answer, while
+            // a clean pre-mutation refusal keeps the category that explains it.
+            if receipt.completed_actions > 0 {
+                ProtocolError::BackendFailure
+            } else {
+                receipt
+                    .failure
+                    .map(map_failure_category)
+                    .unwrap_or(ProtocolError::InternalFailure)
+            }
+        }
         ApplyRejection::Firewall(inner) => map_firewall_error(inner),
         ApplyRejection::FirewallDuringApply { interface, error } => {
             // An earlier layer already changed state, so this is a partial
@@ -195,7 +233,16 @@ fn map_aggregate_error(error: ApplyRejection) -> ProtocolError {
                 map_firewall_error(error)
             }
         }
-        ApplyRejection::FirewallLayerIncomplete { .. } => ProtocolError::InternalFailure,
+        ApplyRejection::FirewallLayerIncomplete { firewall } => {
+            if firewall.status != ApplyStatus::FailedBeforeMutation {
+                ProtocolError::BackendFailure
+            } else {
+                firewall
+                    .failure
+                    .map(map_firewall_failure)
+                    .unwrap_or(ProtocolError::InternalFailure)
+            }
+        }
     }
 }
 
@@ -233,5 +280,128 @@ fn map_wireguard_error(error: WireGuardValidationError) -> ProtocolError {
         }
         WireGuardValidationError::BackendFailure => ProtocolError::BackendFailure,
         _ => ProtocolError::InvalidInput,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::firewall::FirewallApplyReceipt;
+    use crate::reconcile::ApplyReceipt;
+
+    fn interface_receipt(
+        status: ApplyStatus,
+        completed_actions: usize,
+        failure: Option<SafeFailureCategory>,
+    ) -> ApplyReceipt {
+        ApplyReceipt {
+            interface: "wg0".parse().unwrap(),
+            status,
+            planned_actions: Vec::new(),
+            completed_actions,
+            failed_action: None,
+            failure,
+            observed_after: None,
+        }
+    }
+
+    fn firewall_receipt(
+        status: ApplyStatus,
+        failure: Option<FirewallFailure>,
+    ) -> FirewallApplyReceipt {
+        FirewallApplyReceipt {
+            wireguard_interface: "wg0".parse().unwrap(),
+            status,
+            actions: Vec::new(),
+            forwarding_changed: false,
+            table_changed: false,
+            failure,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn incomplete_interface_layer_keeps_category_and_retries_partial_progress() {
+        let permission_denied = ApplyRejection::InterfaceLayerIncomplete {
+            receipt: Box::new(interface_receipt(
+                ApplyStatus::FailedBeforeMutation,
+                0,
+                Some(SafeFailureCategory::PermissionDenied),
+            )),
+        };
+        assert_eq!(
+            map_aggregate_error(permission_denied),
+            ProtocolError::PermissionDenied
+        );
+
+        let conflict = ApplyRejection::InterfaceLayerIncomplete {
+            receipt: Box::new(interface_receipt(
+                ApplyStatus::FailedBeforeMutation,
+                0,
+                Some(SafeFailureCategory::Conflict),
+            )),
+        };
+        assert_eq!(map_aggregate_error(conflict), ProtocolError::Conflict);
+
+        let uncategorized = ApplyRejection::InterfaceLayerIncomplete {
+            receipt: Box::new(interface_receipt(ApplyStatus::VerificationFailed, 0, None)),
+        };
+        assert_eq!(
+            map_aggregate_error(uncategorized),
+            ProtocolError::InternalFailure
+        );
+
+        let partial = ApplyRejection::InterfaceLayerIncomplete {
+            receipt: Box::new(interface_receipt(
+                ApplyStatus::PartialFailure,
+                1,
+                Some(SafeFailureCategory::PermissionDenied),
+            )),
+        };
+        assert_eq!(map_aggregate_error(partial), ProtocolError::BackendFailure);
+    }
+
+    #[test]
+    fn incomplete_firewall_layer_maps_pre_mutation_failures_and_retries_changed_state() {
+        let anchor_conflict = ApplyRejection::FirewallLayerIncomplete {
+            firewall: Box::new(firewall_receipt(
+                ApplyStatus::FailedBeforeMutation,
+                Some(FirewallFailure::AnchorConflict),
+            )),
+        };
+        assert_eq!(
+            map_aggregate_error(anchor_conflict),
+            ProtocolError::Conflict
+        );
+
+        let forwarding = ApplyRejection::FirewallLayerIncomplete {
+            firewall: Box::new(firewall_receipt(
+                ApplyStatus::FailedBeforeMutation,
+                Some(FirewallFailure::ForwardingDisabled),
+            )),
+        };
+        assert_eq!(
+            map_aggregate_error(forwarding),
+            ProtocolError::UnsupportedBackend
+        );
+
+        let uncategorized = ApplyRejection::FirewallLayerIncomplete {
+            firewall: Box::new(firewall_receipt(ApplyStatus::FailedBeforeMutation, None)),
+        };
+        assert_eq!(
+            map_aggregate_error(uncategorized),
+            ProtocolError::InternalFailure
+        );
+
+        let after_change = ApplyRejection::FirewallLayerIncomplete {
+            firewall: Box::new(firewall_receipt(
+                ApplyStatus::VerificationFailed,
+                Some(FirewallFailure::PermissionDenied),
+            )),
+        };
+        assert_eq!(
+            map_aggregate_error(after_change),
+            ProtocolError::BackendFailure
+        );
     }
 }
