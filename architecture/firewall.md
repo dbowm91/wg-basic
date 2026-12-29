@@ -26,7 +26,7 @@ policy that contradicts itself is refused rather than resolved:
   `MAX_ROUTED_LAN_DESTINATIONS` (16) prefixes, each a valid unicast prefix
   that is neither the default route nor an overlap with a source prefix —
   never masquerades, requires the forwarding of every family it names, and
-  keeps every source prefix inside the managed tunnel pool.
+  keeps every source prefix inside a managed tunnel pool.
 
 The product's setup path derives the mode when the caller does not state one
 (no forwarding and no masquerade is host-only; anything else is a gateway) and
@@ -331,6 +331,34 @@ makes the file's ownership provable from the host's state alone. The
 routed-LAN mode's filter belongs to the administrator and carries no marker,
 so the product never removes it — it reports the residue instead.
 
+### Fail-closed ownership and convergence
+
+Before writing, gateway apply observes the anchor file's marker and bytes, the
+parent attachment in each required rule class, and the loaded filter and NAT
+rules. An existing anchor file without the product's marker is foreign: apply
+refuses with `AnchorConflict` and replaces nothing, even when its loaded rules
+look identical to the rendered policy. A read or packet-filter observation
+failure fails closed as `ApplyRefused` (`BackendFailure`) rather than being
+treated as an absent anchor. The `pfctl` write path independently checks the
+marker before replacing an existing file, so a foreign file is never
+overwritten even if the plan was stale.
+
+A product-owned file is replaceable stale state. The gateway is already
+converged only when the file bytes and both loaded rule classes match the
+rendered policy; a plan then reports no action and apply returns `NoChange`
+without writing. Loaded rules with no file, or a markerless file, are a
+conflict rather than drift: the product cannot prove it owns them. A fresh
+anchor with an empty or matching loaded ruleset and no file is ready to
+install.
+
+Teardown releases only what the marker proves is the product's. An owned,
+marker-only file whose anchor holds no rules is already released and reports
+`NoChange`; an owned file with rules, or an owned marker-only file whose anchor
+still holds rules, is cleared in both classes and rewritten to its marker line
+alone. A missing or foreign file with loaded rules is left alone and reported
+as `ManagedAnchorResidueObserved`; read failures fail closed. A plan reports
+only the actions that would actually change state.
+
 ### The teardown keeps the administrator's attachment resolvable
 
 The teardown empties the anchor's rules in **both** classes and **rewrites the
@@ -360,3 +388,40 @@ it owns. It never:
 
 Every `pfctl` invocation is a fixed argument vector to the fixed system path
 `/sbin/pfctl`, with no shell, a bounded output, and a bounded runtime.
+
+## Windows gateway contract (M005)
+
+The Windows Server 2025 x64 backend implements the ADR-011 gateway contract in
+`src/firewall/service_windows.rs` and `src/platform/windows.rs`. Its closure
+remains blocked on `windows-2025` evidence and no Windows support claim is
+published at the time of writing; the behavior below is the implemented
+backend, not packet-level qualification.
+
+Gateway mode enables host IPv4 forwarding, owns one installation-scoped WinNAT
+whose internal prefix is the tunnel's single IPv4 prefix, and installs one
+installation-scoped inbound UDP filter for the managed interface's WireGuard
+listen port. The host firewall is never flushed. A NetNAT this installation did
+not create, or a second NetNAT, is a named refusal
+(`FirewallError::ForeignNetNat`); apply observes it before touching forwarding
+and changes nothing. The host's pre-existing IPv4 forwarding value is recorded
+in a durable gateway receipt and restored only when this installation turned it
+on and the live value is still the value it set; an already-enabled host is
+left enabled. IPv6 forwarding is not changed and a policy requiring it is
+refused as unsupported. Routed-LAN mode is refused on Windows; a host-only
+policy or policy removal tears down the recorded gateway objects instead of
+applying forwarding or NAT.
+
+Gateway plan and apply both read the receipt and live host state and compute
+the actions still needed: `enable_ipv4_forwarding`,
+`restore_ipv4_forwarding`, `replace_owned_win_nat`, `remove_owned_win_nat`,
+`install_managed_win_filter`, `remove_managed_win_filter`,
+`write_gateway_receipt`, and `remove_gateway_receipt`. A converged gateway has
+no actions; apply returns `NoChange` without writing. Apply performs the
+planned changes and verifies the forwarding value, the owned NetNAT, and the
+filter by reading them back; a failed write rolls back to the prior receipt
+and objects where possible, and a read-back mismatch reports
+`VerificationFailed` instead of success. `table_changed` remains false because
+Windows owns no nftables table. Teardown removes only recorded objects that are
+actually present, restores forwarding under the same rule, and always removes
+an existing receipt (even when it is the only remaining object); with no
+receipt, teardown reports `NoChange`.

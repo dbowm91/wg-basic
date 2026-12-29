@@ -23,7 +23,7 @@ use crate::{
 use std::{
     path::{Path, PathBuf},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,6 +60,21 @@ fn attempt_from_error(error: ManagementError) -> IntentAttempt {
 /// How many times a transient failure is retried, and how long to wait.
 const MAX_TRANSIENT_RETRIES: u32 = 3;
 const TRANSIENT_BACKOFF: Duration = Duration::from_millis(250);
+
+/// Sleeps before a transient retry without ever sleeping past the caller's
+/// reconciliation deadline.
+fn sleep_transient_backoff(deadline: Option<Instant>) {
+    let wait = deadline
+        .map(|deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(TRANSIENT_BACKOFF)
+        })
+        .unwrap_or(TRANSIENT_BACKOFF);
+    if !wait.is_zero() {
+        thread::sleep(wait);
+    }
+}
 
 /// The unprivileged management runtime.
 pub struct ManagementRuntime {
@@ -124,6 +139,15 @@ impl ManagementRuntime {
     /// rather than a failure. Convergence is generation-wide: every managed
     /// interface must converge before the generation is recorded converged.
     pub fn reconcile_current(&self) -> Result<Option<ReconcileOutcome>, ManagementError> {
+        self.reconcile_current_before(None)
+    }
+
+    /// Bounded reconciliation used by the worker after a product commit and by
+    /// its background retry wake. `None` keeps the unbounded startup behavior.
+    fn reconcile_current_before(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<Option<ReconcileOutcome>, ManagementError> {
         let intents = self.all_intents()?;
         let Some(first) = intents.first() else {
             return Ok(None);
@@ -143,7 +167,7 @@ impl ManagementRuntime {
                 Some(generation.to_storage() as u64),
                 Some("aggregate_apply"),
             );
-            let attempt = self.attempt_intent(intent);
+            let attempt = self.attempt_intent_before(intent, deadline);
             if let Some(disposition) = attempt.disposition {
                 if disposition != AttemptDisposition::Converged && aggregate_disposition.is_none() {
                     aggregate_disposition = Some(disposition);
@@ -248,7 +272,37 @@ impl ManagementRuntime {
         &self,
         generation: DesiredGeneration,
     ) -> Result<ProductMutationReceipt, ManagementError> {
-        match self.reconcile_current() {
+        self.reconcile_after_commit_before(generation, None)
+    }
+
+    /// Reconciles a committed generation within an explicit wall-clock budget.
+    ///
+    /// The worker uses this so a slow or stalled backend cannot consume the
+    /// caller's entire reply deadline after the commit is already durable. An
+    /// exhausted budget is an ordinary degraded enforcement outcome, never a
+    /// failed mutation.
+    pub fn reconcile_after_commit_within(
+        &self,
+        generation: DesiredGeneration,
+        budget: Duration,
+    ) -> Result<ProductMutationReceipt, ManagementError> {
+        self.reconcile_after_commit_before(generation, Instant::now().checked_add(budget))
+    }
+
+    /// Bounded reconciliation for the worker's background retry wake.
+    pub(super) fn reconcile_current_within(
+        &self,
+        budget: Duration,
+    ) -> Result<Option<ReconcileOutcome>, ManagementError> {
+        self.reconcile_current_before(Instant::now().checked_add(budget))
+    }
+
+    fn reconcile_after_commit_before(
+        &self,
+        generation: DesiredGeneration,
+        deadline: Option<Instant>,
+    ) -> Result<ProductMutationReceipt, ManagementError> {
+        match self.reconcile_current_before(deadline) {
             Ok(outcome) => Ok(receipt_for(generation, outcome)),
             // A backend that is unreachable, refusing, or rejecting produces a
             // degraded receipt rather than an error. That is the whole reason
@@ -293,10 +347,24 @@ impl ManagementRuntime {
     /// one interface's success from marking a multi-interface generation
     /// converged before the remaining interfaces have been attempted.
     fn attempt_intent(&self, intent: &InstallationNetworkIntent) -> IntentAttempt {
+        self.attempt_intent_before(intent, None)
+    }
+
+    fn attempt_intent_before(
+        &self,
+        intent: &InstallationNetworkIntent,
+        deadline: Option<Instant>,
+    ) -> IntentAttempt {
         let generation = intent.generation;
         let mut attempt = 0u32;
         loop {
-            match self.submit(intent) {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return IntentAttempt {
+                    disposition: Some(AttemptDisposition::BackendUnavailable),
+                    error: Some(ManagementError::BackendTimeout),
+                };
+            }
+            match self.submit_before(intent, deadline) {
                 Ok(body) => {
                     let disposition = disposition_for(&body);
                     if disposition == AttemptDisposition::PartialFailure {
@@ -308,7 +376,7 @@ impl ManagementRuntime {
                         };
                         attempt += 1;
                         if still_current && attempt < MAX_TRANSIENT_RETRIES {
-                            thread::sleep(TRANSIENT_BACKOFF);
+                            sleep_transient_backoff(deadline);
                             continue;
                         }
                     }
@@ -325,7 +393,7 @@ impl ManagementRuntime {
                             error: Some(ManagementError::BackendUnavailable),
                         };
                     }
-                    thread::sleep(TRANSIENT_BACKOFF);
+                    sleep_transient_backoff(deadline);
                 }
                 Err(ManagementError::BackendTimeout) => {
                     // A timeout is retried under the same bound as an
@@ -338,7 +406,7 @@ impl ManagementRuntime {
                             error: Some(ManagementError::BackendTimeout),
                         };
                     }
-                    thread::sleep(TRANSIENT_BACKOFF);
+                    sleep_transient_backoff(deadline);
                 }
                 Err(ManagementError::PartialFailure) => {
                     // netd reported that one layer changed and another failed.
@@ -350,7 +418,7 @@ impl ManagementRuntime {
                             error: Some(ManagementError::PartialFailure),
                         };
                     }
-                    thread::sleep(TRANSIENT_BACKOFF);
+                    sleep_transient_backoff(deadline);
                 }
                 Err(ManagementError::Conflict) => {
                     // Ownership and state conflicts need an operator or a state
@@ -415,18 +483,27 @@ impl ManagementRuntime {
         })
     }
 
-    fn submit(
+    fn submit_before(
         &self,
         intent: &InstallationNetworkIntent,
+        deadline: Option<Instant>,
     ) -> Result<InstallationNetworkApplyBody, ManagementError> {
-        let response = crate::protocol::request(
-            &self.socket,
-            RequestOperation::ApplyInstallationNetworkIntent {
-                intent: intent.clone(),
-            },
-            request_id(generation_of(intent)),
-        )
-        .map_err(classify_io)?;
+        let operation = RequestOperation::ApplyInstallationNetworkIntent {
+            intent: intent.clone(),
+        };
+        let request_id = request_id(generation_of(intent));
+        let response = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(ManagementError::BackendTimeout);
+                }
+                crate::protocol::request_within(&self.socket, operation, request_id, remaining)
+                    .map_err(classify_io)?
+            }
+            None => crate::protocol::request(&self.socket, operation, request_id)
+                .map_err(classify_io)?,
+        };
 
         match response {
             ResponseBody::InstallationNetworkApplied(body) => Ok(body),
@@ -1522,6 +1599,27 @@ mod tests {
         let convergence = runtime.store().convergence().unwrap();
         assert_eq!(convergence.last_converged_generation, Some(generation));
         assert_eq!(convergence.last_outcome.as_deref(), Some("converged"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_exhausted_reconcile_budget_degrades_the_committed_mutation() {
+        let temp = TempDir::new();
+        let state = sample_state(InterfaceId::new());
+        let (runtime, generation) = prepared_runtime(&temp, state);
+        let receipt = runtime
+            .reconcile_after_commit_within(generation, Duration::ZERO)
+            .expect("a committed generation stays durable when the budget is spent");
+        assert_eq!(receipt.generation, generation);
+        assert_eq!(
+            receipt.enforcement.degraded_category(),
+            Some(crate::product::DegradedCategory::BackendTimeout)
+        );
+        assert!(!receipt.is_enforced());
+        assert!(matches!(
+            runtime.reconcile_current_within(Duration::ZERO),
+            Err(ManagementError::BackendTimeout)
+        ));
     }
 
     #[cfg(unix)]

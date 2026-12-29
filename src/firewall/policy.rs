@@ -382,6 +382,21 @@ pub enum FirewallActionKind {
     InstallManagedPfAnchor,
     /// The product emptied its own anchor's rules in both rule classes.
     RemoveManagedPfAnchor,
+    /// The product created or replaced its own installation-scoped WinNAT.
+    ReplaceOwnedWinNat,
+    /// The product deleted its own installation-scoped WinNAT.
+    RemoveOwnedWinNat,
+    /// The product installed or replaced its own scoped inbound UDP filter.
+    InstallManagedWinFilter,
+    /// The product deleted its own scoped inbound UDP filter.
+    RemoveManagedWinFilter,
+    /// The product restored the host's IPv4 forwarding toggle to the value it
+    /// recorded before it changed it.
+    RestoreIpv4Forwarding,
+    /// The product durably wrote its gateway ownership receipt.
+    WriteGatewayReceipt,
+    /// The product durably removed its gateway ownership receipt.
+    RemoveGatewayReceipt,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -462,6 +477,12 @@ pub enum GatewayVerdict {
     /// the wrong translation rule translates traffic the policy never
     /// approved.
     NatDrift,
+    /// The installation anchor file exists without the product's ownership
+    /// marker, or loaded rules are present that the product did not install.
+    ///
+    /// Overwriting either would replace foreign state, so apply refuses until
+    /// the administrator moves or clears it.
+    AnchorConflict,
     /// The managed tunnel is not up, so its device cannot be bound.
     TunnelUnavailable,
     /// The product could not install or remove its anchor.

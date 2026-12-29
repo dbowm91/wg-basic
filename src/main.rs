@@ -1,13 +1,17 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
 const DEFAULT_SOCKET: &str = "/run/wg-basic/netd.sock";
+#[cfg(target_os = "macos")]
+const DEFAULT_SOCKET: &str = wg_basic::launchd::SOCKET_PATH;
 #[cfg(windows)]
 const DEFAULT_SOCKET: &str = wg_basic::platform::windows::DEFAULT_PIPE;
 
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
 const DEFAULT_STATE: &str = wg_basic::state::DEFAULT_STATE_PATH;
+#[cfg(target_os = "macos")]
+const DEFAULT_STATE: &str = wg_basic::launchd::STATE_PATH;
 #[cfg(windows)]
 const DEFAULT_STATE: &str = wg_basic::platform::windows::DEFAULT_STATE_PATH;
 
@@ -844,12 +848,24 @@ fn run_linux(command: Option<Command>) -> Result<(), String> {
                 let _ = helper;
                 wg_basic::distribution::install_local(&candidate)
             }
-            SystemCommand::Status => wg_basic::distribution::install_status(),
+            SystemCommand::Status => {
+                if nix::unistd::Uid::effective().is_root() {
+                    wg_basic::distribution::install_status()
+                } else {
+                    Err("system status requires effective root because the installation receipt is root-only; no automatic sudo is performed".into())
+                }
+            }
             SystemCommand::Uninstall => wg_basic::distribution::uninstall_local(),
         },
         Some(Command::Update { action }) => {
             match action {
-                UpdateCommand::Check => wg_basic::update::check(),
+                UpdateCommand::Check => {
+                    if nix::unistd::Uid::effective().is_root() {
+                        wg_basic::update::check()
+                    } else {
+                        Err("update check requires effective root because it validates the root-only installation receipt; no automatic sudo is performed".into())
+                    }
+                }
                 UpdateCommand::Run => {
                     if nix::unistd::Uid::effective().is_root() {
                         wg_basic::update::apply()
@@ -1290,6 +1306,22 @@ fn doctor_state_checks(
     (checks, inspection.ok())
 }
 
+/// Records both backend observations as unknown when netd returned no
+/// successful aggregate plan. Both rows are always emitted so doctor never
+/// silently omits a backend check.
+fn append_unknown_backend_checks(checks: &mut Vec<wg_basic::doctor::DoctorCheck>) {
+    use wg_basic::doctor::{DoctorCheck, DoctorCheckId as Id, DoctorDisposition as D};
+    for id in [Id::Rtnetlink, Id::Nftables] {
+        checks.push(DoctorCheck::new(
+            id,
+            D::Unknown,
+            "read-only backend probe did not complete",
+            "aggregate plan request returned no successful plan",
+            "resolve the network plan issue and rerun doctor",
+        ));
+    }
+}
+
 /// Portable: the same plan-only request runs on Darwin; without netd
 /// it reports Unknown rather than converging.
 fn append_network_plan_checks(
@@ -1403,23 +1435,18 @@ fn append_network_plan_checks(
                     "check netd availability and permissions, then rerun doctor"
                 },
             ));
-                for id in [Id::Rtnetlink, Id::Nftables] {
-                    checks.push(DoctorCheck::new(
-                        id,
-                        D::Unknown,
-                        "read-only backend probe did not complete",
-                        "aggregate plan request returned no successful plan",
-                        "resolve the network plan issue and rerun doctor",
-                    ));
-                }
+                append_unknown_backend_checks(checks);
             }
-            _ => checks.push(DoctorCheck::new(
-                Id::NetworkOwnership,
-                D::Unknown,
-                "netd returned an unexpected plan response",
-                "response did not match the requested aggregate plan operation",
-                "check protocol compatibility and rerun doctor",
-            )),
+            _ => {
+                checks.push(DoctorCheck::new(
+                    Id::NetworkOwnership,
+                    D::Unknown,
+                    "netd returned an unexpected plan response",
+                    "response did not match the requested aggregate plan operation",
+                    "check protocol compatibility and rerun doctor",
+                ));
+                append_unknown_backend_checks(checks);
+            }
         }
         match wg_basic::protocol::request(
             socket,
@@ -1584,7 +1611,9 @@ fn append_gateway_check(
     plan: &wg_basic::protocol::InstallationNetworkPlanBody,
 ) {
     use wg_basic::doctor::{DoctorCheck, DoctorCheckId as Id, DoctorDisposition as D};
-    use wg_basic::firewall::{anchor_file_path, anchor_name, operator_attachment, GatewayVerdict};
+    use wg_basic::firewall::{
+        anchor_file_path, anchor_name, operator_attachment, FirewallActionKind, GatewayVerdict,
+    };
 
     let Some(verdict) = plan.firewall_plan.gateway else {
         return;
@@ -1593,7 +1622,19 @@ fn append_gateway_check(
     let path = anchor_file_path(&anchor);
     let attachment = operator_attachment(&anchor, &path.to_string_lossy());
     let lines = attachment.lines().join("; ");
+    let pending_install = plan
+        .firewall_plan
+        .actions
+        .contains(&FirewallActionKind::InstallManagedPfAnchor);
     let (disposition, summary, evidence, remediation) = match verdict {
+        GatewayVerdict::Ready if pending_install => (
+            D::Pass,
+            "the gateway prerequisites are in place and the managed anchor is ready to install"
+                .to_owned(),
+            "host forwarding is enabled, the administrator's parent invokes the installation anchor in both rule classes, and the anchor is absent or product-owned"
+                .to_owned(),
+            "none".to_owned(),
+        ),
         GatewayVerdict::Ready => (
             D::Pass,
             "the gateway prerequisites are in place".to_owned(),
@@ -1634,6 +1675,17 @@ fn append_gateway_check(
             "the installation anchor holds translation rules the product did not render".to_owned(),
             "remove the foreign translation rules from the installation anchor; an anchor that translates traffic the policy never approved is drift"
                 .to_owned(),
+        ),
+        GatewayVerdict::AnchorConflict => (
+            D::Fail,
+            "the installation anchor file or loaded rules belong to somebody else".to_owned(),
+            "the anchor file exists without the product's ownership marker, or the anchor holds rules without a product-owned marker file"
+                .to_owned(),
+            format!(
+                "inspect {} and the loaded anchor {}; move or clear the foreign file and unload foreign rules, then rerun doctor",
+                path.display(),
+                anchor
+            ),
         ),
         GatewayVerdict::TunnelUnavailable => (
             D::Warn,
@@ -3152,6 +3204,40 @@ mod tests {
             trim_stdin_password(b"secret\n\n".to_vec()).unwrap(),
             "secret\n"
         );
+    }
+
+    #[test]
+    fn cli_defaults_match_the_platform_bindings() {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            assert_eq!(DEFAULT_SOCKET, "/run/wg-basic/netd.sock");
+            assert_eq!(DEFAULT_STATE, wg_basic::state::DEFAULT_STATE_PATH);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(DEFAULT_SOCKET, wg_basic::launchd::SOCKET_PATH);
+            assert_eq!(DEFAULT_STATE, wg_basic::launchd::STATE_PATH);
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(DEFAULT_SOCKET, wg_basic::platform::windows::DEFAULT_PIPE);
+            assert_eq!(
+                DEFAULT_STATE,
+                wg_basic::platform::windows::DEFAULT_STATE_PATH
+            );
+        }
+    }
+
+    #[test]
+    fn unexpected_plan_results_still_report_both_backend_checks() {
+        let mut checks = Vec::new();
+        append_unknown_backend_checks(&mut checks);
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].id, wg_basic::doctor::DoctorCheckId::Rtnetlink);
+        assert_eq!(checks[1].id, wg_basic::doctor::DoctorCheckId::Nftables);
+        assert!(checks
+            .iter()
+            .all(|check| check.disposition == wg_basic::doctor::DoctorDisposition::Unknown));
     }
 
     #[test]

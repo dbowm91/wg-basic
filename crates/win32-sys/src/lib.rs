@@ -407,6 +407,10 @@ pub fn delete_address(luid: u64, address: &HostAddress) -> Result<(), SysError> 
     ffi::delete_address(luid, address)
 }
 
+pub fn routes() -> Result<Vec<HostRoute>, SysError> {
+    ffi::routes()
+}
+
 pub fn routes_on(luid: u64) -> Result<Vec<HostRoute>, SysError> {
     ffi::routes_on(luid)
 }

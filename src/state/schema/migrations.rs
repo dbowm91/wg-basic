@@ -84,6 +84,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         name: "dual_dataplane",
         sql: include_str!("../migrations/011_dual_dataplane.sql"),
     },
+    Migration {
+        version: 12,
+        name: "interface_product_backfill",
+        sql: include_str!("../migrations/012_interface_product_backfill.sql"),
+    },
 ];
 
 /// The schema version a current binary writes.

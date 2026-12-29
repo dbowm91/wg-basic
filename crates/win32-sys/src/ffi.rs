@@ -1600,7 +1600,20 @@ pub fn delete_address(luid: u64, address: &HostAddress) -> Result<(), SysError> 
     }
 }
 
+/// Every IPv4/IPv6 forwarding entry, regardless of interface.
+///
+/// Route observation needs foreign entries too: a same-destination route on
+/// another interface is a conflict, even though only routes on the managed
+/// interface can ever be removed by reconciliation.
+pub fn routes() -> Result<Vec<HostRoute>, SysError> {
+    forward_table_routes(None)
+}
+
 pub fn routes_on(luid: u64) -> Result<Vec<HostRoute>, SysError> {
+    forward_table_routes(Some(luid))
+}
+
+fn forward_table_routes(luid_filter: Option<u64>) -> Result<Vec<HostRoute>, SysError> {
     unsafe {
         let mut table = ptr::null_mut();
         let code = GetIpForwardTable2(0, &mut table);
@@ -1612,7 +1625,7 @@ pub fn routes_on(luid: u64) -> Result<Vec<HostRoute>, SysError> {
         let mut found = Vec::new();
         for row in rows {
             let row_luid = std::mem::transmute_copy::<_, u64>(&row.InterfaceLuid);
-            if row_luid != luid {
+            if luid_filter.is_some_and(|luid| row_luid != luid) {
                 continue;
             }
             let Some(destination) = read_sockaddr(&row.DestinationPrefix.Prefix) else {
@@ -1622,7 +1635,7 @@ pub fn routes_on(luid: u64) -> Result<Vec<HostRoute>, SysError> {
                 destination,
                 prefix_len: row.DestinationPrefix.PrefixLength,
                 gateway: read_sockaddr(&row.NextHop),
-                luid,
+                luid: row_luid,
                 metric: row.Metric,
             });
         }

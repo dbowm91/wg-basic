@@ -747,12 +747,15 @@ fn absent(interface: &InterfaceName) -> ObservedManagedInterface {
     }
 }
 
-/// Splits the routing table into managed routes and unsupported ones.
+/// Splits the routing table into supported observed routes and unsupported
+/// ones.
 ///
-/// Only unicast routes that leave through the managed interface and are not
-/// derived from its own addresses are managed. Everything else that uses the
-/// interface is counted as unsupported so a delete refuses rather than
-/// silently orphaning a route the operator did not list.
+/// Supported unicast routes are observed on every interface, with their own
+/// output interface, so a same-destination route elsewhere is visible to the
+/// planner as a conflict. Kernel-derived routes are skipped. Unsupported
+/// shapes are counted only when they use the managed interface so a delete
+/// refuses rather than silently orphaning a route the operator did not list;
+/// unsupported shapes on other interfaces are unrelated.
 fn classify_routes(
     routes: &[wg_basic_darwin_sys::RouteInfo],
     interface_index: u32,
@@ -761,9 +764,7 @@ fn classify_routes(
     let mut managed = Vec::new();
     let mut unsupported = 0usize;
     for route in routes {
-        if route.interface_index != interface_index {
-            continue;
-        }
+        let on_managed_interface = route.interface_index == interface_index;
         if route.flags & RTF_LOCAL != 0
             || route.flags & RTF_BROADCAST != 0
             || route.flags & RTF_MULTICAST != 0
@@ -772,10 +773,13 @@ fn classify_routes(
             continue;
         }
         if route.flags & (RTF_REJECT | RTF_BLACKHOLE) != 0 {
-            unsupported += 1;
+            if on_managed_interface {
+                unsupported += 1;
+            }
             continue;
         }
-        if route.gateway.is_none()
+        if on_managed_interface
+            && route.gateway.is_none()
             && addresses
                 .iter()
                 .any(|address| address.trunc() == route.destination)
@@ -784,7 +788,9 @@ fn classify_routes(
             continue;
         }
         if managed.len() >= MAX_OBSERVED_ROUTES {
-            unsupported += 1;
+            if on_managed_interface {
+                unsupported += 1;
+            }
             continue;
         }
         managed.push(ObservedRoute {
@@ -971,6 +977,43 @@ mod tests {
         assert_eq!(unsupported, 0);
         assert_eq!(managed.len(), 1);
         assert_eq!(managed[0].destination.to_string(), "10.0.0.2/32");
+    }
+
+    #[test]
+    fn a_route_on_another_interface_is_observed_for_conflict_detection() {
+        let routes = vec![
+            wg_basic_darwin_sys::RouteInfo {
+                destination: "10.1.0.0/16".parse().unwrap(),
+                gateway: None,
+                interface_index: 20,
+                interface_name: "en0".to_owned(),
+                flags: 0,
+            },
+            wg_basic_darwin_sys::RouteInfo {
+                destination: "10.0.0.0/24".parse().unwrap(),
+                gateway: None,
+                interface_index: 20,
+                interface_name: "en0".to_owned(),
+                flags: 0,
+            },
+            wg_basic_darwin_sys::RouteInfo {
+                destination: "10.9.0.0/24".parse().unwrap(),
+                gateway: None,
+                interface_index: 20,
+                interface_name: "en0".to_owned(),
+                flags: RTF_REJECT,
+            },
+        ];
+        let addresses = vec!["10.0.0.1/24".parse().unwrap()];
+        let (observed, unsupported) = classify_routes(&routes, 19, &addresses);
+        assert_eq!(unsupported, 0);
+        assert_eq!(observed.len(), 2);
+        assert!(observed.iter().any(|route| {
+            route.destination.to_string() == "10.1.0.0/16" && route.output_interface == Some(20)
+        }));
+        assert!(observed.iter().any(|route| {
+            route.destination.to_string() == "10.0.0.0/24" && route.output_interface == Some(20)
+        }));
     }
 
     #[test]

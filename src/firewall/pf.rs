@@ -242,6 +242,134 @@ pub fn owns_anchor_file(content: &str, installation_id: crate::domain::Installat
     content.lines().next().map(str::trim) == Some(marker.as_str())
 }
 
+/// Whether an existing anchor file carries the same first-line marker as the
+/// content the product is about to write.
+///
+/// The write path uses this before renaming over an existing file: a file
+/// whose first line is not the intended marker is foreign and must not be
+/// overwritten, even when the loaded rules happen to look similar.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn anchor_file_marker_matches(existing: &str, intended: &str) -> bool {
+    let marker = intended.lines().next().map(str::trim).unwrap_or("");
+    !marker.is_empty() && existing.lines().next().map(str::trim) == Some(marker)
+}
+
+/// The observed state of the installation's anchor file.
+///
+/// `Unreadable` is distinct from `Absent` and `Foreign`: a host that refuses
+/// the read cannot prove ownership, so callers fail closed instead of treating
+/// the anchor as absent.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AnchorFileState {
+    Absent,
+    Owned,
+    Foreign,
+    Unreadable,
+}
+
+/// What applying a gateway policy should do to the managed anchor.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GatewayAnchorDecision {
+    /// The anchor file is absent or product-owned and the loaded rules are not
+    /// already exactly the desired file and rules.
+    Install,
+    /// The file and both loaded rule classes already match the desired state.
+    AlreadyConverged,
+    /// The file or loaded rules belong to somebody else; overwriting would
+    /// replace foreign state.
+    Conflict,
+    /// The file could not be read, so ownership cannot be proven.
+    Unreadable,
+}
+
+/// Decides whether the managed anchor can be installed, replaced, or is
+/// already converged, from observed file ownership and loaded rule content.
+///
+/// A markerless existing file is always foreign and refuses replacement. When
+/// the file is absent, an anchor holding empty or already-matching rules may
+/// be written; any other loaded rules are foreign and make the decision a
+/// conflict. A product-owned file is replaceable stale state and converges
+/// only when its bytes and both loaded rule classes match.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn gateway_anchor_decision(
+    file: AnchorFileState,
+    file_matches_expected: bool,
+    observed_filter: Option<&str>,
+    observed_nat: Option<&str>,
+    expected: &PfRuleSet,
+) -> GatewayAnchorDecision {
+    let filter = observed_filter.unwrap_or("");
+    let nat = observed_nat.unwrap_or("");
+    let filter_matches = anchor_content_matches(filter, expected);
+    let nat_matches = nat_content_matches(nat, expected);
+    match file {
+        AnchorFileState::Unreadable => GatewayAnchorDecision::Unreadable,
+        AnchorFileState::Foreign => GatewayAnchorDecision::Conflict,
+        AnchorFileState::Owned => {
+            if file_matches_expected && filter_matches && nat_matches {
+                GatewayAnchorDecision::AlreadyConverged
+            } else {
+                GatewayAnchorDecision::Install
+            }
+        }
+        AnchorFileState::Absent => {
+            let loaded_empty = filter.trim().is_empty() && nat.trim().is_empty();
+            if loaded_empty || (filter_matches && nat_matches) {
+                GatewayAnchorDecision::Install
+            } else {
+                GatewayAnchorDecision::Conflict
+            }
+        }
+    }
+}
+
+/// What releasing the managed anchor should do.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AnchorReleaseDecision {
+    /// Empty the owned anchor and rewrite its file to the marker line alone.
+    Clear,
+    /// The anchor is absent or already empty; nothing changes.
+    Nothing,
+    /// Rules or a file belong to somebody else; leave them alone and warn.
+    Foreign,
+    /// The host state could not be read; fail closed.
+    Unreadable,
+}
+
+/// Decides whether teardown of the managed anchor changes anything.
+///
+/// An owned marker-only file whose anchor holds no rules is already released,
+/// so a second teardown is a no-op. An owned file with rules, or loaded rules
+/// still present, is cleared. A markerless file or loaded rules without the
+/// product's marker are foreign and left untouched.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn anchor_release_decision(
+    file: AnchorFileState,
+    file_marker_only: bool,
+    loaded_has_rules: bool,
+) -> AnchorReleaseDecision {
+    match file {
+        AnchorFileState::Unreadable => AnchorReleaseDecision::Unreadable,
+        AnchorFileState::Foreign | AnchorFileState::Absent => {
+            if loaded_has_rules {
+                AnchorReleaseDecision::Foreign
+            } else {
+                AnchorReleaseDecision::Nothing
+            }
+        }
+        AnchorFileState::Owned => {
+            if file_marker_only && !loaded_has_rules {
+                AnchorReleaseDecision::Nothing
+            } else {
+                AnchorReleaseDecision::Clear
+            }
+        }
+    }
+}
+
 /// The administrator's attachment lines for one installation anchor.
 ///
 /// PF requires the rules of one ruleset to appear in the order *options,
@@ -1452,6 +1580,114 @@ nat on en0 inet from 10.77.0.0/24 to any -> (en0) round-robin
             })
         );
         assert!(rule_lines.starts_with("nat on en0"));
+    }
+
+    #[test]
+    fn a_foreign_anchor_file_is_never_replaceable_but_an_owned_stale_one_is() {
+        let expected = gateway();
+        let id = installation();
+        let content = anchor_file_content(id, &expected);
+        let exact_filter = expected.filter.join("\n");
+        let exact_nat = expected.nat.join("\n");
+        assert_eq!(
+            gateway_anchor_decision(
+                AnchorFileState::Foreign,
+                true,
+                Some(&exact_filter),
+                Some(&exact_nat),
+                &expected,
+            ),
+            GatewayAnchorDecision::Conflict,
+            "a markerless file is foreign even when its loaded rules match"
+        );
+        assert_eq!(
+            gateway_anchor_decision(AnchorFileState::Unreadable, false, None, None, &expected,),
+            GatewayAnchorDecision::Unreadable
+        );
+        assert_eq!(
+            gateway_anchor_decision(
+                AnchorFileState::Owned,
+                true,
+                Some(&exact_filter),
+                Some(&exact_nat),
+                &expected,
+            ),
+            GatewayAnchorDecision::AlreadyConverged
+        );
+        assert_eq!(
+            gateway_anchor_decision(
+                AnchorFileState::Owned,
+                false,
+                Some("pass in on utun7 inet from 10.99.0.0/24 to any flags S/SA keep state"),
+                None,
+                &expected,
+            ),
+            GatewayAnchorDecision::Install,
+            "stale product-owned rules are replaceable"
+        );
+        assert!(anchor_file_marker_matches(&content, &content));
+        assert!(!anchor_file_marker_matches("pass in all\n", &content));
+    }
+
+    #[test]
+    fn an_absent_or_foreign_anchor_with_rules_is_a_conflict() {
+        let expected = gateway();
+        assert_eq!(
+            gateway_anchor_decision(AnchorFileState::Absent, false, None, None, &expected,),
+            GatewayAnchorDecision::Install,
+            "an empty or absent anchor object is safe to install into"
+        );
+        let exact_filter = expected.filter.join("\n");
+        let exact_nat = expected.nat.join("\n");
+        assert_eq!(
+            gateway_anchor_decision(
+                AnchorFileState::Absent,
+                false,
+                Some(&exact_filter),
+                Some(&exact_nat),
+                &expected,
+            ),
+            GatewayAnchorDecision::Install,
+            "loaded rules that already match the desired policy do not change on install"
+        );
+        assert_eq!(
+            gateway_anchor_decision(
+                AnchorFileState::Absent,
+                false,
+                Some("pass in on utun7 inet from 10.88.0.0/24 to any flags S/SA keep state"),
+                None,
+                &expected,
+            ),
+            GatewayAnchorDecision::Conflict,
+            "loaded rules without a marker file are foreign"
+        );
+    }
+
+    #[test]
+    fn an_already_released_anchor_is_a_no_op_but_present_rules_are_cleared() {
+        assert_eq!(
+            anchor_release_decision(AnchorFileState::Owned, true, false),
+            AnchorReleaseDecision::Nothing,
+            "a marker-only file with an empty anchor is already released"
+        );
+        assert_eq!(
+            anchor_release_decision(AnchorFileState::Owned, true, true),
+            AnchorReleaseDecision::Clear,
+            "loaded rules still need clearing"
+        );
+        assert_eq!(
+            anchor_release_decision(AnchorFileState::Owned, false, false),
+            AnchorReleaseDecision::Clear,
+            "the owned file still carries rules"
+        );
+        assert_eq!(
+            anchor_release_decision(AnchorFileState::Foreign, false, true),
+            AnchorReleaseDecision::Foreign
+        );
+        assert_eq!(
+            anchor_release_decision(AnchorFileState::Absent, false, false),
+            AnchorReleaseDecision::Nothing
+        );
     }
 
     #[test]

@@ -355,38 +355,71 @@ fn bootstrap_and_wait(
 /// `launchctl bootout` removes the job asynchronously; the old process can
 /// still hold the socket while it drains. A connect that is refused or finds
 /// no socket proves the old listener is gone, so the replacement can bind.
+fn socket_connect_proves_release(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
 fn wait_for_socket_release(root: &Path) -> Result<(), InstallError> {
     let socket = owned_socket(root);
     let deadline = std::time::Instant::now() + SOCKET_WAIT;
     loop {
         match std::os::unix::net::UnixStream::connect(&socket) {
-            Ok(_) => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(InstallError::SocketUnavailable);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            Err(_) => return Ok(()),
+            Ok(_) => {}
+            Err(error) if socket_connect_proves_release(&error) => return Ok(()),
+            Err(_) => {}
         }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(InstallError::SocketUnavailable);
+        }
+        std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(100)));
     }
 }
 
-/// Waits for the privileged daemon to publish its socket, then binds the
-/// socket to the management identity.
+/// Waits for the privileged daemon to publish a socket that accepts
+/// connections, then binds it to the management identity.
 ///
 /// The socket is the only path from the management daemon to the privileged
 /// one, so its owner and mode are part of the privilege boundary rather than
-/// a convenience.
+/// a convenience. A stale socket file is not enough proof: authorization only
+/// happens after a successful connect proves a listener is live.
 fn wait_for_socket(root: &Path, identity: &launchd::ServiceIdentity) -> Result<(), InstallError> {
     let socket = owned_socket(root);
     let deadline = std::time::Instant::now() + SOCKET_WAIT;
-    while std::time::Instant::now() < deadline {
-        if socket.exists() {
+    loop {
+        if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
             return launchd::authorize_socket_group(&socket, identity);
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(InstallError::SocketUnavailable);
+        }
+        std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(100)));
     }
-    Err(InstallError::SocketUnavailable)
+}
+
+#[cfg(test)]
+mod socket_probe_tests {
+    use super::*;
+
+    #[test]
+    fn only_missing_or_refused_connections_prove_socket_release() {
+        assert!(socket_connect_proves_release(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+        assert!(socket_connect_proves_release(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused
+        )));
+        assert!(!socket_connect_proves_release(&std::io::Error::from(
+            std::io::ErrorKind::TimedOut
+        )));
+        assert!(!socket_connect_proves_release(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+    }
 }
 
 /// The privileged socket path under an explicit root.

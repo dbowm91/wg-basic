@@ -122,7 +122,8 @@ sudo wg-basic update check
 sudo wg-basic update run
 ```
 
-`update check` is read-only. `update run` and `update recover` require
+`update check` is read-only but requires effective root because it validates
+the root-only installed receipt. `update run` and `update recover` require
 effective root and never invoke sudo. The updater:
 
 1. discovers the latest stable GitHub release over HTTPS;

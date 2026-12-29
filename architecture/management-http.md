@@ -48,6 +48,7 @@ pages.
 | `GET`  | `/`                 | none    | none     | —      | none |
 | `GET`  | `/assets/app.css`   | none    | none     | —      | none |
 | `GET`  | `/assets/app.js`    | none    | none     | —      | none |
+| `GET`  | `/assets/theme.js`  | none    | none     | —      | none |
 | `GET` | `/enroll` | none | none | — | none |
 | `GET` | `/assets/enroll.js` | none | none | — | none |
 
@@ -57,7 +58,9 @@ release URL. `GET /metrics/json` and `GET /metrics/prometheus` answer only when
 `serve` was started with `--metrics`; otherwise they are `404`. Both return the
 same low-cardinality aggregates (no per-client labels), served from the worker's
 last published read snapshot rather than a worker command; the reachability
-gauge reports recorded evidence, not a live netd dial. Static shell/enrollment
+gauge reports recorded evidence, not a live netd dial. When no worker snapshot
+is available (the worker has stopped or has not published yet), both metrics
+routes answer `503 unavailable` rather than inventing zero gauges. Static shell/enrollment
 assets answer only
 `GET` and are matched exactly from a closed table — there is no prefix rule, so
 `/assets/` and `/assets/app.css.map` are `404`. Client IDs must be canonical lowercase
@@ -111,8 +114,8 @@ src/http/                          src/management/
 
 `src/http/assets.rs` embeds the operator shell and enrollment page at compile
 time with `include_str!`. There is no document root, filesystem lookup at
-request time, external origin, or build step. The five embedded files total
-14,431 bytes. They need no inline script or style, so the `default-src 'self'`
+request time, external origin, or build step. The six embedded files total
+55,050 bytes. They need no inline script or style, so the `default-src 'self'`
 policy every other response already carries applies unchanged.
 
 HTTP code never opens the database and never contacts `netd`. A request handler

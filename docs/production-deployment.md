@@ -96,7 +96,9 @@ are enabled:
   `wg_basic_netd_reachable` — recorded reachability from management evidence, not a live probe — and `wg_basic_info{version=...}`).
 
 There are no per-client labels, names, addresses, or keys on either route.
-Without `--metrics`, both paths return `404`. Keep scraping on loopback or
+Without `--metrics`, both paths return `404`; if the management worker has not
+published a snapshot or has stopped, both answer `503 unavailable` rather than
+fabricated zero values. Keep scraping on loopback or
 behind a reverse proxy that limits access; anyone who can reach these URLs
 learns appliance-level totals.
 

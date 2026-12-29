@@ -330,6 +330,43 @@ async fn aggregate_metrics_routes_are_gated_by_serve_flag() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metrics_routes_report_503_when_the_worker_is_gone() {
+    let scratch = Scratch::new();
+    let startup =
+        spawn(WorkerConfig::new(scratch.db(), scratch.absent_socket())).expect("worker starts");
+    let client = startup.client().clone();
+    let config = ManagementHttpConfig::new("127.0.0.1:0")
+        .expect("a loopback ephemeral port is valid")
+        .runtime_config()
+        .expect("valid defaults");
+    let server = Server::builder()
+        .runtime(config)
+        .build()
+        .expect("valid runtime config");
+    let handle = server
+        .start_with_service(ManagementService::new(api_for(client), true))
+        .await
+        .expect("loopback bind succeeds");
+    let addr = handle.local_addr();
+    let host = format!("127.0.0.1:{}", addr.port());
+    let (control, mut completion) = handle.into_parts();
+
+    for path in ["/metrics/json", "/metrics/prometheus"] {
+        assert_eq!(request_on(addr, &wire("GET", path, &host, &[])).status, 200);
+    }
+    startup.stop().await.expect("a clean shutdown");
+
+    for path in ["/metrics/json", "/metrics/prometheus"] {
+        let reply = request_on(addr, &wire("GET", path, &host, &[]));
+        assert_eq!(reply.status, 503, "{path}: {}", reply.body);
+        assert_eq!(reply.body, "unavailable");
+    }
+
+    control.shutdown();
+    completion.wait().await.expect("a clean shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metrics_scrapes_share_a_bounded_admission_budget() {
     let scratch = Scratch::new();
     let limiter = Arc::new(LoginLimiter::new(

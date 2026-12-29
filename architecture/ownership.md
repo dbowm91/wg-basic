@@ -182,6 +182,15 @@ administrator's `load anchor` line names it, and a missing file makes the next
 `pfctl -f /etc/pf.conf` fail outright, which would break the host's whole
 packet-filter configuration rather than this installation's anchor.
 
+Ownership is enforced before every write: a markerless file is foreign, so
+apply refuses with `AnchorConflict` rather than overwriting it; an unreadable
+file or packet-filter observation fails closed; only an absent or marker-owned
+file is written, and a marker-owned file whose bytes and both loaded rule
+classes already match is a converged no-op. Teardown is likewise idempotent: an
+already marker-only, empty anchor is `NoChange`, while a foreign or missing
+file with loaded rules leaves those rules in place and reports
+`ManagedAnchorResidueObserved`.
+
 ### The receipt
 
 The gateway's firewall receipt records the install and the removal as the
@@ -208,3 +217,24 @@ refusal it returns is `FirewallError::GatewayAttachmentMissing`; the doctor
 names the three lines the administrator has to add and the file that has to
 exist before the parent is loaded. The product repairs the administrator's
 configuration for nobody.
+
+## Windows gateway ownership (M005)
+
+The Windows gateway backend is implemented for Windows Server 2025 x64; its
+closure remains blocked on `windows-2025` evidence and no support claim is
+published. The ADR-011 host-global rule applies to IPv4 forwarding: the previous
+value is recorded in a durable gateway receipt at
+`C:\ProgramData\wg-basic\netd\gateway.json`, and teardown restores it only
+when this installation changed it and the live value is still the value the
+installation set. The receipt also records the installation-scoped WinNAT name
+when masquerading, the scoped UDP filter name and its listen port.
+
+Only recorded objects are removed on teardown; a foreign NetNAT is never
+deleted. A missing receipt is only `NotFound`: a read or parse failure fails
+closed instead of treating the receipt as absent. The receipt is written
+atomically with an owner-only temporary file in the same directory, so a crash
+cannot leave a truncated receipt that loses the ownership record. A converged
+gateway apply is a no-op; teardown still removes a receipt that is the only
+object left, and reports `NoChange` when no receipt exists. Host-only policy
+and policy removal tear down the recorded gateway objects; the adapter itself
+is removed by the interface layer.

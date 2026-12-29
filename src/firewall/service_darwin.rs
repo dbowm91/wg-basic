@@ -102,53 +102,86 @@ impl FirewallService {
 
     /// Plans the firewall work for one installation identity.
     ///
-    /// The host-only contract has no firewall actions: there is no table to
-    /// replace and no forwarding to enable. A policy that needs either is
-    /// refused.
+    /// The plan observes the host without writing anything. It reports the
+    /// actions apply would perform: installing the managed anchor for a
+    /// gateway that is not converged, or removing it for a host-only,
+    /// routed-LAN, or teardown policy that still owns PF state. A policy that
+    /// needs forwarding is refused by validation where the mode does not allow
+    /// it.
     pub fn plan(
         &self,
         installation_id: InstallationId,
         wireguard_interface: &InterfaceName,
         policy: Option<&DesiredNetworkPolicy>,
     ) -> Result<FirewallPlanSummary, FirewallError> {
+        let (observed_ipv4_forwarding, observed_ipv6_forwarding) = host_forwarding_state();
         let Some(policy) = policy else {
-            return Ok(empty_plan(wireguard_interface));
+            let (actions, warnings) = self.release_plan(installation_id)?;
+            return Ok(FirewallPlanSummary {
+                wireguard_interface: wireguard_interface.clone(),
+                actions,
+                warnings,
+                required_filter_rules: Vec::new(),
+                routed_lan: None,
+                gateway: None,
+                observed_ipv4_forwarding,
+                observed_ipv6_forwarding,
+            });
         };
         policy.validate(wireguard_interface)?;
         match policy.mode {
-            NetworkPolicyMode::HostOnly => Ok(empty_plan(wireguard_interface)),
+            NetworkPolicyMode::HostOnly => {
+                let (actions, warnings) = self.release_plan(installation_id)?;
+                Ok(FirewallPlanSummary {
+                    wireguard_interface: wireguard_interface.clone(),
+                    actions,
+                    warnings,
+                    required_filter_rules: Vec::new(),
+                    routed_lan: None,
+                    gateway: None,
+                    observed_ipv4_forwarding,
+                    observed_ipv6_forwarding,
+                })
+            }
             // The internet exit gateway is the one mode the product writes
             // for: it installs the installation's own anchor's rules, and it
             // refuses when the administrator has not attached the parent.
             NetworkPolicyMode::Gateway => {
                 let device = self.tunnel_device(wireguard_interface);
-                let verdict = self.observe_gateway(installation_id, policy, device.as_deref());
+                let state = self.observe_gateway_state(installation_id, policy, device.as_deref());
+                let actions = if state.install_needed {
+                    vec![FirewallActionKind::InstallManagedPfAnchor]
+                } else {
+                    Vec::new()
+                };
                 Ok(FirewallPlanSummary {
                     wireguard_interface: wireguard_interface.clone(),
-                    actions: Vec::new(),
+                    actions,
                     warnings: Vec::new(),
                     required_filter_rules: Vec::new(),
                     routed_lan: None,
-                    gateway: Some(verdict),
-                    observed_ipv4_forwarding: host_forwarding_state().0,
-                    observed_ipv6_forwarding: host_forwarding_state().1,
+                    gateway: Some(state.verdict),
+                    observed_ipv4_forwarding,
+                    observed_ipv6_forwarding,
                 })
             }
             NetworkPolicyMode::RoutedLan => {
+                let (actions, mut warnings) = self.release_plan(installation_id)?;
+                warnings.push(FirewallWarning::RoutedLanFilterIsOperatorManaged);
                 let device = self.tunnel_device(wireguard_interface);
                 let verdict = self.observe_routed_lan(installation_id, policy, device.as_deref());
                 Ok(FirewallPlanSummary {
                     wireguard_interface: wireguard_interface.clone(),
-                    actions: Vec::new(),
-                    warnings: vec![FirewallWarning::RoutedLanFilterIsOperatorManaged],
+                    actions,
+                    warnings,
                     required_filter_rules: device
                         .as_deref()
                         .and_then(|device| render_routed_rules(policy, device).ok())
                         .unwrap_or_default(),
                     routed_lan: Some(verdict),
                     gateway: None,
-                    observed_ipv4_forwarding: host_forwarding_state().0,
-                    observed_ipv6_forwarding: host_forwarding_state().1,
+                    observed_ipv4_forwarding,
+                    observed_ipv6_forwarding,
                 })
             }
         }
@@ -156,12 +189,10 @@ impl FirewallService {
 
     /// Applies the firewall plan.
     ///
-    /// On Darwin the plan writes nothing: the product owns no PF state, no
-    /// forwarding sysctl, and no host route. The honest receipt is therefore
-    /// `NoChange` — nothing was written and nothing is claimed to have been
-    /// written. What the receipt *does* carry is the verification that the
-    /// routed-LAN prerequisites are actually in place, because a refusal is
-    /// returned as an error rather than dressed up as a success.
+    /// The observed convergence decides what changes. A converged gateway
+    /// installs nothing and reports `NoChange`; a teardown whose anchor is
+    /// already marker-only and empty reports `NoChange` too. Every write is
+    /// bounded to the installation's own anchor file and anchor.
     pub fn apply(
         &self,
         installation_id: InstallationId,
@@ -194,7 +225,9 @@ impl FirewallService {
                     }
                     // A teardown does not remove the operator-managed filter; it
                     // reports the residue so the operator can act on it.
-                    if self.operator_filter_residue(installation_id).is_some() {
+                    if self.operator_filter_residue(installation_id).is_some()
+                        && !warnings.contains(&FirewallWarning::RoutedLanFilterResidueObserved)
+                    {
                         warnings.push(FirewallWarning::RoutedLanFilterResidueObserved);
                     }
                 }
@@ -205,16 +238,27 @@ impl FirewallService {
                     if let Some(device) = device.as_deref() {
                         let _ = render_gateway_rules(policy, device)?;
                     }
-                    let verdict = self.observe_gateway(installation_id, policy, device.as_deref());
+                    let Some(verdict) = plan.gateway else {
+                        return Err(FirewallError::BackendFailure);
+                    };
                     if let Some(error) = verdict.error() {
                         return Err(error);
                     }
                     let Some(device) = device else {
                         return Err(FirewallError::BackendFailure);
                     };
-                    self.install_gateway_anchor(installation_id, policy, &device)?;
-                    actions.push(FirewallActionKind::InstallManagedPfAnchor);
-                    status = ApplyStatus::Applied;
+                    if plan
+                        .actions
+                        .contains(&FirewallActionKind::InstallManagedPfAnchor)
+                    {
+                        if self.install_gateway_anchor(installation_id, policy, &device)? {
+                            status = ApplyStatus::Applied;
+                        } else {
+                            actions.retain(|action| {
+                                *action != FirewallActionKind::InstallManagedPfAnchor
+                            });
+                        }
+                    }
                 }
                 NetworkPolicyMode::HostOnly => {
                     // The product owns nothing in this mode except what it
@@ -322,17 +366,18 @@ impl FirewallService {
         Ok(())
     }
 
-    /// Proves that the gateway prerequisites are in place, and reports which
-    /// one is missing.
+    /// Proves that the gateway prerequisites are in place, decides whether the
+    /// anchor still needs installing, and reports which prerequisite is
+    /// missing.
     ///
     /// Every check is an observation. Nothing here writes PF state, a
     /// forwarding sysctl, or a host route.
-    fn observe_gateway(
+    fn observe_gateway_state(
         &self,
         installation_id: InstallationId,
         policy: &DesiredNetworkPolicy,
         device: Option<&str>,
-    ) -> GatewayVerdict {
+    ) -> GatewayObservation {
         let forwarding_ok = require_forwarding(policy).is_ok();
         let anchor = pf::anchor_name(installation_id);
         let expected = device.and_then(|device| render_gateway_rules(policy, device).ok());
@@ -345,20 +390,22 @@ impl FirewallService {
         } else {
             pf::RequiredAttachments::FILTER_ONLY
         };
-        // A product-owned anchor file whose content no longer matches the
-        // desired rules is stale product state: apply replaces it. Only a
-        // foreign anchor is fail-closed drift.
-        let anchor_file_owned = pfctl::read_anchor_file(&anchor)
-            .ok()
-            .flatten()
-            .is_some_and(|content| pf::owns_anchor_file(&content, installation_id));
-        gateway_verdict(
+        let (file, content) = observe_anchor_file(installation_id, &anchor);
+        let file_matches_expected = match (expected.as_ref(), content.as_deref()) {
+            (Some(expected), Some(content)) => {
+                let expected_content = pf::anchor_file_content(installation_id, expected);
+                content == expected_content.as_str()
+            }
+            _ => false,
+        };
+        gateway_state(
             forwarding_ok,
             &anchor,
             observation.as_ref(),
             expected.as_ref(),
             required,
-            anchor_file_owned,
+            file,
+            file_matches_expected,
         )
     }
 
@@ -374,11 +421,21 @@ impl FirewallService {
         installation_id: InstallationId,
         policy: &DesiredNetworkPolicy,
         device: &str,
-    ) -> Result<(), FirewallError> {
+    ) -> Result<bool, FirewallError> {
         // Token refusal happens before any anchor-file write and before any
         // `pfctl` spawn. A name PF would read as an operator or a list leaves
         // the installation's anchor unchanged.
         let expected = render_gateway_rules(policy, device)?;
+        // Convergence is re-checked immediately before writing: a gateway that
+        // became converged since plan is a no-op, and a conflicting anchor is
+        // refused before the file is replaced.
+        let state = self.observe_gateway_state(installation_id, policy, Some(device));
+        if let Some(error) = state.verdict.error() {
+            return Err(error);
+        }
+        if !state.install_needed {
+            return Ok(false);
+        }
         let anchor = pf::anchor_name(installation_id);
         let content = pf::anchor_file_content(installation_id, &expected);
         pfctl::install_anchor(&anchor, &content).map_err(map_apply_error)?;
@@ -391,7 +448,7 @@ impl FirewallService {
         if !pf::nat_content_matches(nat, &expected) {
             return Err(FirewallError::NatDrift);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Empties the installation's own anchor when the product owns it.
@@ -416,41 +473,84 @@ impl FirewallService {
         &self,
         installation_id: InstallationId,
     ) -> Result<AnchorRelease, FirewallError> {
+        match self.observe_anchor_release(installation_id)? {
+            pf::AnchorReleaseDecision::Clear => {
+                let anchor = pf::anchor_name(installation_id);
+                let marker_only = format!("{}\n", pf::anchor_file_marker(installation_id));
+                pfctl::clear_anchor(&anchor, &marker_only).map_err(map_apply_error)?;
+                Ok(AnchorRelease::Released)
+            }
+            pf::AnchorReleaseDecision::Nothing => Ok(AnchorRelease::Nothing),
+            pf::AnchorReleaseDecision::Foreign => Ok(AnchorRelease::Foreign),
+            pf::AnchorReleaseDecision::Unreadable => Err(FirewallError::BackendFailure),
+        }
+    }
+
+    /// The actions and warnings a release would produce, observed without
+    /// writing anything.
+    fn release_plan(
+        &self,
+        installation_id: InstallationId,
+    ) -> Result<(Vec<FirewallActionKind>, Vec<FirewallWarning>), FirewallError> {
+        let mut actions = Vec::new();
+        let mut warnings = Vec::new();
+        match self.observe_anchor_release(installation_id)? {
+            pf::AnchorReleaseDecision::Clear => {
+                actions.push(FirewallActionKind::RemoveManagedPfAnchor);
+            }
+            pf::AnchorReleaseDecision::Foreign => {
+                warnings.push(FirewallWarning::ManagedAnchorResidueObserved);
+            }
+            pf::AnchorReleaseDecision::Nothing => {}
+            pf::AnchorReleaseDecision::Unreadable => {
+                return Err(FirewallError::BackendFailure);
+            }
+        }
+        Ok((actions, warnings))
+    }
+
+    /// Decides whether release changes anything from the observed anchor file
+    /// and loaded rules. Read failures fail closed.
+    fn observe_anchor_release(
+        &self,
+        installation_id: InstallationId,
+    ) -> Result<pf::AnchorReleaseDecision, FirewallError> {
         let anchor = pf::anchor_name(installation_id);
-        let file = match pfctl::read_anchor_file(&anchor) {
-            Ok(file) => file,
+        let (file, content) = match pfctl::read_anchor_file(&anchor) {
+            Ok(Some(content)) => {
+                let state = if pf::owns_anchor_file(&content, installation_id) {
+                    pf::AnchorFileState::Owned
+                } else {
+                    pf::AnchorFileState::Foreign
+                };
+                (state, Some(content))
+            }
+            Ok(None) => (pf::AnchorFileState::Absent, None),
             Err(error) => return Err(map_apply_error(error)),
         };
-        let owns = file
+        let marker = pf::anchor_file_marker(installation_id);
+        let file_marker_only = content
             .as_deref()
-            .is_some_and(|content| pf::owns_anchor_file(content, installation_id));
-        if owns {
-            let marker_only = format!("{}\n", pf::anchor_file_marker(installation_id));
-            pfctl::clear_anchor(&anchor, &marker_only).map_err(map_apply_error)?;
-            return Ok(AnchorRelease::Released);
-        }
-        // The file is not the product's, or there is no file at all. Anything
-        // the anchor still holds belongs to somebody else, and the product
-        // does not remove it. A genuine absence observation is `Nothing`;
-        // every other observation error is an apply failure.
-        let observation = match pfctl::observe(&anchor) {
-            Ok(observation) => observation,
-            Err(pfctl::ObservationError::AnchorAbsent) => return Ok(AnchorRelease::Nothing),
+            .is_some_and(|content| content.trim() == marker);
+        let loaded_has_rules = match pfctl::observe(&anchor) {
+            Ok(observation) => {
+                observation
+                    .anchor_filter
+                    .as_deref()
+                    .is_some_and(|content| !content.trim().is_empty())
+                    || observation
+                        .anchor_nat
+                        .as_deref()
+                        .is_some_and(|content| !content.trim().is_empty())
+            }
+            Err(pfctl::ObservationError::AnchorAbsent) => false,
             Err(error) => return Err(map_observation_error(error)),
         };
-        let holds_rules = observation
-            .anchor_filter
-            .as_deref()
-            .is_some_and(|content| !content.trim().is_empty())
-            || observation
-                .anchor_nat
-                .as_deref()
-                .is_some_and(|content| !content.trim().is_empty());
-        Ok(if holds_rules {
-            AnchorRelease::Foreign
-        } else {
-            AnchorRelease::Nothing
-        })
+        Ok(pf::anchor_release_decision(
+            file,
+            file_marker_only,
+            loaded_has_rules,
+        ))
     }
 
     /// Releases the managed anchor when the product owns it, and records what
@@ -469,13 +569,24 @@ impl FirewallService {
     ) -> Result<(), FirewallError> {
         match self.release_managed_anchor(installation_id)? {
             AnchorRelease::Released => {
-                actions.push(FirewallActionKind::RemoveManagedPfAnchor);
+                warnings
+                    .retain(|warning| *warning != FirewallWarning::ManagedAnchorResidueObserved);
+                if !actions.contains(&FirewallActionKind::RemoveManagedPfAnchor) {
+                    actions.push(FirewallActionKind::RemoveManagedPfAnchor);
+                }
                 *status = ApplyStatus::Applied;
             }
             AnchorRelease::Foreign => {
-                warnings.push(FirewallWarning::ManagedAnchorResidueObserved);
+                actions.retain(|action| *action != FirewallActionKind::RemoveManagedPfAnchor);
+                if !warnings.contains(&FirewallWarning::ManagedAnchorResidueObserved) {
+                    warnings.push(FirewallWarning::ManagedAnchorResidueObserved);
+                }
             }
-            AnchorRelease::Nothing => {}
+            AnchorRelease::Nothing => {
+                actions.retain(|action| *action != FirewallActionKind::RemoveManagedPfAnchor);
+                warnings
+                    .retain(|warning| *warning != FirewallWarning::ManagedAnchorResidueObserved);
+            }
         }
         Ok(())
     }
@@ -485,7 +596,9 @@ impl FirewallService {
     fn operator_filter_residue(&self, installation_id: InstallationId) -> Option<String> {
         let anchor = pf::anchor_name(installation_id);
         let observation = pfctl::observe(&anchor).ok()?;
-        observation.anchor_filter
+        observation
+            .anchor_filter
+            .filter(|content| !content.trim().is_empty())
     }
 
     /// Proves that the approved destinations are reachable the way the policy
@@ -546,20 +659,6 @@ impl FirewallService {
     }
 }
 
-/// The plan for a policy that needs no firewall action.
-fn empty_plan(wireguard_interface: &InterfaceName) -> FirewallPlanSummary {
-    FirewallPlanSummary {
-        wireguard_interface: wireguard_interface.clone(),
-        actions: Vec::new(),
-        warnings: Vec::new(),
-        required_filter_rules: Vec::new(),
-        routed_lan: None,
-        gateway: None,
-        observed_ipv4_forwarding: host_forwarding_state().0,
-        observed_ipv6_forwarding: host_forwarding_state().1,
-    }
-}
-
 /// The filter rules an operator has to install for one routed-LAN policy.
 fn render_routed_rules(
     policy: &DesiredNetworkPolicy,
@@ -575,35 +674,74 @@ fn render_routed_rules(
     .filter)
 }
 
-/// The gateway verdict, decided from facts already gathered.
+/// The observed state of the installation's anchor file.
+///
+/// A read failure is `Unreadable`, never `Absent`: ownership that cannot be
+/// proven must fail closed instead of allowing a foreign file to be replaced.
+fn observe_anchor_file(
+    installation_id: InstallationId,
+    anchor: &str,
+) -> (pf::AnchorFileState, Option<String>) {
+    match pfctl::read_anchor_file(anchor) {
+        Ok(Some(content)) => {
+            let state = if pf::owns_anchor_file(&content, installation_id) {
+                pf::AnchorFileState::Owned
+            } else {
+                pf::AnchorFileState::Foreign
+            };
+            (state, Some(content))
+        }
+        Ok(None) => (pf::AnchorFileState::Absent, None),
+        Err(_) => (pf::AnchorFileState::Unreadable, None),
+    }
+}
+
+/// What one gateway observation found and whether apply still has work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GatewayObservation {
+    verdict: GatewayVerdict,
+    install_needed: bool,
+}
+
+/// The gateway verdict and install decision, from facts already gathered.
 ///
 /// The facts are passed in rather than read here, because "which prerequisite
 /// is missing" is a decision, and a decision that can only be made on a live
 /// host is a decision nobody can test.
 ///
 /// The order matters. Forwarding is the first thing a gateway needs, the
-/// administrator's attachment is the second, and the anchor's own content is
-/// the third: an administrator who has not attached the parent has not had a
-/// chance to install anything, so reporting drift before the attachment would
-/// name the wrong problem.
-fn gateway_verdict(
+/// administrator's attachment is the second, and the anchor's own ownership
+/// and content are the third: an administrator who has not attached the parent
+/// has not had a chance to install anything, so reporting ownership conflict
+/// before the attachment would name the wrong problem.
+fn gateway_state(
     forwarding_ok: bool,
     anchor: &str,
     observation: Option<&pfctl::PfObservation>,
     expected: Option<&pf::PfRuleSet>,
     required: pf::RequiredAttachments,
-    anchor_file_owned: bool,
-) -> GatewayVerdict {
+    file: pf::AnchorFileState,
+    file_matches_expected: bool,
+) -> GatewayObservation {
     if !forwarding_ok {
-        return GatewayVerdict::ForwardingDisabled;
+        return GatewayObservation {
+            verdict: GatewayVerdict::ForwardingDisabled,
+            install_needed: false,
+        };
     }
     let Some(expected) = expected else {
         // Without a proven managed tunnel there is no device to bind the rules
         // to, so the anchor's contract cannot be checked at all.
-        return GatewayVerdict::TunnelUnavailable;
+        return GatewayObservation {
+            verdict: GatewayVerdict::TunnelUnavailable,
+            install_needed: false,
+        };
     };
     let Some(observation) = observation else {
-        return GatewayVerdict::ApplyRefused;
+        return GatewayObservation {
+            verdict: GatewayVerdict::ApplyRefused,
+            install_needed: false,
+        };
     };
     // The administrator's parent has to invoke the managed anchor in every
     // table the policy's rules use. A masquerading gateway needs both the
@@ -614,27 +752,61 @@ fn gateway_verdict(
         anchor,
         required,
     ) {
-        return GatewayVerdict::AttachmentMissing;
+        return GatewayObservation {
+            verdict: GatewayVerdict::AttachmentMissing,
+            install_needed: false,
+        };
     }
-    // An anchor that holds no rules at all is not drift: it is an anchor the
-    // product has yet to install into. An anchor holding rules the product
-    // did not render is drift, unless the anchor file itself carries the
-    // product's ownership marker: then the loaded rules are stale product
-    // content that apply replaces. The two rule classes are checked
-    // separately because the NAT table is a different table.
-    if !anchor_file_owned {
-        if let Some(content) = observation.anchor_filter.as_deref() {
-            if !content.trim().is_empty() && !pf::anchor_content_matches(content, expected) {
-                return GatewayVerdict::FilterDrift;
-            }
-        }
-        if let Some(content) = observation.anchor_nat.as_deref() {
-            if !content.trim().is_empty() && !pf::nat_content_matches(content, expected) {
-                return GatewayVerdict::NatDrift;
-            }
-        }
+    // An existing markerless file, an unreadable file, or loaded rules the
+    // product did not render are fail-closed conflicts. Only an absent or
+    // product-owned file may be written, and an owned file that already
+    // matches its desired bytes and both loaded rule classes is converged.
+    match pf::gateway_anchor_decision(
+        file,
+        file_matches_expected,
+        observation.anchor_filter.as_deref(),
+        observation.anchor_nat.as_deref(),
+        expected,
+    ) {
+        pf::GatewayAnchorDecision::Install => GatewayObservation {
+            verdict: GatewayVerdict::Ready,
+            install_needed: true,
+        },
+        pf::GatewayAnchorDecision::AlreadyConverged => GatewayObservation {
+            verdict: GatewayVerdict::Ready,
+            install_needed: false,
+        },
+        pf::GatewayAnchorDecision::Conflict => GatewayObservation {
+            verdict: GatewayVerdict::AnchorConflict,
+            install_needed: false,
+        },
+        pf::GatewayAnchorDecision::Unreadable => GatewayObservation {
+            verdict: GatewayVerdict::ApplyRefused,
+            install_needed: false,
+        },
     }
-    GatewayVerdict::Ready
+}
+
+/// The gateway verdict alone, for callers that only report.
+fn gateway_verdict(
+    forwarding_ok: bool,
+    anchor: &str,
+    observation: Option<&pfctl::PfObservation>,
+    expected: Option<&pf::PfRuleSet>,
+    required: pf::RequiredAttachments,
+    file: pf::AnchorFileState,
+    file_matches_expected: bool,
+) -> GatewayVerdict {
+    gateway_state(
+        forwarding_ok,
+        anchor,
+        observation,
+        expected,
+        required,
+        file,
+        file_matches_expected,
+    )
+    .verdict
 }
 
 /// The rules the product installs for one gateway policy.
@@ -781,6 +953,7 @@ fn map_apply_error(error: pfctl::ApplyError) -> FirewallError {
         pfctl::ApplyError::WriteFailed => FirewallError::BackendFailure,
         pfctl::ApplyError::DigestMismatch => FirewallError::BackendFailure,
         pfctl::ApplyError::InvalidAnchor => FirewallError::AnchorConflict,
+        pfctl::ApplyError::AnchorConflict => FirewallError::AnchorConflict,
     }
 }
 
@@ -793,6 +966,7 @@ impl GatewayVerdict {
             GatewayVerdict::AttachmentMissing => Some(FirewallError::GatewayAttachmentMissing),
             GatewayVerdict::FilterDrift => Some(FirewallError::FilterDrift),
             GatewayVerdict::NatDrift => Some(FirewallError::NatDrift),
+            GatewayVerdict::AnchorConflict => Some(FirewallError::AnchorConflict),
             GatewayVerdict::TunnelUnavailable => Some(FirewallError::BackendFailure),
             GatewayVerdict::ApplyRefused => Some(FirewallError::BackendFailure),
         }
@@ -944,6 +1118,7 @@ mod tests {
                 Some(&attached),
                 Some(&expected),
                 pf::RequiredAttachments::FILTER_AND_NAT,
+                pf::AnchorFileState::Absent,
                 false,
             ),
             GatewayVerdict::ForwardingDisabled
@@ -956,6 +1131,7 @@ mod tests {
                 Some(&attached),
                 None,
                 pf::RequiredAttachments::FILTER_AND_NAT,
+                pf::AnchorFileState::Absent,
                 false,
             ),
             GatewayVerdict::TunnelUnavailable
@@ -968,6 +1144,21 @@ mod tests {
                 None,
                 Some(&expected),
                 pf::RequiredAttachments::FILTER_AND_NAT,
+                pf::AnchorFileState::Absent,
+                false,
+            ),
+            GatewayVerdict::ApplyRefused
+        );
+        // An unreadable anchor file fails closed rather than allowing a
+        // foreign file to be treated as absent.
+        assert_eq!(
+            gateway_verdict(
+                true,
+                anchor,
+                Some(&attached),
+                Some(&expected),
+                pf::RequiredAttachments::FILTER_AND_NAT,
+                pf::AnchorFileState::Unreadable,
                 false,
             ),
             GatewayVerdict::ApplyRefused
@@ -988,6 +1179,7 @@ mod tests {
                 Some(&filter_only),
                 Some(&expected),
                 pf::RequiredAttachments::FILTER_AND_NAT,
+                pf::AnchorFileState::Absent,
                 false,
             ),
             GatewayVerdict::AttachmentMissing
@@ -1002,13 +1194,25 @@ mod tests {
                 Some(&attached),
                 Some(&expected),
                 pf::RequiredAttachments::FILTER_AND_NAT,
+                pf::AnchorFileState::Absent,
                 false,
             ),
             GatewayVerdict::Ready
         );
+        let empty_state = gateway_state(
+            true,
+            anchor,
+            Some(&attached),
+            Some(&expected),
+            pf::RequiredAttachments::FILTER_AND_NAT,
+            pf::AnchorFileState::Absent,
+            false,
+        );
+        assert_eq!(empty_state.verdict, GatewayVerdict::Ready);
+        assert!(empty_state.install_needed);
 
-        // An anchor holding rules the product did not render is drift, and the
-        // two rule classes are judged separately.
+        // Loaded rules without a marker file are foreign, not product drift:
+        // overwriting them would replace somebody else's anchor.
         let filter_drifted = pfctl::PfObservation {
             parent_filter: attached.parent_filter.clone(),
             parent_nat: attached.parent_nat.clone(),
@@ -1024,9 +1228,10 @@ mod tests {
                 Some(&filter_drifted),
                 Some(&expected),
                 pf::RequiredAttachments::FILTER_AND_NAT,
+                pf::AnchorFileState::Absent,
                 false,
             ),
-            GatewayVerdict::FilterDrift
+            GatewayVerdict::AnchorConflict
         );
         let nat_drifted = pfctl::PfObservation {
             parent_filter: attached.parent_filter.clone(),
@@ -1043,9 +1248,36 @@ mod tests {
                 Some(&nat_drifted),
                 Some(&expected),
                 pf::RequiredAttachments::FILTER_AND_NAT,
+                pf::AnchorFileState::Absent,
                 false,
             ),
-            GatewayVerdict::NatDrift
+            GatewayVerdict::AnchorConflict
+        );
+        // A markerless existing file is foreign even when its loaded rules
+        // already match the rendered policy.
+        let exact_filter = expected.filter.join("\n");
+        let exact_nat = expected.nat.join("\n");
+        let exact = pfctl::PfObservation {
+            parent_filter: attached.parent_filter.clone(),
+            parent_nat: attached.parent_nat.clone(),
+            anchor_filter: Some(exact_filter),
+            anchor_nat: Some(exact_nat),
+        };
+        assert_eq!(
+            gateway_verdict(
+                true,
+                anchor,
+                Some(&exact),
+                Some(&expected),
+                pf::RequiredAttachments::FILTER_AND_NAT,
+                pf::AnchorFileState::Foreign,
+                true,
+            ),
+            GatewayVerdict::AnchorConflict
+        );
+        assert_eq!(
+            GatewayVerdict::AnchorConflict.error(),
+            Some(FirewallError::AnchorConflict)
         );
     }
 
@@ -1068,6 +1300,7 @@ mod tests {
                 Some(&filter_only),
                 Some(&expected),
                 pf::RequiredAttachments::FILTER_ONLY,
+                pf::AnchorFileState::Absent,
                 false,
             ),
             GatewayVerdict::Ready
@@ -1087,10 +1320,24 @@ mod tests {
                 Some(&stale_nat),
                 Some(&expected),
                 pf::RequiredAttachments::FILTER_ONLY,
+                pf::AnchorFileState::Absent,
                 false,
             ),
-            GatewayVerdict::NatDrift
+            GatewayVerdict::AnchorConflict
         );
+        // The same stale NAT rules behind the product's ownership marker are
+        // replaceable product state.
+        let owned = gateway_state(
+            true,
+            anchor,
+            Some(&stale_nat),
+            Some(&expected),
+            pf::RequiredAttachments::FILTER_ONLY,
+            pf::AnchorFileState::Owned,
+            false,
+        );
+        assert_eq!(owned.verdict, GatewayVerdict::Ready);
+        assert!(owned.install_needed);
     }
 
     #[test]
@@ -1108,7 +1355,7 @@ mod tests {
                 "nat on en0 inet from 10.99.0.0/24 to any -> (en0) round-robin\n".to_owned(),
             ),
         };
-        // Foreign anchor content is drift.
+        // A markerless file holding foreign rules is an ownership conflict.
         assert_eq!(
             gateway_verdict(
                 true,
@@ -1116,25 +1363,57 @@ mod tests {
                 Some(&attached),
                 Some(&expected),
                 pf::RequiredAttachments::FILTER_AND_NAT,
+                pf::AnchorFileState::Foreign,
                 false,
             ),
-            GatewayVerdict::FilterDrift
+            GatewayVerdict::AnchorConflict
         );
         // The same content behind the product's ownership marker is stale
         // product state that apply is allowed to replace.
         let owned_content = pf::anchor_file_content(installation(), &expected);
         assert!(pf::owns_anchor_file(&owned_content, installation()));
-        assert_eq!(
-            gateway_verdict(
-                true,
-                &anchor,
-                Some(&attached),
-                Some(&expected),
-                pf::RequiredAttachments::FILTER_AND_NAT,
-                true,
-            ),
-            GatewayVerdict::Ready
+        let stale = gateway_state(
+            true,
+            &anchor,
+            Some(&attached),
+            Some(&expected),
+            pf::RequiredAttachments::FILTER_AND_NAT,
+            pf::AnchorFileState::Owned,
+            false,
         );
+        assert_eq!(stale.verdict, GatewayVerdict::Ready);
+        assert!(stale.install_needed);
+        // Exact file bytes and both loaded rule classes are converged: a
+        // repeated apply performs no write at all.
+        let exact = pfctl::PfObservation {
+            parent_filter: attached.parent_filter.clone(),
+            parent_nat: attached.parent_nat.clone(),
+            anchor_filter: Some(expected.filter.join("\n")),
+            anchor_nat: Some(expected.nat.join("\n")),
+        };
+        let converged = gateway_state(
+            true,
+            &anchor,
+            Some(&exact),
+            Some(&expected),
+            pf::RequiredAttachments::FILTER_AND_NAT,
+            pf::AnchorFileState::Owned,
+            true,
+        );
+        assert_eq!(converged.verdict, GatewayVerdict::Ready);
+        assert!(!converged.install_needed);
+        // Exact loaded rules do not excuse a file whose bytes differ.
+        let stale_file = gateway_state(
+            true,
+            &anchor,
+            Some(&exact),
+            Some(&expected),
+            pf::RequiredAttachments::FILTER_AND_NAT,
+            pf::AnchorFileState::Owned,
+            false,
+        );
+        assert_eq!(stale_file.verdict, GatewayVerdict::Ready);
+        assert!(stale_file.install_needed);
         // Ownership does not waive the administrator's parent attachment.
         let unattached = pfctl::PfObservation {
             parent_filter: "anchor \"com.apple/*\" all\n".to_owned(),
@@ -1149,6 +1428,7 @@ mod tests {
                 Some(&unattached),
                 Some(&expected),
                 pf::RequiredAttachments::FILTER_AND_NAT,
+                pf::AnchorFileState::Owned,
                 true,
             ),
             GatewayVerdict::AttachmentMissing

@@ -329,19 +329,13 @@ impl ManagementService {
         }
     }
 
-    async fn aggregate_metrics(&self) -> AggregateMetrics {
-        match self.api.worker().metrics_snapshot().await {
-            Ok((health, clients_total, clients_enabled)) => AggregateMetrics {
-                clients_total,
-                clients_enabled,
-                backend_reachable: health.netd_reachable,
-            },
-            Err(_) => AggregateMetrics {
-                clients_total: 0,
-                clients_enabled: 0,
-                backend_reachable: false,
-            },
-        }
+    async fn aggregate_metrics(&self) -> Result<AggregateMetrics, WorkerError> {
+        let (health, clients_total, clients_enabled) = self.api.worker().metrics_snapshot().await?;
+        Ok(AggregateMetrics {
+            clients_total,
+            clients_enabled,
+            backend_reachable: health.netd_reachable,
+        })
     }
 
     /// The origin policy and limiter in force.
@@ -614,7 +608,10 @@ impl ManagementService {
                     super::Admission::Refused { .. } => return response::unavailable(),
                     super::Admission::Allowed { .. } => {}
                 }
-                let snapshot = self.aggregate_metrics().await;
+                let snapshot = match self.aggregate_metrics().await {
+                    Ok(snapshot) => snapshot,
+                    Err(_) => return response::unavailable(),
+                };
                 json_response(
                     eggserve_primitives::StatusCode::OK,
                     &serde_json::json!({
@@ -633,7 +630,10 @@ impl ManagementService {
                     super::Admission::Refused { .. } => return response::unavailable(),
                     super::Admission::Allowed { .. } => {}
                 }
-                let snapshot = self.aggregate_metrics().await;
+                let snapshot = match self.aggregate_metrics().await {
+                    Ok(snapshot) => snapshot,
+                    Err(_) => return response::unavailable(),
+                };
                 let body = format_prometheus_exposition(snapshot, crate::release::PACKAGE_VERSION);
                 response::build(
                     eggserve_primitives::StatusCode::OK,

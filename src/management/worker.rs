@@ -88,6 +88,17 @@ pub const WORKER_STOP_DEADLINE: Duration = Duration::from_secs(10);
 /// How often the stop polls the worker thread for completion.
 const WORKER_STOP_POLL: Duration = Duration::from_millis(50);
 
+/// Headroom left under the reply deadline for commit, serialization, and the
+/// oneshot reply itself after a bounded post-commit reconciliation.
+const MUTATION_REPLY_MARGIN: Duration = Duration::from_secs(1);
+
+/// How long a background retry may spend on one reconcile attempt.
+const BACKGROUND_RECONCILE_BUDGET: Duration = Duration::from_secs(1);
+
+/// Delay between background attempts to converge a committed generation whose
+/// inline reconciliation exhausted its reply budget.
+const RECONCILE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
 /// How long the management daemon waits for the privileged daemon to answer
 /// before its startup reconciliation.
 ///
@@ -1196,7 +1207,13 @@ fn run(
         return;
     }
 
-    serve(runtime, &mut receiver, &stopping, &read_snapshot);
+    serve(
+        runtime,
+        &mut receiver,
+        &stopping,
+        &read_snapshot,
+        config.reply_deadline.saturating_sub(MUTATION_REPLY_MARGIN),
+    );
     clear_read_snapshot(&read_snapshot);
 }
 
@@ -1385,10 +1402,11 @@ impl From<crate::product::ProductError> for ProductCommandError {
 
 fn run_product_mutation<T>(
     runtime: &ManagementRuntime,
+    reconcile_budget: Duration,
     commit: impl FnOnce() -> Result<(T, ProductMutationReceipt), crate::product::ProductError>,
 ) -> Result<(T, ProductMutationReceipt), ProductCommandError> {
     let (value, pending) = commit()?;
-    let receipt = reconcile_receipt(runtime, pending);
+    let receipt = reconcile_receipt(runtime, pending, reconcile_budget);
     Ok((value, receipt))
 }
 
@@ -1398,13 +1416,27 @@ fn run_product_mutation<T>(
 fn reconcile_receipt(
     runtime: &ManagementRuntime,
     pending: ProductMutationReceipt,
+    reconcile_budget: Duration,
 ) -> ProductMutationReceipt {
-    match runtime.reconcile_after_commit(pending.generation) {
+    match runtime.reconcile_after_commit_within(pending.generation, reconcile_budget) {
         Ok(receipt) => receipt,
         Err(error) => {
             ProductMutationReceipt::degraded(pending.generation, degraded_category(&error))
         }
     }
+}
+
+/// Schedules the worker loop's next background convergence attempt when a
+/// committed mutation could not be enforced inside its reply budget.
+fn note_mutation_retry(
+    reconcile_retry_at: &mut Option<std::time::Instant>,
+    receipt: &ProductMutationReceipt,
+) {
+    *reconcile_retry_at = if receipt.is_enforced() {
+        None
+    } else {
+        Some(std::time::Instant::now() + RECONCILE_RETRY_INTERVAL)
+    };
 }
 
 fn product_failure(error: ProductCommandError) -> ProductFailure {
@@ -1470,7 +1502,10 @@ fn serve(
     receiver: &mut mpsc::Receiver<WorkerCommand>,
     stopping: &AtomicBool,
     read_snapshot: &Mutex<Option<ReadSnapshot>>,
+    mutation_reconcile_budget: Duration,
 ) {
+    let background_reconcile_budget = mutation_reconcile_budget.min(BACKGROUND_RECONCILE_BUDGET);
+    let mut reconcile_retry_at: Option<std::time::Instant> = None;
     // One current-thread timer. It exists so a stored deadline can wake this
     // thread. It does not accept commands and it does not run a fixed loop.
     let timer = match tokio::runtime::Builder::new_current_thread()
@@ -1488,12 +1523,35 @@ fn serve(
             if stopping.load(Ordering::Acquire) {
                 break;
             }
+            // A committed mutation whose inline reconcile exhausted its reply
+            // budget is retried here, never by delaying the reply that already
+            // told the caller the commit was durable.
+            if reconcile_retry_at.is_some_and(|at| std::time::Instant::now() >= at) {
+                let converged = match runtime.reconcile_current_within(background_reconcile_budget)
+                {
+                    Ok(None) => true,
+                    Ok(Some(outcome)) => outcome.converged,
+                    Err(_) => false,
+                };
+                publish_read_snapshot(&runtime, read_snapshot);
+                reconcile_retry_at = if converged {
+                    None
+                } else {
+                    Some(std::time::Instant::now() + RECONCILE_RETRY_INTERVAL)
+                };
+            }
             // After startup, an expiry failure must not take the listener down.
             // The next wake tries the same clients again.
             if matches!(expire_due(&runtime), Ok(true)) {
                 publish_read_snapshot(&runtime, read_snapshot);
             }
-            let command = if let Some(wait) = expiry_wait(&runtime) {
+            let retry_wait = reconcile_retry_at
+                .map(|at| at.saturating_duration_since(std::time::Instant::now()));
+            let wait = match (expiry_wait(&runtime), retry_wait) {
+                (Some(expiry), Some(retry)) => Some(expiry.min(retry)),
+                (expiry, retry) => expiry.or(retry),
+            };
+            let command = if let Some(wait) = wait {
                 tokio::select! {
                     biased;
                     command = receiver.recv() => command,
@@ -1592,53 +1650,66 @@ fn serve(
                 }
                 WorkerCommand::SetupServer { command, reply } => {
                     let service = ProductService::new(runtime.store());
-                    let result = run_product_mutation(&runtime, || service.setup_server(command))
-                        .map(|(server, receipt)| SetupReply { server, receipt })
-                        .map_err(product_failure);
-                    if result.is_ok() {
+                    let result = run_product_mutation(&runtime, mutation_reconcile_budget, || {
+                        service.setup_server(command)
+                    })
+                    .map(|(server, receipt)| SetupReply { server, receipt })
+                    .map_err(product_failure);
+                    if let Ok(reply_value) = &result {
                         publish_read_snapshot(&runtime, read_snapshot);
+                        note_mutation_retry(&mut reconcile_retry_at, &reply_value.receipt);
                     }
                     let _ = reply.send(result);
                 }
                 WorkerCommand::SetupAmneziaServer { command, reply } => {
                     let service = ProductService::new(runtime.store());
-                    let result =
-                        run_product_mutation(&runtime, || service.setup_amnezia_server(command))
-                            .map(|(server, receipt)| SetupReply { server, receipt })
-                            .map_err(product_failure);
-                    if result.is_ok() {
+                    let result = run_product_mutation(&runtime, mutation_reconcile_budget, || {
+                        service.setup_amnezia_server(command)
+                    })
+                    .map(|(server, receipt)| SetupReply { server, receipt })
+                    .map_err(product_failure);
+                    if let Ok(reply_value) = &result {
                         publish_read_snapshot(&runtime, read_snapshot);
+                        note_mutation_retry(&mut reconcile_retry_at, &reply_value.receipt);
                     }
                     let _ = reply.send(result);
                 }
                 WorkerCommand::CreateClient { command, reply } => {
                     let service = ProductService::new(runtime.store());
-                    let result = run_product_mutation(&runtime, || service.create_client(command))
-                        .map(|(client, receipt)| ClientMutationReply { client, receipt })
-                        .map_err(product_failure);
-                    if result.is_ok() {
+                    let result = run_product_mutation(&runtime, mutation_reconcile_budget, || {
+                        service.create_client(command)
+                    })
+                    .map(|(client, receipt)| ClientMutationReply { client, receipt })
+                    .map_err(product_failure);
+                    if let Ok(reply_value) = &result {
                         publish_read_snapshot(&runtime, read_snapshot);
+                        note_mutation_retry(&mut reconcile_retry_at, &reply_value.receipt);
                     }
                     let _ = reply.send(result);
                 }
                 WorkerCommand::UpdateClient { command, reply } => {
                     let service = ProductService::new(runtime.store());
-                    let result = run_product_mutation(&runtime, || service.update_client(command))
-                        .map(|(client, receipt)| ClientMutationReply { client, receipt })
-                        .map_err(product_failure);
-                    if result.is_ok() {
+                    let result = run_product_mutation(&runtime, mutation_reconcile_budget, || {
+                        service.update_client(command)
+                    })
+                    .map(|(client, receipt)| ClientMutationReply { client, receipt })
+                    .map_err(product_failure);
+                    if let Ok(reply_value) = &result {
                         publish_read_snapshot(&runtime, read_snapshot);
+                        note_mutation_retry(&mut reconcile_retry_at, &reply_value.receipt);
                     }
                     let _ = reply.send(result);
                 }
                 WorkerCommand::SetClientEnabled { command, reply } => {
                     let service = ProductService::new(runtime.store());
-                    let result =
-                        run_product_mutation(&runtime, || service.set_client_enabled(command))
-                            .map(|(client, receipt)| ClientMutationReply { client, receipt })
-                            .map_err(product_failure);
-                    if result.is_ok() {
+                    let result = run_product_mutation(&runtime, mutation_reconcile_budget, || {
+                        service.set_client_enabled(command)
+                    })
+                    .map(|(client, receipt)| ClientMutationReply { client, receipt })
+                    .map_err(product_failure);
+                    if let Ok(reply_value) = &result {
                         publish_read_snapshot(&runtime, read_snapshot);
+                        note_mutation_retry(&mut reconcile_retry_at, &reply_value.receipt);
                     }
                     let _ = reply.send(result);
                 }
@@ -1646,10 +1717,13 @@ fn serve(
                     let service = ProductService::new(runtime.store());
                     let result = service
                         .delete_client(command)
-                        .map(|pending| reconcile_receipt(&runtime, pending))
+                        .map(|pending| {
+                            reconcile_receipt(&runtime, pending, mutation_reconcile_budget)
+                        })
                         .map_err(|error| product_failure(error.into()));
-                    if result.is_ok() {
+                    if let Ok(receipt) = &result {
                         publish_read_snapshot(&runtime, read_snapshot);
+                        note_mutation_retry(&mut reconcile_retry_at, receipt);
                     }
                     let _ = reply.send(result);
                 }
@@ -2197,7 +2271,7 @@ mod tests {
         drop(store);
         let runtime = ManagementRuntime::open(&temp.db(), absent_socket(&temp)).unwrap();
         let generation = DesiredGeneration::new(1).unwrap();
-        let (value, receipt) = run_product_mutation(&runtime, || {
+        let (value, receipt) = run_product_mutation(&runtime, Duration::from_secs(4), || {
             Ok((7u32, ProductMutationReceipt::pending(generation)))
         })
         .expect("a committed value survives a reconcile failure");
@@ -2208,6 +2282,24 @@ mod tests {
             Some(crate::product::DegradedCategory::ReconcileUnavailable)
         );
         assert!(!receipt.is_enforced());
+    }
+
+    #[test]
+    fn a_degraded_mutation_schedules_the_background_retry_and_convergence_clears_it() {
+        let generation = DesiredGeneration::new(1).unwrap();
+        let mut retry = None;
+        note_mutation_retry(
+            &mut retry,
+            &ProductMutationReceipt::degraded(
+                generation,
+                crate::product::DegradedCategory::BackendTimeout,
+            ),
+        );
+        assert!(retry.is_some());
+        note_mutation_retry(&mut retry, &ProductMutationReceipt::converged(generation));
+        assert!(retry.is_none());
+        note_mutation_retry(&mut retry, &ProductMutationReceipt::pending(generation));
+        assert!(retry.is_some());
     }
 
     #[test]

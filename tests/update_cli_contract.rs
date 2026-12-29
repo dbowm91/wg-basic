@@ -22,7 +22,7 @@ fn update_commands_are_explicit_and_mutations_refuse_without_root() {
         return;
     }
 
-    for command in ["run", "recover"] {
+    for command in ["check", "run", "recover"] {
         let output = Command::new(BINARY)
             .args(["update", command])
             .output()
@@ -38,4 +38,19 @@ fn update_commands_are_explicit_and_mutations_refuse_without_root() {
             "`update {command}` must refuse without root and never elevate: {diagnostic}"
         );
     }
+
+    let status = Command::new(BINARY)
+        .args(["system", "status"])
+        .output()
+        .unwrap();
+    assert!(!status.status.success());
+    let diagnostic = format!(
+        "{}{}",
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr)
+    );
+    assert!(
+        diagnostic.contains("requires effective root"),
+        "`system status` must refuse without root and never elevate: {diagnostic}"
+    );
 }

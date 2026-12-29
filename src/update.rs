@@ -2531,18 +2531,7 @@ pub fn recover() -> Result<(), String> {
         } else {
             &journal.old_binary_sha256
         };
-        if let Err(error) = validate_transaction_artifacts(&journal)
-            .and_then(|_| load_old_install_metadata(&journal).map(|_| ()))
-            .and_then(|_| {
-                if journal.state_backup_sha256.is_some() {
-                    validate_state_backup(&journal)
-                } else if journal.phase == UpdatePhase::RolledBack {
-                    Ok(())
-                } else {
-                    Err("terminal update lacks its required state backup".into())
-                }
-            })
-        {
+        if let Err(error) = validate_terminal_recovery_artifacts(&journal) {
             let stop = stop_owned_services();
             return Err(format!(
                 "terminal recovery artifacts are invalid; {}: {error}",
@@ -2840,6 +2829,22 @@ fn recovery_requires_state_restore(
     }
 }
 
+/// Validates every terminal-transaction artifact, starting with the
+/// transaction directory's own ownership and mode before any artifact inside
+/// it is inspected.
+fn validate_terminal_recovery_artifacts(journal: &UpdateJournal) -> Result<(), String> {
+    validate_transaction_directory(journal)?;
+    validate_transaction_artifacts(journal)?;
+    load_old_install_metadata(journal).map(|_| ())?;
+    if journal.state_backup_sha256.is_some() {
+        validate_state_backup(journal)
+    } else if journal.phase == UpdatePhase::RolledBack {
+        Ok(())
+    } else {
+        Err("terminal update lacks its required state backup".into())
+    }
+}
+
 fn validate_transaction_directory(journal: &UpdateJournal) -> Result<(), String> {
     let metadata = fs::symlink_metadata(&journal.transaction_dir)
         .map_err(|_| "update recovery directory is unavailable")?;
@@ -3083,6 +3088,15 @@ mod tests {
         assert_eq!(parsed.schema, JOURNAL_SCHEMA);
         assert_eq!(parsed.old_state_identity, None);
         assert!(parsed.validate(root).is_ok());
+    }
+
+    #[test]
+    fn terminal_recovery_validates_the_transaction_directory_before_artifacts() {
+        let mut value = journal(Path::new("/nonexistent-wg-basic-terminal-root"));
+        value.phase = UpdatePhase::Committed;
+        value.state_backup_sha256 = Some("e".repeat(64));
+        let error = validate_terminal_recovery_artifacts(&value).unwrap_err();
+        assert_eq!(error, "update recovery directory is unavailable");
     }
 
     #[test]

@@ -23,6 +23,11 @@ pub const INSTALL_ROOT: &str = r"C:\ProgramData\wg-basic";
 /// Installation receipt recording the product-owned layout.
 pub const RECEIPT_PATH: &str = r"C:\ProgramData\wg-basic\install.json";
 
+/// Durable ownership marker written before the installer creates the serve
+/// account and removed only after the receipt records that ownership. It lets
+/// a rerun after an interrupted install recognize the account it created.
+pub const ACCOUNT_OWNERSHIP_MARKER_PATH: &str = r"C:\ProgramData\wg-basic\serve-account-owned";
+
 /// Schema version of the installation receipt.
 pub const INSTALL_RECEIPT_SCHEMA: u32 = 1;
 
@@ -298,6 +303,174 @@ pub fn plan_forwarding(
             },
             set_to: restore,
         }
+    }
+}
+
+/// What gateway apply does to the IPv4 forwarding toggle.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ForwardingAction {
+    #[default]
+    None,
+    Enable,
+    Restore,
+}
+
+/// Classifies a forwarding write from the live value and the planned value.
+pub fn forwarding_action(live_enabled: bool, set_to: Option<bool>) -> ForwardingAction {
+    match set_to {
+        Some(true) if !live_enabled => ForwardingAction::Enable,
+        Some(value) if value != live_enabled => ForwardingAction::Restore,
+        _ => ForwardingAction::None,
+    }
+}
+
+/// Whether a NetNAT with this name is present on the host.
+pub fn nat_present(existing: &[ObservedNat], name: &str) -> bool {
+    existing.iter().any(|nat| nat.name == name)
+}
+
+/// The observed facts gateway planning decides from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GatewayChangeInput {
+    pub masquerade: bool,
+    pub prefix: Option<String>,
+    pub owned_nat: String,
+    pub recorded_nat: Option<String>,
+    pub existing_nats: Vec<ObservedNat>,
+    pub desired_filter: Option<String>,
+    pub desired_port: Option<u16>,
+    pub desired_filter_installed: bool,
+    pub recorded_filter: Option<String>,
+    pub recorded_filter_port: Option<u16>,
+    pub recorded_filter_installed: bool,
+    pub forwarding: ForwardingAction,
+    pub receipt_matches: bool,
+}
+
+/// The host changes a gateway apply still has to make.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GatewayChangeSet {
+    pub forwarding: ForwardingAction,
+    pub replace_nat: bool,
+    pub remove_nat: Vec<String>,
+    pub install_filter: bool,
+    pub remove_filters: Vec<String>,
+    pub write_receipt: bool,
+}
+
+impl GatewayChangeSet {
+    /// Whether the gateway is already converged.
+    pub fn is_empty(&self) -> bool {
+        self.forwarding == ForwardingAction::None
+            && !self.replace_nat
+            && self.remove_nat.is_empty()
+            && !self.install_filter
+            && self.remove_filters.is_empty()
+            && !self.write_receipt
+    }
+}
+
+/// Plans the host changes a gateway apply still has to make.
+///
+/// A foreign NetNAT is a refusal, never a deletion. A missing listen filter
+/// observation conservatively requires installing the filter and rewriting the
+/// receipt, because convergence cannot be proven without the desired port.
+pub fn plan_gateway_changes(input: &GatewayChangeInput) -> Result<GatewayChangeSet, &'static str> {
+    let mut changes = GatewayChangeSet {
+        forwarding: input.forwarding,
+        ..GatewayChangeSet::default()
+    };
+    if input.masquerade {
+        let prefix = input.prefix.as_deref().unwrap_or("");
+        match decide_nat(&input.existing_nats, &input.owned_nat, prefix) {
+            NatDecision::Create { .. } | NatDecision::Replace { .. } => {
+                changes.replace_nat = true;
+            }
+            NatDecision::Adopt { .. } => {}
+            NatDecision::Refuse { reason } => return Err(reason),
+        }
+    } else {
+        let mut candidates = vec![input.owned_nat.clone()];
+        if let Some(recorded) = &input.recorded_nat {
+            if !candidates.contains(recorded) {
+                candidates.push(recorded.clone());
+            }
+        }
+        for candidate in candidates {
+            if nat_present(&input.existing_nats, &candidate) {
+                changes.remove_nat.push(candidate);
+            }
+        }
+    }
+    match (&input.desired_filter, input.desired_port) {
+        (Some(desired), Some(_port)) => {
+            match (&input.recorded_filter, input.recorded_filter_installed) {
+                (Some(recorded), installed) if recorded != desired => {
+                    changes.install_filter = !input.desired_filter_installed;
+                    if installed {
+                        changes.remove_filters.push(recorded.clone());
+                    }
+                }
+                _ => {
+                    changes.install_filter = !input.desired_filter_installed;
+                }
+            }
+        }
+        _ => {
+            changes.install_filter = true;
+            changes.write_receipt = true;
+        }
+    }
+    if !input.receipt_matches {
+        changes.write_receipt = true;
+    }
+    Ok(changes)
+}
+
+/// The observed facts gateway teardown decides from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GatewayTeardownInput {
+    pub has_receipt: bool,
+    pub recorded_filter: Option<String>,
+    pub recorded_filter_present: bool,
+    pub recorded_nat: Option<String>,
+    pub recorded_nat_present: bool,
+    pub restore_forwarding: Option<bool>,
+}
+
+/// The host changes gateway teardown still has to make.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GatewayTeardownPlan {
+    pub remove_filter: bool,
+    pub remove_nat: bool,
+    pub restore_forwarding: Option<bool>,
+    pub remove_receipt: bool,
+}
+
+impl GatewayTeardownPlan {
+    /// Whether teardown has nothing to change.
+    pub fn is_empty(&self) -> bool {
+        !self.remove_filter
+            && !self.remove_nat
+            && self.restore_forwarding.is_none()
+            && !self.remove_receipt
+    }
+}
+
+/// Plans teardown from the durable receipt and what is actually present.
+///
+/// Only observed objects are removed. The receipt itself is still removed when
+/// it is the only thing left, so teardown is not a permanent no-op after the
+/// host objects disappeared. Without a receipt there is nothing to undo.
+pub fn plan_gateway_teardown(input: &GatewayTeardownInput) -> GatewayTeardownPlan {
+    if !input.has_receipt {
+        return GatewayTeardownPlan::default();
+    }
+    GatewayTeardownPlan {
+        remove_filter: input.recorded_filter.is_some() && input.recorded_filter_present,
+        remove_nat: input.recorded_nat.is_some() && input.recorded_nat_present,
+        restore_forwarding: input.restore_forwarding,
+        remove_receipt: true,
     }
 }
 
@@ -763,5 +936,199 @@ mod tests {
         let encoded = serde_json::to_vec(&value).unwrap();
         assert!(parse_install_receipt(&encoded).is_err());
         assert!(parse_install_receipt(&vec![b' '; MAX_INSTALL_RECEIPT_BYTES + 1]).is_err());
+    }
+
+    fn owned_nat() -> ObservedNat {
+        ObservedNat {
+            name: "wg-basic-1".into(),
+            internal_prefix: "10.8.0.0/24".into(),
+        }
+    }
+
+    fn converged_gateway_input() -> GatewayChangeInput {
+        GatewayChangeInput {
+            masquerade: true,
+            prefix: Some("10.8.0.0/24".into()),
+            owned_nat: "wg-basic-1".into(),
+            recorded_nat: Some("wg-basic-1".into()),
+            existing_nats: vec![owned_nat()],
+            desired_filter: Some("wg-basic-1-udp-51820".into()),
+            desired_port: Some(51820),
+            desired_filter_installed: true,
+            recorded_filter: Some("wg-basic-1-udp-51820".into()),
+            recorded_filter_port: Some(51820),
+            recorded_filter_installed: true,
+            forwarding: ForwardingAction::None,
+            receipt_matches: true,
+        }
+    }
+
+    #[test]
+    fn a_converged_gateway_has_no_change_set() {
+        let changes = plan_gateway_changes(&converged_gateway_input()).unwrap();
+        assert!(changes.is_empty(), "{changes:?}");
+        assert_eq!(changes, GatewayChangeSet::default());
+    }
+
+    #[test]
+    fn a_gateway_plan_reports_missing_nat_filter_receipt_and_forwarding() {
+        let input = GatewayChangeInput {
+            existing_nats: Vec::new(),
+            desired_filter_installed: false,
+            recorded_filter: None,
+            recorded_filter_port: None,
+            recorded_filter_installed: false,
+            forwarding: ForwardingAction::Enable,
+            receipt_matches: false,
+            ..converged_gateway_input()
+        };
+        let changes = plan_gateway_changes(&input).unwrap();
+        assert!(changes.replace_nat);
+        assert!(changes.remove_nat.is_empty());
+        assert!(changes.install_filter);
+        assert!(changes.remove_filters.is_empty());
+        assert!(changes.write_receipt);
+        assert_eq!(changes.forwarding, ForwardingAction::Enable);
+        assert!(!changes.is_empty());
+    }
+
+    #[test]
+    fn a_foreign_nat_is_still_a_refusal_in_the_change_plan() {
+        let input = GatewayChangeInput {
+            existing_nats: vec![ObservedNat {
+                name: "Wsl".into(),
+                internal_prefix: "172.20.0.0/20".into(),
+            }],
+            ..converged_gateway_input()
+        };
+        assert!(plan_gateway_changes(&input).is_err());
+    }
+
+    #[test]
+    fn a_forward_only_gateway_removes_its_owned_nat() {
+        let input = GatewayChangeInput {
+            masquerade: false,
+            prefix: None,
+            recorded_nat: None,
+            ..converged_gateway_input()
+        };
+        let changes = plan_gateway_changes(&input).unwrap();
+        assert!(!changes.replace_nat);
+        assert_eq!(changes.remove_nat, vec!["wg-basic-1".to_owned()]);
+        assert!(!changes.install_filter);
+        assert!(!changes.write_receipt);
+    }
+
+    #[test]
+    fn a_changed_filter_port_installs_and_removes_the_old_filter() {
+        let input = GatewayChangeInput {
+            desired_filter: Some("wg-basic-1-udp-51821".into()),
+            desired_port: Some(51821),
+            desired_filter_installed: false,
+            recorded_filter: Some("wg-basic-1-udp-51820".into()),
+            recorded_filter_port: Some(51820),
+            recorded_filter_installed: true,
+            receipt_matches: false,
+            ..converged_gateway_input()
+        };
+        let changes = plan_gateway_changes(&input).unwrap();
+        assert!(changes.install_filter);
+        assert_eq!(
+            changes.remove_filters,
+            vec!["wg-basic-1-udp-51820".to_owned()]
+        );
+        assert!(changes.write_receipt);
+
+        let already_installed = GatewayChangeInput {
+            desired_filter_installed: true,
+            receipt_matches: false,
+            ..input
+        };
+        let changes = plan_gateway_changes(&already_installed).unwrap();
+        assert!(!changes.install_filter);
+        assert_eq!(
+            changes.remove_filters,
+            vec!["wg-basic-1-udp-51820".to_owned()]
+        );
+        assert!(changes.write_receipt);
+    }
+
+    #[test]
+    fn an_unavailable_listen_filter_conservatively_requires_filter_and_receipt() {
+        let input = GatewayChangeInput {
+            desired_filter: None,
+            desired_port: None,
+            desired_filter_installed: false,
+            ..converged_gateway_input()
+        };
+        let changes = plan_gateway_changes(&input).unwrap();
+        assert!(changes.install_filter);
+        assert!(changes.write_receipt);
+    }
+
+    #[test]
+    fn forwarding_action_distinguishes_enable_restore_and_none() {
+        assert_eq!(
+            forwarding_action(false, Some(true)),
+            ForwardingAction::Enable
+        );
+        assert_eq!(
+            forwarding_action(true, Some(false)),
+            ForwardingAction::Restore
+        );
+        assert_eq!(forwarding_action(true, Some(true)), ForwardingAction::None);
+        assert_eq!(forwarding_action(false, None), ForwardingAction::None);
+    }
+
+    #[test]
+    fn teardown_with_only_a_receipt_still_removes_it() {
+        let input = GatewayTeardownInput {
+            has_receipt: true,
+            recorded_filter: None,
+            recorded_filter_present: false,
+            recorded_nat: None,
+            recorded_nat_present: false,
+            restore_forwarding: None,
+        };
+        let plan = plan_gateway_teardown(&input);
+        assert!(plan.remove_receipt);
+        assert!(!plan.remove_filter);
+        assert!(!plan.remove_nat);
+        assert_eq!(plan.restore_forwarding, None);
+        assert!(!plan.is_empty());
+    }
+
+    #[test]
+    fn absent_receipt_yields_no_teardown_changes() {
+        let input = GatewayTeardownInput {
+            has_receipt: false,
+            recorded_filter: Some("wg-basic-1-udp-51820".into()),
+            recorded_filter_present: true,
+            recorded_nat: Some("wg-basic-1".into()),
+            recorded_nat_present: true,
+            restore_forwarding: Some(false),
+        };
+        assert_eq!(
+            plan_gateway_teardown(&input),
+            GatewayTeardownPlan::default()
+        );
+        assert!(plan_gateway_teardown(&input).is_empty());
+    }
+
+    #[test]
+    fn teardown_removes_observed_filter_nat_and_restores_forwarding() {
+        let input = GatewayTeardownInput {
+            has_receipt: true,
+            recorded_filter: Some("wg-basic-1-udp-51820".into()),
+            recorded_filter_present: true,
+            recorded_nat: Some("wg-basic-1".into()),
+            recorded_nat_present: true,
+            restore_forwarding: Some(false),
+        };
+        let plan = plan_gateway_teardown(&input);
+        assert!(plan.remove_filter);
+        assert!(plan.remove_nat);
+        assert_eq!(plan.restore_forwarding, Some(false));
+        assert!(plan.remove_receipt);
     }
 }

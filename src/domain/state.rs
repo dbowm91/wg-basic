@@ -492,15 +492,15 @@ pub fn validate_desired_state(state: &DesiredState) -> Result<(), StateValidatio
         }
     }
     if let Some(policy) = &state.network_policy {
-        let Some(interface) = state
+        if !state
             .interfaces
             .iter()
-            .find(|interface| interface.name == policy.wireguard_interface)
-        else {
+            .any(|interface| interface.name == policy.wireguard_interface)
+        {
             return Err(StateValidationError::NetworkPolicyUnknownInterface(
                 policy.wireguard_interface.clone(),
             ));
-        };
+        }
         if names.contains(&policy.egress_interface) {
             return Err(StateValidationError::NetworkPolicyEgressIsManagedInterface(
                 policy.egress_interface.clone(),
@@ -553,11 +553,11 @@ pub fn validate_desired_state(state: &DesiredState) -> Result<(), StateValidatio
             .source_prefixes
             .iter()
             .filter(|prefix| prefix.network().addr().is_ipv6())
-            .any(|prefix| !interface.tunnel_prefixes.contains(prefix))
+            .any(|prefix| !source_prefix_is_managed(state, prefix))
         {
             return Err(StateValidationError::NetworkPolicyIpv6PrefixNotManaged);
         }
-        validate_policy_mode(policy, interface)?;
+        validate_policy_mode(policy, state)?;
         validate_tunnel_ingress(policy, state)?;
     }
     Ok(())
@@ -644,7 +644,7 @@ fn validate_tunnel_ingress(
 /// masquerades.
 fn validate_policy_mode(
     policy: &DesiredNetworkPolicy,
-    interface: &DesiredInterface,
+    state: &DesiredState,
 ) -> Result<(), StateValidationError> {
     match policy.mode {
         NetworkPolicyMode::HostOnly => {
@@ -721,12 +721,13 @@ fn validate_policy_mode(
                     },
                 );
             }
-            // A routed LAN forwards traffic that claims to come from the tunnel
-            // pool, so every source prefix must stay inside that pool.
+            // A routed LAN forwards traffic that claims to come from a managed
+            // tunnel pool. Multiple managed interfaces may back one policy, so a
+            // source prefix is valid when any managed pool carries it.
             if policy
                 .source_prefixes
                 .iter()
-                .any(|source| !interface.tunnel_prefixes.contains(source))
+                .any(|source| !source_prefix_is_managed(state, source))
             {
                 return Err(StateValidationError::NetworkPolicyRoutedLanSourceNotManaged);
             }
@@ -754,6 +755,19 @@ fn validate_policy_mode(
         }
     }
     Ok(())
+}
+
+/// Whether a policy source prefix sits in any managed interface's tunnel pool.
+///
+/// One policy can govern several managed tunnels (for example a WireGuard
+/// interface and an AmneziaWG interface), so the source prefixes it names are
+/// checked against the union of the declared managed pools rather than only
+/// against the single interface named by `wireguard_interface`.
+fn source_prefix_is_managed(state: &DesiredState, prefix: &NetworkPrefix) -> bool {
+    state
+        .interfaces
+        .iter()
+        .any(|interface| interface.tunnel_prefixes.contains(prefix))
 }
 
 /// Whether an address is link-local in either family.
@@ -1090,6 +1104,48 @@ mod tests {
             validate_desired_state(&masquerading),
             Err(StateValidationError::NetworkPolicyRoutedLanMasquerade)
         );
+    }
+
+    #[test]
+    fn a_routed_lan_source_prefix_may_belong_to_another_managed_interface() {
+        let mut desired = policy_state(NetworkPolicyMode::RoutedLan);
+        let policy = desired.network_policy.as_mut().unwrap();
+        policy.ipv4_forwarding_required = true;
+        policy
+            .destination_prefixes
+            .push(NetworkPrefix::new("192.168.9.0/24".parse().unwrap()));
+        let mut second = desired.interfaces[0].clone();
+        second.id = InterfaceId::new();
+        second.name = "wg1".parse().unwrap();
+        second.listen_port = Some(51821);
+        second.peers.clear();
+        second.clients.clear();
+        second.addresses.clear();
+        second.routes.clear();
+        second.tunnel_prefixes = vec![NetworkPrefix::new("10.9.0.0/24".parse().unwrap())];
+        desired.interfaces.push(second);
+        desired.network_policy.as_mut().unwrap().source_prefixes =
+            vec![NetworkPrefix::new("10.9.0.0/24".parse().unwrap())];
+        assert_eq!(validate_desired_state(&desired), Ok(()));
+    }
+
+    #[test]
+    fn an_ipv6_policy_source_prefix_may_belong_to_another_managed_interface() {
+        let mut desired = policy_state(NetworkPolicyMode::Gateway);
+        let policy = desired.network_policy.as_mut().unwrap();
+        policy.ipv6_forwarding_required = true;
+        policy.source_prefixes = vec![NetworkPrefix::new("2001:db8::/64".parse().unwrap())];
+        let mut second = desired.interfaces[0].clone();
+        second.id = InterfaceId::new();
+        second.name = "wg1".parse().unwrap();
+        second.listen_port = Some(51821);
+        second.peers.clear();
+        second.clients.clear();
+        second.addresses.clear();
+        second.routes.clear();
+        second.tunnel_prefixes = vec![NetworkPrefix::new("2001:db8::/64".parse().unwrap())];
+        desired.interfaces.push(second);
+        assert_eq!(validate_desired_state(&desired), Ok(()));
     }
 
     /// A routed LAN forwards within one address family, so a destination

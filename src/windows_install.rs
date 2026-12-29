@@ -9,6 +9,9 @@ use crate::platform::windows::{self, BIN_DIR, INSTALL_ROOT, RUNTIME_DIR, STATE_D
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Exact content of the durable serve-account ownership marker.
+const ACCOUNT_OWNERSHIP_MARKER: &[u8] = b"wg-basic serve account owned v1\n";
+
 #[derive(Clone, Debug)]
 pub struct InstallStatus {
     pub sku_ok: bool,
@@ -95,10 +98,13 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
     };
     receipt.validate().map_err(|reason| reason.to_owned())?;
     let previous_receipt = read_receipt_file()?;
+    let prior_marker = read_account_ownership_marker()?;
     let prior_account_owned = previous_receipt
         .as_ref()
-        .is_some_and(|receipt| receipt.serve_account_created);
+        .is_some_and(|receipt| receipt.serve_account_created)
+        || prior_marker;
     let mut account_owned = prior_account_owned;
+    let mut marker_written = false;
     let actions = plan_layout(
         &receipt,
         previous_receipt.as_ref(),
@@ -136,9 +142,12 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
             verify_service_owned(windows::NETD_SERVICE, &netd_command())?;
         }
         // A fresh install must not silently adopt and reset an unrelated
-        // pre-existing local account with the serve account's name.
+        // pre-existing local account with the serve account's name. A durable
+        // marker left by an interrupted install proves ownership across a
+        // crash before the receipt is written.
+        let mut account_exists = false;
         if !serve_registered {
-            let account_exists = wg_basic_win32_sys::local_user_exists(windows::SERVE_ACCOUNT)
+            account_exists = wg_basic_win32_sys::local_user_exists(windows::SERVE_ACCOUNT)
                 .map_err(|error| format!("querying serve account: {error}"))?;
             if account_exists && !prior_account_owned {
                 return Err(
@@ -163,7 +172,18 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
             wg_basic_win32_sys::stop_service(windows::NETD_SERVICE)
                 .map_err(|error| format!("stopping netd service: {error}"))?;
         }
+        ensure_directory(Path::new(INSTALL_ROOT), &mut created_dirs)?;
+        ensure_directory(Path::new(BIN_DIR), &mut created_dirs)?;
+        ensure_directory(Path::new(STATE_DIR), &mut created_dirs)?;
+        ensure_directory(Path::new(RUNTIME_DIR), &mut created_dirs)?;
         if !serve_registered {
+            if !account_exists && !prior_account_owned {
+                write_file_atomic(
+                    Path::new(windows::ACCOUNT_OWNERSHIP_MARKER_PATH),
+                    ACCOUNT_OWNERSHIP_MARKER,
+                )?;
+                marker_written = true;
+            }
             let created = wg_basic_win32_sys::create_local_user(windows::SERVE_ACCOUNT, &password)
                 .map_err(|error| error.to_string())?;
             if created {
@@ -177,10 +197,6 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
         if wg_basic_win32_sys::account_in_administrators(windows::SERVE_ACCOUNT).unwrap_or(true) {
             return Err("the serve account is in Administrators".into());
         }
-        ensure_directory(Path::new(INSTALL_ROOT), &mut created_dirs)?;
-        ensure_directory(Path::new(BIN_DIR), &mut created_dirs)?;
-        ensure_directory(Path::new(STATE_DIR), &mut created_dirs)?;
-        ensure_directory(Path::new(RUNTIME_DIR), &mut created_dirs)?;
         for action in &actions {
             match action {
                 FileAction::Write {
@@ -240,6 +256,9 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
         let receipt_bytes = serde_json::to_vec(&receipt)
             .map_err(|error| format!("encoding installation receipt: {error}"))?;
         write_receipt_atomic(&receipt_bytes)?;
+        // The receipt is now the durable ownership record. A marker cleanup
+        // failure is harmless: uninstall still recognizes and removes it.
+        let _ = remove_account_ownership_marker();
         Ok(())
     })();
     if let Err(error) = result {
@@ -257,6 +276,9 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
         }
         if created_user {
             let _ = wg_basic_win32_sys::delete_local_user(windows::SERVE_ACCOUNT);
+            let _ = remove_account_ownership_marker();
+        } else if marker_written {
+            let _ = remove_account_ownership_marker();
         }
         for (path, previous) in applied.into_iter().rev() {
             match previous {
@@ -312,6 +334,7 @@ pub fn status() -> Result<InstallStatus, String> {
 }
 
 pub fn uninstall() -> Result<(), String> {
+    let marker_present = read_account_ownership_marker()?;
     let receipt = match read_receipt_file()? {
         Some(receipt) => receipt,
         None => {
@@ -336,7 +359,7 @@ pub fn uninstall() -> Result<(), String> {
                     }
                 }
             }
-            if serve || netd || owned_present {
+            if serve || netd || owned_present || marker_present {
                 return Err(
                     "installation receipt is missing but installation objects exist; refusing"
                         .into(),
@@ -400,12 +423,14 @@ pub fn uninstall() -> Result<(), String> {
     wg_basic_win32_sys::delete_service(windows::NETD_SERVICE)
         .map_err(|error| format!("deleting netd service: {error}"))?;
     // Only an account this installation created is removed; a pre-existing
-    // account adopted by an older installation is preserved. Deletion is
-    // idempotent: absent is success.
-    if receipt.serve_account_created {
+    // account adopted by an older installation is preserved. A surviving
+    // ownership marker covers an install interrupted before its receipt was
+    // written. Deletion is idempotent: absent is success.
+    if receipt.serve_account_created || marker_present {
         wg_basic_win32_sys::delete_local_user(windows::SERVE_ACCOUNT)
             .map_err(|error| format!("deleting serve account: {error}"))?;
     }
+    remove_account_ownership_marker()?;
     for (name, expected) in owned {
         if expected.is_none() {
             continue;
@@ -494,6 +519,40 @@ fn existing_file_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("{} cannot be inspected: {error}", path.display())),
+    }
+}
+
+fn read_account_ownership_marker() -> Result<bool, String> {
+    let path = Path::new(windows::ACCOUNT_OWNERSHIP_MARKER_PATH);
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "account ownership marker cannot be inspected: {error}"
+            ))
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("account ownership marker is not a regular non-symlink file".into());
+    }
+    if metadata.len() > ACCOUNT_OWNERSHIP_MARKER.len() as u64 {
+        return Err("account ownership marker is invalid".into());
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("account ownership marker cannot be read: {error}"))?;
+    if bytes != ACCOUNT_OWNERSHIP_MARKER {
+        return Err("account ownership marker is invalid".into());
+    }
+    Ok(true)
+}
+
+fn remove_account_ownership_marker() -> Result<(), String> {
+    let path = Path::new(windows::ACCOUNT_OWNERSHIP_MARKER_PATH);
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("removing account ownership marker: {error}")),
     }
 }
 

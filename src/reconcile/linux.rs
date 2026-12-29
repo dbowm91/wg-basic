@@ -544,21 +544,20 @@ enum RouteShape {
 
 /// Classifies one dumped route relative to a managed interface.
 ///
-/// Only main-table unicast routes with an explicit output interface and
-/// optional same-family gateway are representable. Policy-table, multipath,
-/// metric-bearing, and non-unicast routes are counted as unsupported instead
-/// of being silently skipped; local-table routes are kernel-generated and
-/// excluded. A route can select the interface either through a top-level
-/// output interface or through a multipath next hop.
+/// Supported main-table unicast routes are observed on every interface, so a
+/// same-destination route on another interface is visible to the planner as a
+/// conflict. Unsupported shapes only block deletion of the managed interface
+/// when they actually select it; routes belonging to other interfaces are
+/// unrelated. Local-table routes are kernel-generated and excluded. A route
+/// can select the managed interface either through a top-level output
+/// interface or through a multipath next hop.
 fn classify_route(message: &RouteMessage, ifindex: u32) -> RouteShape {
-    if !route_uses_interface(message, ifindex) {
-        return RouteShape::Unrelated;
-    }
     let table = route_table(message);
     if table == 255 {
         return RouteShape::Unrelated;
     }
-    if table != 254
+    let uses_managed_interface = route_uses_interface(message, ifindex);
+    let unsupported_shape = table != 254
         || message.header.kind != RouteType::Unicast
         || message.attributes.iter().any(|attribute| {
             matches!(
@@ -567,9 +566,13 @@ fn classify_route(message: &RouteMessage, ifindex: u32) -> RouteShape {
                     | RouteAttribute::Metrics(_)
                     | RouteAttribute::Priority(_)
             )
-        })
-    {
-        return RouteShape::Unsupported;
+        });
+    if unsupported_shape || route_output_interface(message).is_none() {
+        return if uses_managed_interface {
+            RouteShape::Unsupported
+        } else {
+            RouteShape::Unrelated
+        };
     }
     RouteShape::Supported
 }
@@ -887,7 +890,19 @@ mod tests {
         let other_interface = route_with_interface(8);
         assert_eq!(
             classify_route(&other_interface, managed),
-            RouteShape::Unrelated
+            RouteShape::Supported,
+            "a supported route on another interface is observed for conflict detection"
+        );
+        let foreign_policy_table = RouteMessageBuilder::<IpAddr>::new()
+            .destination_prefix(IpAddr::V4(Ipv4Addr::new(10, 12, 0, 0)), 24)
+            .unwrap()
+            .output_interface(8)
+            .table_id(100)
+            .build();
+        assert_eq!(
+            classify_route(&foreign_policy_table, managed),
+            RouteShape::Unrelated,
+            "an unsupported shape on another interface does not block managed deletion"
         );
 
         let local_table = RouteMessageBuilder::<IpAddr>::new()

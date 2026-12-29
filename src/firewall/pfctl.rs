@@ -141,6 +141,11 @@ pub enum ApplyError {
     /// The anchor name is not a name this module may use.
     #[error("the anchor name is not a plain name this installation may use")]
     InvalidAnchor,
+    /// An existing anchor file does not carry the ownership marker the
+    /// product is about to write, so replacing it would overwrite foreign
+    /// state.
+    #[error("the anchor file exists without the product's ownership marker")]
+    AnchorConflict,
 }
 
 /// Why one bounded invocation could not produce an answer.
@@ -364,6 +369,10 @@ pub fn clear_anchor(anchor: &str, content: &str) -> Result<(), ApplyError> {
     if !anchor_name_is_valid(anchor) {
         return Err(ApplyError::InvalidAnchor);
     }
+    // Verify ownership before flushing: a markerless file is foreign, and
+    // emptying the anchor first would destroy its rules before discovering
+    // that its file must not be rewritten.
+    existing_anchor_is_replaceable(&anchor_file_path(anchor), content)?;
     flush_anchor(anchor)?;
     write_and_verify(anchor, content)
 }
@@ -457,6 +466,7 @@ fn write_and_verify(anchor: &str, content: &str) -> Result<(), ApplyError> {
     let directory = Path::new(ANCHOR_DIRECTORY);
     let staged = directory.join(format!(".{anchor}.tmp"));
     let destination = anchor_file_path(anchor);
+    existing_anchor_is_replaceable(&destination, content)?;
     {
         let mut file = File::create(&staged).map_err(|_| ApplyError::WriteFailed)?;
         file.write_all(content.as_bytes())
@@ -471,6 +481,26 @@ fn write_and_verify(anchor: &str, content: &str) -> Result<(), ApplyError> {
     }
     let written = std::fs::read(&destination).map_err(|_| ApplyError::WriteFailed)?;
     verify_digest(&written, content)
+}
+
+/// Refuses to replace an existing anchor file unless its first line carries
+/// the same ownership marker as the content about to be written.
+///
+/// A missing file is replaceable. A file that cannot be read is a write
+/// failure; a readable file with a different (or missing) marker is foreign
+/// ownership, never silently overwritten.
+fn existing_anchor_is_replaceable(destination: &Path, content: &str) -> Result<(), ApplyError> {
+    let existing = match std::fs::read(destination) {
+        Ok(existing) => existing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(ApplyError::WriteFailed),
+    };
+    let existing = String::from_utf8(existing).map_err(|_| ApplyError::AnchorConflict)?;
+    if pf::anchor_file_marker_matches(&existing, content) {
+        Ok(())
+    } else {
+        Err(ApplyError::AnchorConflict)
+    }
 }
 
 /// Compares the bytes read back from the anchor file with the bytes that

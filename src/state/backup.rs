@@ -277,15 +277,12 @@ pub fn restore(
     validate_candidate(candidate)?;
     verify_target_parent(target)?;
 
-    let installation_id = read_installation_id_from_file(candidate)?;
-    let generation = read_generation_from_file(candidate)?;
-
     // Everything below works on a private copy. The candidate is an operator
     // artifact and must not be modified in place by migrating it.
     let staging = temporary_artifact(target, ".restore")?;
     let outcome = stage_restore(candidate, &staging, target);
 
-    let (schema_version, previous) = match outcome {
+    let staged = match outcome {
         Ok(result) => result,
         Err(error) => {
             // A failed restore must leave the original database untouched. The
@@ -299,22 +296,31 @@ pub fn restore(
     };
 
     Ok(RestoreReceipt {
-        installation_id,
-        generation,
-        schema_version,
+        installation_id: staged.installation_id,
+        generation: staged.generation,
+        schema_version: staged.schema_version,
         target: target.to_path_buf(),
-        previous_retained_at: previous,
+        previous_retained_at: staged.previous,
     })
+}
+
+/// What one validated, migrated staging copy carried into the target.
+struct StagedRestore {
+    installation_id: InstallationId,
+    generation: DesiredGeneration,
+    schema_version: i64,
+    previous: Option<PathBuf>,
 }
 
 /// Validates the candidate, migrates the staging copy, and replaces the target.
 ///
-/// Returns the post-migration schema version and the retained previous target.
+/// Returns the staged copy's own identity, desired generation, post-migration
+/// schema version, and retained previous target.
 fn stage_restore(
     candidate: &Path,
     staging: &Path,
     target: &Path,
-) -> Result<(i64, Option<PathBuf>), StateError> {
+) -> Result<StagedRestore, StateError> {
     create_private_file(staging)?;
 
     {
@@ -344,12 +350,11 @@ fn stage_restore(
     let product = inspection.load_product()?;
     super::store::product::validate_product(&persisted.state, &product.state)?;
     let metadata = inspection.installation_metadata()?;
-    if metadata.installation_id != installation_id_from_path(candidate)? {
-        return Err(StateError::Corrupt(
-            "installation identity changed during restore",
-        ));
-    }
-    if persisted.generation != metadata.desired_generation {
+    // The receipt describes the validated staged copy, not a path that could
+    // have been re-read or replaced while the copy was made.
+    let installation_id = metadata.installation_id;
+    let generation = metadata.desired_generation;
+    if persisted.generation != generation {
         return Err(StateError::Corrupt(
             "desired generation does not match the installation row",
         ));
@@ -364,7 +369,12 @@ fn stage_restore(
     wait_at_update_fixture_restore_gate(target)?;
 
     let previous = replace_target(staging, target)?;
-    Ok((schema_version, previous))
+    Ok(StagedRestore {
+        installation_id,
+        generation,
+        schema_version,
+        previous,
+    })
 }
 
 #[cfg(all(unix, feature = "update-test-fixtures"))]
@@ -412,15 +422,14 @@ fn replace_target(staging: &Path, target: &Path) -> Result<Option<PathBuf>, Stat
     let previous = match fs::symlink_metadata(target) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
             let retained = retained_previous_path(target);
-            remove_file_if_present(&retained, "previous target could not be retained")?;
-            for suffix in ["-wal", "-shm"] {
-                remove_file_if_present(
-                    &sidecar_path(&retained, suffix),
-                    "previous target could not be retained",
-                )?;
+            // The deterministic retained name holds the last recovery copy.
+            // Move that earlier copy aside first, so a failure later in this
+            // replacement can put both target and previous recovery copy back.
+            let preserved = preserve_retained_previous(&retained)?;
+            if fs::rename(target, &retained).is_err() {
+                restore_preserved_previous(&retained, preserved.as_deref());
+                return Err(StateError::Corrupt("previous target could not be retained"));
             }
-            fs::rename(target, &retained)
-                .map_err(|_| StateError::Corrupt("previous target could not be retained"))?;
             // SQLite sidecars belong to the database they were written for:
             // they must move with the retained copy, never stay beside the
             // restored one.
@@ -435,15 +444,17 @@ fn replace_target(staging: &Path, target: &Path) -> Result<Option<PathBuf>, Stat
                     Ok(false) => {}
                     Err(error) => {
                         restore_retained_sidecars_and_target(target, &retained, &moved_sidecars);
+                        restore_preserved_previous(&retained, preserved.as_deref());
                         return Err(error);
                     }
                 }
             }
             if let Err(error) = sync_directory(&parent) {
                 restore_retained_sidecars_and_target(target, &retained, &moved_sidecars);
+                restore_preserved_previous(&retained, preserved.as_deref());
                 return Err(error);
             }
-            Some(retained)
+            Some((retained, preserved))
         }
         Ok(_) => return Err(StateError::Corrupt("existing target is not a regular file")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -477,10 +488,10 @@ fn replace_target(staging: &Path, target: &Path) -> Result<Option<PathBuf>, Stat
             Ok(true) => moved_staging_sidecars.push((from, to)),
             Ok(false) => {}
             Err(error) => {
-                restore_previous_target(
+                rollback_replacement(
                     staging,
                     target,
-                    previous.as_deref(),
+                    previous.as_ref(),
                     &moved_staging_sidecars,
                     false,
                 );
@@ -489,10 +500,10 @@ fn replace_target(staging: &Path, target: &Path) -> Result<Option<PathBuf>, Stat
         }
     }
     if fs::rename(staging, target).is_err() {
-        restore_previous_target(
+        rollback_replacement(
             staging,
             target,
-            previous.as_deref(),
+            previous.as_ref(),
             &moved_staging_sidecars,
             false,
         );
@@ -502,16 +513,131 @@ fn replace_target(staging: &Path, target: &Path) -> Result<Option<PathBuf>, Stat
     }
     // The directory entry, not just the file contents, must be durable.
     if let Err(error) = sync_directory(&parent) {
-        restore_previous_target(
+        rollback_replacement(
             staging,
             target,
-            previous.as_deref(),
+            previous.as_ref(),
             &moved_staging_sidecars,
             true,
         );
         return Err(error);
     }
-    Ok(previous)
+    if let Some((_, preserved)) = &previous {
+        discard_preserved_previous(preserved.as_deref());
+    }
+    Ok(previous.map(|(retained, _)| retained))
+}
+
+/// Moves an existing deterministic retained copy and its sidecars out of the
+/// way before a new restore replaces them. The unique sibling name keeps the
+/// last recovery copy safe until the new replacement is durable.
+fn preserve_retained_previous(retained: &Path) -> Result<Option<PathBuf>, StateError> {
+    let mut present = false;
+    for path in [
+        retained.to_path_buf(),
+        sidecar_path(retained, "-wal"),
+        sidecar_path(retained, "-shm"),
+    ] {
+        match fs::symlink_metadata(&path) {
+            Ok(_) => present = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(StateError::Corrupt(
+                    "previous retained target could not be inspected",
+                ))
+            }
+        }
+    }
+    if !present {
+        return Ok(None);
+    }
+    let preserved = temporary_artifact(retained, ".prior")?;
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (from, to) in [
+        (retained.to_path_buf(), preserved.clone()),
+        (
+            sidecar_path(retained, "-wal"),
+            sidecar_path(&preserved, "-wal"),
+        ),
+        (
+            sidecar_path(retained, "-shm"),
+            sidecar_path(&preserved, "-shm"),
+        ),
+    ] {
+        match move_if_present(
+            &from,
+            &to,
+            "previous retained target could not be preserved",
+        ) {
+            Ok(true) => moved.push((from, to)),
+            Ok(false) => {}
+            Err(error) => {
+                for (from, to) in moved.iter().rev() {
+                    let _ = fs::rename(to, from);
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(Some(preserved))
+}
+
+/// Puts the earlier recovery copy back under its deterministic name after a
+/// failed replacement. Best effort: the original failure is what is reported.
+fn restore_preserved_previous(retained: &Path, preserved: Option<&Path>) {
+    let Some(preserved) = preserved else {
+        return;
+    };
+    let _ = fs::remove_file(retained);
+    for suffix in ["-wal", "-shm"] {
+        let _ = fs::remove_file(sidecar_path(retained, suffix));
+    }
+    let _ = move_if_present(
+        preserved,
+        retained,
+        "previous retained target could not be restored",
+    );
+    for suffix in ["-wal", "-shm"] {
+        let _ = move_if_present(
+            &sidecar_path(preserved, suffix),
+            &sidecar_path(retained, suffix),
+            "previous retained target could not be restored",
+        );
+    }
+    if let Ok(parent) = parent_of(retained) {
+        let _ = sync_directory(&parent);
+    }
+}
+
+/// Removes the superseded recovery copy only after the replacement is durable.
+fn discard_preserved_previous(preserved: Option<&Path>) {
+    let Some(preserved) = preserved else {
+        return;
+    };
+    let _ = fs::remove_file(preserved);
+    for suffix in ["-wal", "-shm"] {
+        let _ = fs::remove_file(sidecar_path(preserved, suffix));
+    }
+}
+
+/// Undoes a partial replacement and restores the earlier retained copy too.
+fn rollback_replacement(
+    staging: &Path,
+    target: &Path,
+    previous: Option<&(PathBuf, Option<PathBuf>)>,
+    moved_staging_sidecars: &[(PathBuf, PathBuf)],
+    installed: bool,
+) {
+    restore_previous_target(
+        staging,
+        target,
+        previous.map(|(retained, _)| retained.as_path()),
+        moved_staging_sidecars,
+        installed,
+    );
+    if let Some((retained, preserved)) = previous {
+        restore_preserved_previous(retained, preserved.as_deref());
+    }
 }
 
 /// Puts the target and its already-moved sidecars back beside the original name.
@@ -793,6 +919,21 @@ fn temporary_artifact(destination: &Path, suffix: &str) -> Result<PathBuf, State
 /// concurrent creator between destination inspection and installation is
 /// refused rather than silently replaced. The temporary name is then removed.
 fn promote(temporary: &Path, destination: &Path) -> Result<(), StateError> {
+    promote_with(temporary, destination, sync_directory)
+}
+
+/// Installs the artifact with an injectable durability step.
+///
+/// The destination only becomes durable once its parent directory entry is
+/// synced. A sync failure rolls the just-created destination back, so a backup
+/// that reports failure never leaves a destination behind. Once durable, a
+/// leftover temporary name is cleanup only and cannot turn success into
+/// failure.
+fn promote_with(
+    temporary: &Path,
+    destination: &Path,
+    sync: fn(&Path) -> Result<(), StateError>,
+) -> Result<(), StateError> {
     match fs::hard_link(temporary, destination) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -802,9 +943,13 @@ fn promote(temporary: &Path, destination: &Path) -> Result<(), StateError> {
         }
         Err(_) => return Err(StateError::Corrupt("backup could not be installed")),
     }
-    fs::remove_file(temporary)
-        .map_err(|_| StateError::Corrupt("backup temporary could not be removed"))?;
-    sync_directory(&parent_of(destination)?)?;
+    let parent = parent_of(destination)?;
+    if let Err(error) = sync(&parent) {
+        let _ = fs::remove_file(destination);
+        let _ = sync(&parent);
+        return Err(error);
+    }
+    let _ = fs::remove_file(temporary);
     Ok(())
 }
 
@@ -853,18 +998,6 @@ fn read_generation(connection: &rusqlite::Connection) -> Result<DesiredGeneratio
     DesiredGeneration::from_storage(raw).ok_or(StateError::Corrupt(
         "stored desired generation is not valid",
     ))
-}
-
-fn read_installation_id_from_file(path: &Path) -> Result<InstallationId, StateError> {
-    read_installation_id(&open_read_only(path)?)
-}
-
-fn read_generation_from_file(path: &Path) -> Result<DesiredGeneration, StateError> {
-    read_generation(&open_read_only(path)?)
-}
-
-fn installation_id_from_path(path: &Path) -> Result<InstallationId, StateError> {
-    read_installation_id_from_file(path)
 }
 
 fn user_version(connection: &rusqlite::Connection) -> Result<i64, StateError> {
@@ -965,6 +1098,45 @@ mod tests {
     }
 
     #[test]
+    fn promote_removes_the_temporary_name_once_the_destination_is_durable() {
+        let root =
+            std::env::temp_dir().join(format!("wg-basic-promote-ok-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        crate::state::privacy::restrict_directory(&root).unwrap();
+        let temporary = root.join("temporary");
+        let destination = root.join("destination.db");
+        fs::write(&temporary, b"replacement").unwrap();
+
+        promote(&temporary, &destination).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"replacement");
+        assert!(!temporary.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_durability_failure_rolls_back_the_promoted_destination() {
+        let root =
+            std::env::temp_dir().join(format!("wg-basic-promote-sync-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        crate::state::privacy::restrict_directory(&root).unwrap();
+        let temporary = root.join("temporary");
+        let destination = root.join("destination.db");
+        fs::write(&temporary, b"replacement").unwrap();
+
+        let error = promote_with(&temporary, &destination, |_| {
+            Err(StateError::Corrupt("simulated directory sync failure"))
+        })
+        .unwrap_err();
+        assert!(matches!(error, StateError::Corrupt(_)));
+        assert!(
+            !destination.exists(),
+            "a failed promotion must not leave a destination behind"
+        );
+        assert_eq!(fs::read(&temporary).unwrap(), b"replacement");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn promote_refuses_a_destination_that_appeared_after_inspection() {
         use std::fs;
 
@@ -984,6 +1156,87 @@ mod tests {
         );
         assert_eq!(fs::read(&destination).unwrap(), b"existing");
         assert_eq!(fs::read(&temporary).unwrap(), b"replacement");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_successful_replacement_supersedes_the_previous_retained_copy() {
+        let root = std::env::temp_dir().join(format!(
+            "wg-basic-restore-supersede-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&root).unwrap();
+        crate::state::privacy::restrict_directory(&root).unwrap();
+        let target = root.join("state.db");
+        let staging = root.join("staging.db");
+        let retained = retained_previous_path(&target);
+        fs::write(&target, b"old database").unwrap();
+        fs::write(&retained, b"older retained database").unwrap();
+        fs::write(sidecar_path(&retained, "-wal"), b"older wal").unwrap();
+        fs::write(&staging, b"new database").unwrap();
+
+        assert_eq!(
+            replace_target(&staging, &target).unwrap(),
+            Some(retained.clone())
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"new database");
+        assert_eq!(fs::read(&retained).unwrap(), b"old database");
+        assert!(!sidecar_path(&retained, "-wal").exists());
+        for entry in fs::read_dir(&root).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".prior"),
+                "preserved copy was not discarded: {name}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_replacement_restores_the_previous_retained_copy() {
+        let root = std::env::temp_dir().join(format!(
+            "wg-basic-restore-preserve-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&root).unwrap();
+        crate::state::privacy::restrict_directory(&root).unwrap();
+        let target = root.join("state.db");
+        let staging = root.join("staging.db");
+        let retained = retained_previous_path(&target);
+        fs::write(&target, b"live database").unwrap();
+        fs::write(sidecar_path(&target, "-wal"), b"live wal").unwrap();
+        fs::write(&retained, b"older retained database").unwrap();
+        fs::write(sidecar_path(&retained, "-wal"), b"older wal").unwrap();
+        fs::write(sidecar_path(&retained, "-shm"), b"older shm").unwrap();
+
+        // The staging file is absent, so the replacement fails after the live
+        // target was moved aside and the older retained copy was preserved.
+        let error = replace_target(&staging, &target).unwrap_err();
+        assert!(matches!(
+            error,
+            StateError::Corrupt("restored database could not be installed")
+        ));
+        assert_eq!(fs::read(&target).unwrap(), b"live database");
+        assert_eq!(
+            fs::read(sidecar_path(&target, "-wal")).unwrap(),
+            b"live wal"
+        );
+        assert_eq!(fs::read(&retained).unwrap(), b"older retained database");
+        assert_eq!(
+            fs::read(sidecar_path(&retained, "-wal")).unwrap(),
+            b"older wal"
+        );
+        assert_eq!(
+            fs::read(sidecar_path(&retained, "-shm")).unwrap(),
+            b"older shm"
+        );
+        for entry in fs::read_dir(&root).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".prior"),
+                "preserved copy was not restored: {name}"
+            );
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1071,6 +1324,48 @@ mod tests {
             restored.schema_version().unwrap(),
             schema::supported_version()
         );
+        drop(restored);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_restore_receipt_matches_the_staged_database_identity_and_generation() {
+        let root =
+            std::env::temp_dir().join(format!("wg-basic-restore-receipt-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        crate::state::privacy::restrict_directory(&root).unwrap();
+        let target = root.join("state.db");
+        let backup = root.join("state-backup.db");
+        let store = StateStore::initialize(&target).unwrap();
+        let expected_id = store.installation_metadata().unwrap().installation_id;
+        store.backup(&backup).unwrap();
+        drop(store);
+
+        // Give the operator candidate a distinct desired generation; the
+        // receipt must describe the validated staged database, not a stale
+        // pre-copy read or a default.
+        {
+            let connection = rusqlite::Connection::open(&backup).unwrap();
+            connection
+                .execute(
+                    "UPDATE installation SET desired_generation = 2 WHERE singleton = 1",
+                    [],
+                )
+                .unwrap();
+            connection
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        assert!(!sidecar_path(&backup, "-wal").exists());
+        assert!(!sidecar_path(&backup, "-shm").exists());
+
+        let receipt = restore(&backup, &target).unwrap();
+        let restored = StateStore::open(&target).unwrap();
+        let metadata = restored.installation_metadata().unwrap();
+        assert_eq!(receipt.installation_id, expected_id);
+        assert_eq!(receipt.installation_id, metadata.installation_id);
+        assert_eq!(receipt.generation, DesiredGeneration::new(2).unwrap());
+        assert_eq!(receipt.generation, metadata.desired_generation);
         drop(restored);
         fs::remove_dir_all(root).unwrap();
     }

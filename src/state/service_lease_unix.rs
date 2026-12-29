@@ -153,7 +153,7 @@ impl ServiceLease {
         if metadata.file_type().is_symlink()
             || !metadata.is_file()
             || metadata.uid() != owner_uid
-            || metadata.mode() & 0o022 != 0
+            || metadata.mode() & 0o777 != 0o600
         {
             return Err(LeaseError::Unsafe);
         }
@@ -182,7 +182,7 @@ fn verify_file(file: &File) -> Result<(), LeaseError> {
 
 fn verify_file_for_uid(file: &File, owner_uid: u32) -> Result<(), LeaseError> {
     let metadata = file.metadata().map_err(|_| LeaseError::Io)?;
-    if !metadata.is_file() || metadata.uid() != owner_uid || metadata.mode() & 0o022 != 0 {
+    if !metadata.is_file() || metadata.uid() != owner_uid || metadata.mode() & 0o777 != 0o600 {
         return Err(LeaseError::Unsafe);
     }
     Ok(())
@@ -209,6 +209,33 @@ mod tests {
         ));
         drop(first);
         assert!(!ServiceLease::is_held(&state).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn group_or_world_readable_lease_files_are_rejected() {
+        let root = std::env::temp_dir().join(format!("wg-basic-lease-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let state = root.join("state.db");
+        let lock = ServiceLease::path_for_state(&state).unwrap();
+        fs::write(&lock, b"informational").unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(matches!(
+            ServiceLease::is_held(&state),
+            Err(LeaseError::Unsafe)
+        ));
+        assert!(matches!(
+            ServiceLease::acquire(&state),
+            Err(LeaseError::Unsafe)
+        ));
+        fs::write(&lock, b"informational").unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o604)).unwrap();
+        assert!(matches!(
+            ServiceLease::is_held(&state),
+            Err(LeaseError::Unsafe)
+        ));
         fs::remove_dir_all(root).unwrap();
     }
 

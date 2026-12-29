@@ -1043,6 +1043,114 @@ mod tests {
     }
 
     #[test]
+    fn migration_012_backfills_interface_product_settings_for_legacy_interfaces() {
+        let temp = TempDir::new();
+        historical_v1(&temp);
+        let (identity, _) = commit_snapshot_at_v2(&temp);
+        let connection = Connection::open(temp.db()).unwrap();
+        let existing_id: String = connection
+            .query_row(
+                "SELECT id FROM managed_interfaces WHERE name = 'wg0'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO interface_addresses (interface_id, address, presence, position)
+                 VALUES ('{existing_id}', '10.9.0.1/24', 'absent', 0);
+                 INSERT INTO interface_addresses (interface_id, address, presence, position)
+                 VALUES ('{existing_id}', '10.8.0.1/24', 'present', 1);
+                 INSERT INTO interface_addresses (interface_id, address, presence, position)
+                 VALUES ('{existing_id}', '10.7.0.1/24', 'present', 2);
+                 INSERT INTO network_policy
+                     (singleton, wireguard_interface, ipv4_forwarding_required,
+                      egress_interface, masquerade)
+                 VALUES (1, 'wg0', 1, 'eth0', 1);"
+            ))
+            .unwrap();
+        let fallback_id = "44444444-4444-4444-8444-444444444444";
+        connection
+            .execute(
+                "INSERT INTO managed_interfaces
+                     (id, name, ownership, lifecycle, admin_up, private_key,
+                      listen_port, manage_all_peers, position)
+                 VALUES (?1, 'wg1', 'managed', 'present', 1,
+                         'yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=', NULL, 0, 1)",
+                [fallback_id],
+            )
+            .unwrap();
+        let before_generation: i64 = connection
+            .query_row(
+                "SELECT desired_generation FROM installation WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(connection);
+
+        let store = StateStore::open(temp.db()).unwrap();
+        assert_eq!(
+            store.schema_version().unwrap(),
+            migrations::current_schema_version()
+        );
+        let metadata = store.installation_metadata().unwrap();
+        assert_eq!(metadata.installation_id, identity);
+        assert_eq!(metadata.desired_generation.to_storage(), before_generation);
+        let product = store.load_product().unwrap();
+        let existing: crate::domain::InterfaceId = existing_id.parse().unwrap();
+        let existing_settings = product
+            .state
+            .interfaces
+            .get(&existing)
+            .expect("the legacy interface gained product settings");
+        assert_eq!(existing_settings.advertised_endpoint.host(), "10.8.0.1");
+        assert_eq!(existing_settings.advertised_endpoint.port(), 51820);
+        let fallback: crate::domain::InterfaceId = fallback_id.parse().unwrap();
+        let fallback_settings = product
+            .state
+            .interfaces
+            .get(&fallback)
+            .expect("an interface with no address or port uses documented fallbacks");
+        assert_eq!(fallback_settings.advertised_endpoint.host(), "127.0.0.1");
+        assert_eq!(fallback_settings.advertised_endpoint.port(), 51820);
+
+        let service = crate::product::ProductService::new(&store);
+        let server = service
+            .server()
+            .unwrap()
+            .expect("the legacy interface is manageable after migration");
+        assert_eq!(server.name.as_str(), "wg0");
+        assert!(service
+            .managed_interfaces()
+            .unwrap()
+            .iter()
+            .any(|interface| interface.name.as_str() == "wg0"));
+        drop(store);
+
+        let reopened = StateStore::open(temp.db()).unwrap();
+        let reopened_product = reopened.load_product().unwrap();
+        assert_eq!(
+            reopened_product
+                .state
+                .interfaces
+                .get(&existing)
+                .unwrap()
+                .advertised_endpoint
+                .host(),
+            "10.8.0.1"
+        );
+        assert_eq!(
+            reopened
+                .installation_metadata()
+                .unwrap()
+                .desired_generation
+                .to_storage(),
+            before_generation
+        );
+    }
+
+    #[test]
     fn a_schema_9_deadline_survives_the_mtu_migration() {
         let temp = TempDir::new();
         initialize_at_version(&temp.db(), 9).unwrap();

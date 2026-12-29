@@ -44,16 +44,21 @@ impl ReconcileBackend for WindowsNetworkBackend {
             .into_iter()
             .filter_map(|address| IpNet::new(address.addr, address.prefix_len).ok())
             .collect();
-        let routes = wg_basic_win32_sys::routes_on(luid)
+        let routes = wg_basic_win32_sys::routes()
             .map_err(|_| ReconcileError::BackendFailure)?
             .into_iter()
             .filter(|route| route.prefix_len != 0)
             .filter_map(|route| {
+                let output_interface = if route.luid == luid {
+                    index
+                } else {
+                    wg_basic_win32_sys::interface_index(route.luid).ok()?
+                };
                 let destination = IpNet::new(route.destination, route.prefix_len).ok()?;
                 Some(ObservedRoute {
                     destination: NetworkPrefix::new(destination),
                     gateway: route.gateway,
-                    output_interface: Some(index),
+                    output_interface: Some(output_interface),
                 })
             })
             .collect();
