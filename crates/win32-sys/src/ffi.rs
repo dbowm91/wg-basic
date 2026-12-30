@@ -248,7 +248,9 @@ unsafe fn token_user_sid(token: HANDLE) -> Result<String, SysError> {
     if needed == 0 {
         return Err(SysError::last("GetTokenInformation"));
     }
-    let mut buffer = vec![0u8; needed as usize];
+    // GetTokenInformation writes a TOKEN_USER containing a pointer, so the
+    // backing allocation must be pointer-aligned rather than a byte buffer.
+    let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
     if GetTokenInformation(
         token,
         TokenUser,
@@ -261,7 +263,7 @@ unsafe fn token_user_sid(token: HANDLE) -> Result<String, SysError> {
     }
     // TokenUser's SID pointer addresses this buffer. Convert it before the
     // allocation is freed.
-    let user = &*(buffer.as_ptr() as *const TOKEN_USER);
+    let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
     sid_string(user.User.Sid)
 }
 
@@ -479,7 +481,9 @@ unsafe fn token_is_high(token: HANDLE) -> Result<bool, SysError> {
     if needed == 0 {
         return Err(SysError::last("TokenIntegrityLevel"));
     }
-    let mut buffer = vec![0u8; needed as usize];
+    // TOKEN_MANDATORY_LABEL begins with a SID pointer, so use an aligned
+    // allocation rather than a byte buffer.
+    let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
     if GetTokenInformation(
         token,
         TokenIntegrityLevel,
@@ -491,7 +495,7 @@ unsafe fn token_is_high(token: HANDLE) -> Result<bool, SysError> {
         return Err(SysError::last("TokenIntegrityLevel"));
     }
     // TOKEN_MANDATORY_LABEL { SidAndAttributes Label; } and the RID is the last sub-authority.
-    let label_sid = *(buffer.as_ptr() as *const *mut std::ffi::c_void);
+    let label_sid = *buffer.as_ptr().cast::<*mut std::ffi::c_void>();
     let sid_text = sid_string(label_sid)?;
     // High is S-1-16-12288. System is S-1-16-16384.
     Ok(sid_text == "S-1-16-12288" || sid_text == "S-1-16-16384")
@@ -756,9 +760,12 @@ pub fn is_private(path: &str) -> Result<bool, SysError> {
         if code != 0 {
             return Err(SysError::os("GetNamedSecurityInfoW", code));
         }
-        let owner_text = sid_string(owner)?;
-        let private = owner_text == sid && dacl_only_user(dacl, owner);
+        let owner_text = sid_string(owner);
+        let private = owner_text
+            .as_ref()
+            .is_ok_and(|text| text == &sid && dacl_only_user(dacl, owner));
         windows_sys::Win32::Foundation::LocalFree(sd.cast());
+        owner_text?;
         Ok(private)
     }
 }
@@ -1431,6 +1438,11 @@ fn decode_config(bytes: &[u8]) -> Result<DeviceConfig, SysError> {
     }
     let flags = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
     let listen_port = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
+    let private_key = ((flags & (1 << 1)) != 0).then(|| {
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&bytes[6..38]);
+        key
+    });
     let public_key = ((flags & 1) != 0).then(|| {
         let mut key = [0u8; 32];
         key.copy_from_slice(&bytes[38..70]);
@@ -1499,7 +1511,7 @@ fn decode_config(bytes: &[u8]) -> Result<DeviceConfig, SysError> {
         });
     }
     Ok(DeviceConfig {
-        private_key: None,
+        private_key,
         public_key,
         listen_port,
         peers,
@@ -1634,7 +1646,7 @@ fn forward_table_routes(luid_filter: Option<u64>) -> Result<Vec<HostRoute>, SysE
             found.push(HostRoute {
                 destination,
                 prefix_len: row.DestinationPrefix.PrefixLength,
-                gateway: read_sockaddr(&row.NextHop),
+                gateway: observed_gateway(&row.NextHop),
                 luid: row_luid,
                 metric: row.Metric,
             });
@@ -1659,9 +1671,9 @@ fn mutate_route(route: &HostRoute, create: bool) -> Result<(), SysError> {
         write_luid(&mut row.InterfaceLuid, route.luid);
         write_sockaddr(&mut row.DestinationPrefix.Prefix, route.destination);
         row.DestinationPrefix.PrefixLength = route.prefix_len;
-        if let Some(gateway) = route.gateway {
-            write_sockaddr(&mut row.NextHop, gateway);
-        }
+        // Create/DeleteIpForwardEntry2 reject AF_UNSPEC. An on-link route uses
+        // the unspecified address of the destination family as its next hop.
+        write_sockaddr(&mut row.NextHop, route_next_hop(route));
         row.Metric = route.metric;
         let code = if create {
             CreateIpForwardEntry2(&row)
@@ -1723,6 +1735,17 @@ fn write_luid(luid: &mut windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_L
             value,
         );
     }
+}
+
+fn route_next_hop(route: &HostRoute) -> IpAddr {
+    route.gateway.unwrap_or(match route.destination {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    })
+}
+
+fn observed_gateway(next_hop: &SOCKADDR_INET) -> Option<IpAddr> {
+    read_sockaddr(next_hop).filter(|gateway| !gateway.is_unspecified())
 }
 
 fn write_sockaddr(slot: &mut SOCKADDR_INET, addr: IpAddr) {
@@ -3267,9 +3290,91 @@ mod tests {
         assert_eq!(allowed_count, 0);
         let decoded = decode_config(&bytes).unwrap();
         assert_eq!(decoded.listen_port, 0);
+        assert_eq!(decoded.private_key, Some([0u8; 32]));
         assert_eq!(decoded.public_key, None);
         assert_eq!(decoded.peers.len(), 1);
         assert_eq!(decoded.peers[0].endpoint, None);
         assert_eq!(decoded.peers[0].preshared_key, None);
+    }
+
+    #[test]
+    fn encode_decode_round_trips_nonzero_keys_and_peer_fields() {
+        let config = DeviceConfig {
+            private_key: Some([9u8; 32]),
+            public_key: Some([4u8; 32]),
+            listen_port: 51820,
+            peers: vec![PeerConfig {
+                public_key: [7u8; 32],
+                preshared_key: Some([3u8; 32]),
+                persistent_keepalive: 25,
+                endpoint: Some("198.51.100.8:51820".parse().unwrap()),
+                allowed_ips: vec![("10.9.0.2".parse().unwrap(), 32)],
+                tx_bytes: 0,
+                rx_bytes: 0,
+                last_handshake: 0,
+            }],
+        };
+        let decoded = decode_config(&encode_config(&config)).unwrap();
+        assert_eq!(decoded.private_key, config.private_key);
+        assert_eq!(decoded.public_key, config.public_key);
+        assert_eq!(decoded.listen_port, config.listen_port);
+        assert_eq!(decoded.peers.len(), 1);
+        assert_eq!(decoded.peers[0].public_key, config.peers[0].public_key);
+        assert_eq!(
+            decoded.peers[0].preshared_key,
+            config.peers[0].preshared_key
+        );
+        assert_eq!(
+            decoded.peers[0].persistent_keepalive,
+            config.peers[0].persistent_keepalive
+        );
+        assert_eq!(decoded.peers[0].endpoint, config.peers[0].endpoint);
+        assert_eq!(decoded.peers[0].allowed_ips, config.peers[0].allowed_ips);
+    }
+
+    #[test]
+    fn on_link_routes_use_the_destination_family_unspecified_next_hop() {
+        let base = HostRoute {
+            destination: "10.1.0.0".parse().unwrap(),
+            prefix_len: 16,
+            gateway: None,
+            luid: 1,
+            metric: 1,
+        };
+        assert_eq!(route_next_hop(&base), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let v6 = HostRoute {
+            destination: "fd00::".parse().unwrap(),
+            prefix_len: 64,
+            gateway: None,
+            luid: 1,
+            metric: 1,
+        };
+        assert_eq!(route_next_hop(&v6), IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+        let routed = HostRoute {
+            gateway: Some("192.0.2.1".parse().unwrap()),
+            ..base
+        };
+        assert_eq!(
+            route_next_hop(&routed),
+            "192.0.2.1".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn observed_unspecified_next_hop_means_an_on_link_route() {
+        unsafe {
+            let mut slot: SOCKADDR_INET = std::mem::zeroed();
+            write_sockaddr(&mut slot, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+            assert_eq!(observed_gateway(&slot), None);
+            write_sockaddr(&mut slot, "192.0.2.1".parse().unwrap());
+            assert_eq!(observed_gateway(&slot), Some("192.0.2.1".parse().unwrap()));
+            write_sockaddr(&mut slot, IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+            assert_eq!(observed_gateway(&slot), None);
+            write_sockaddr(&mut slot, "2001:db8::1".parse().unwrap());
+            assert_eq!(
+                observed_gateway(&slot),
+                Some("2001:db8::1".parse().unwrap())
+            );
+        }
     }
 }

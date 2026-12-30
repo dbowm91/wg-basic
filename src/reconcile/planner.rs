@@ -626,7 +626,7 @@ mod tests {
         DesiredAddress, DesiredManagedPeer, DesiredWireGuardConfiguration, ManagedRoute,
     };
     use super::*;
-    use crate::domain::{InstallationId, InterfaceId, InterfaceName, PublicKey};
+    use crate::domain::{InstallationId, InterfaceId, InterfaceName, PresharedKey, PublicKey};
     use crate::wireguard::ObservedWireGuardDevice;
 
     /// A single stable tag shared by every fixture in this module, because
@@ -1396,6 +1396,96 @@ mod tests {
             &confirmable,
             &confirmable.mutations,
             Some(&failed)
+        ));
+    }
+
+    #[test]
+    fn a_preshared_key_leftover_is_matched_by_its_peer_and_key() {
+        let wanted = desired();
+        let public_key =
+            PublicKey::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()).unwrap();
+        let key = PresharedKey::new("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into()).unwrap();
+        let leftover = Mutation::ConfigureWireGuard(WireGuardDevicePatch {
+            private_key: FieldUpdate::Keep,
+            listen_port: FieldUpdate::Keep,
+            peer: Some(PeerMutation::Update(WireGuardPeerPatch {
+                public_key: public_key.clone(),
+                preshared_key: FieldUpdate::Set(key.clone()),
+                allowed_ips: FieldUpdate::Keep,
+                persistent_keepalive_seconds: FieldUpdate::Keep,
+                endpoint: FieldUpdate::Keep,
+            })),
+        });
+        let remaining = super::execution_plan(&wanted, vec![leftover.clone()]);
+
+        let fresh_add = Mutation::ConfigureWireGuard(WireGuardDevicePatch {
+            private_key: FieldUpdate::Keep,
+            listen_port: FieldUpdate::Keep,
+            peer: Some(PeerMutation::Add(DesiredWireGuardPeer {
+                public_key: public_key.clone(),
+                preshared_key: Some(key.clone()),
+                allowed_ips: vec!["10.9.0.2/32".parse().unwrap()],
+                persistent_keepalive_seconds: None,
+                endpoint: None,
+            })),
+        });
+        assert!(super::super::apply::plan_reached(
+            &remaining,
+            std::slice::from_ref(&fresh_add),
+            None
+        ));
+        assert!(!super::super::apply::plan_reached(
+            &remaining,
+            std::slice::from_ref(&fresh_add),
+            Some(&fresh_add)
+        ));
+
+        let combined_update = Mutation::ConfigureWireGuard(WireGuardDevicePatch {
+            private_key: FieldUpdate::Keep,
+            listen_port: FieldUpdate::Keep,
+            peer: Some(PeerMutation::Update(WireGuardPeerPatch {
+                public_key: public_key.clone(),
+                preshared_key: FieldUpdate::Set(key.clone()),
+                allowed_ips: FieldUpdate::Set(vec!["10.9.0.2/32".parse().unwrap()]),
+                persistent_keepalive_seconds: FieldUpdate::Keep,
+                endpoint: FieldUpdate::Keep,
+            })),
+        });
+        assert!(super::super::apply::plan_reached(
+            &remaining,
+            std::slice::from_ref(&combined_update),
+            None
+        ));
+        assert!(!super::super::apply::plan_reached(
+            &remaining,
+            std::slice::from_ref(&combined_update),
+            Some(&combined_update)
+        ));
+
+        let other = Mutation::SetLinkUp(true);
+        assert!(!super::super::apply::plan_reached(
+            &remaining,
+            std::slice::from_ref(&other),
+            None
+        ));
+        let rotated = Mutation::ConfigureWireGuard(WireGuardDevicePatch {
+            private_key: FieldUpdate::Keep,
+            listen_port: FieldUpdate::Keep,
+            peer: Some(PeerMutation::Update(WireGuardPeerPatch {
+                public_key,
+                preshared_key: FieldUpdate::Set(
+                    PresharedKey::new("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBE=".into())
+                        .unwrap(),
+                ),
+                allowed_ips: FieldUpdate::Keep,
+                persistent_keepalive_seconds: FieldUpdate::Keep,
+                endpoint: FieldUpdate::Keep,
+            })),
+        });
+        assert!(!super::super::apply::plan_reached(
+            &remaining,
+            std::slice::from_ref(&rotated),
+            None
         ));
     }
 

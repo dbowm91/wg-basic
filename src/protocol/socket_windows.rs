@@ -3,11 +3,11 @@
 
 use super::auth_windows::AuthorizationPolicy;
 use super::dispatch::{dispatch, DispatchTargets};
-use super::framing::{read_frame_within, write_frame, FRAME_READ_DEADLINE};
-use super::wire::RequestEnvelope;
-use crate::{
-    firewall::FirewallService, reconcile::ReconciliationService, wireguard::WireGuardBackend,
+use super::framing::{
+    read_frame_within, write_frame_within, FRAME_READ_DEADLINE, FRAME_WRITE_DEADLINE,
 };
+use super::wire::RequestEnvelope;
+use crate::wireguard::WireGuardBackend;
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -19,8 +19,8 @@ use std::{
 
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
 /// Per-operation inactivity bound. A trickling peer is separately bounded by
-/// the absolute frame deadline in the framing module, and a stalled response
-/// writer is bounded by the same per-write timeout.
+/// the absolute frame deadlines in the framing module, which also bound a
+/// whole response write rather than only each individual write call.
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct SocketServer {
@@ -29,8 +29,6 @@ pub struct SocketServer {
     runtime_directory: PathBuf,
     authorization: AuthorizationPolicy,
     wireguard: WireGuardBackend,
-    reconciliation: ReconciliationService,
-    firewall: FirewallService,
     aggregate: crate::aggregate::AggregateCoordinator,
 }
 
@@ -68,8 +66,6 @@ impl SocketServer {
             runtime_directory,
             authorization,
             wireguard: WireGuardBackend::default(),
-            reconciliation: ReconciliationService::default(),
-            firewall: FirewallService::default(),
             aggregate: crate::aggregate::AggregateCoordinator::default(),
         })
     }
@@ -134,15 +130,13 @@ impl SocketServer {
             &DispatchTargets {
                 runtime_directory: &self.runtime_directory,
                 wireguard: &self.wireguard,
-                reconciliation: &self.reconciliation,
-                firewall: &self.firewall,
                 aggregate: &self.aggregate,
             },
             request,
         );
         let encoded = serde_json::to_vec(&response)
             .map_err(|_| io::Error::other("could not encode protocol response"))?;
-        write_frame(&mut peer, &encoded)
+        write_frame_within(&mut peer, &encoded, FRAME_WRITE_DEADLINE)
     }
 
     pub fn socket_path(&self) -> &Path {

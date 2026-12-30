@@ -314,6 +314,25 @@ pub fn create_private_root_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Ensures the root-owned transaction lock exists before a system operation.
+///
+/// Creation is exclusive, so a concurrent creator or a pre-existing unsafe
+/// path is left for `InstallLock::acquire` to validate. The parent directory is
+/// synced after creating the file so the lock binding is durable.
+fn ensure_install_lock_exists(system_dir: &Path) -> io::Result<()> {
+    let lock_path = system_dir.join("install.lock");
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&lock_path)
+    {
+        Ok(_) => File::open(system_dir)?.sync_all(),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Crash-released lock for install/update/uninstall orchestration.
 #[derive(Debug)]
 pub struct InstallLock {
@@ -540,6 +559,8 @@ pub fn uninstall_local() -> Result<(), String> {
     }
     create_private_root_dir(Path::new(SYSTEM_DIR))
         .map_err(|_| "system metadata directory ownership or mode is unsafe")?;
+    ensure_install_lock_exists(Path::new(SYSTEM_DIR))
+        .map_err(|_| "could not create the system transaction lock")?;
     let lock_path = Path::new(SYSTEM_DIR).join("install.lock");
     let _lock = InstallLock::acquire(&lock_path)
         .map_err(|_| "another system transaction is active or the lock is unsafe")?;
@@ -879,18 +900,9 @@ pub fn install_local(candidate: &Path) -> Result<(), String> {
     }
     create_private_root_dir(system_dir)
         .map_err(|_| "system metadata directory ownership or mode is unsafe")?;
+    ensure_install_lock_exists(system_dir)
+        .map_err(|_| "could not create the system transaction lock")?;
     let lock_path = system_dir.join("install.lock");
-    if !symlink_metadata_exists(&lock_path)? {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(|_| "could not create the system transaction lock")?;
-        File::open(system_dir)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|_| "could not persist system transaction lock")?;
-    }
     let _lock = InstallLock::acquire(&lock_path).map_err(|error| error.to_string())?;
 
     let binary_sha256 = sha256(&fs::read(&candidate).map_err(|_| "candidate cannot be read")?);

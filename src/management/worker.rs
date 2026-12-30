@@ -54,7 +54,7 @@ use super::{
 use crate::{
     domain::{DesiredGeneration, PrincipalId},
     product::{
-        AmneziaServerSetupCommand, AuditCursor, AuditPage, ClientCreateCommand,
+        AmneziaServerSetupCommand, AuditCursor, AuditPage, AuditResourceKind, ClientCreateCommand,
         ClientDeleteCommand, ClientObservationStatus, ClientTelemetry, ClientTelemetrySnapshot,
         ClientUpdateCommand, CreatedEnrollmentLink, EnrollmentCapabilityId, EnrollmentToken,
         ProductClient, ProductMutationReceipt, ProductServer, ProductService, SecretArtifact,
@@ -1449,6 +1449,28 @@ fn note_mutation_retry(
     };
 }
 
+/// Records a committed mutation whose enforcement is not confirmed.
+///
+/// The mutation is already durable, so an audit-write failure must not turn
+/// the response into an error. The resource id is a stable identifier and the
+/// audit row carries no key material.
+fn record_degraded_enforcement_audit(
+    runtime: &ManagementRuntime,
+    principal_id: Option<PrincipalId>,
+    resource_id: impl ToString,
+    resource_kind: AuditResourceKind,
+    receipt: &ProductMutationReceipt,
+) {
+    if receipt.is_enforced() {
+        return;
+    }
+    let _ = ProductService::new(runtime.store()).record_degraded_enforcement(
+        principal_id,
+        resource_id,
+        resource_kind,
+    );
+}
+
 fn product_failure(error: ProductCommandError) -> ProductFailure {
     match error {
         ProductCommandError::Product(error) => ProductFailure::classify(&error),
@@ -1675,6 +1697,7 @@ fn serve(
                     let _ = reply.send(audit_page(&runtime, before));
                 }
                 WorkerCommand::SetupServer { command, reply } => {
+                    let principal_id = command.principal_id;
                     let service = ProductService::new(runtime.store());
                     let result = run_product_mutation(&runtime, mutation_reconcile_budget, || {
                         service.setup_server(command)
@@ -1684,10 +1707,18 @@ fn serve(
                     if let Ok(reply_value) = &result {
                         publish_read_snapshot(&runtime, read_snapshot);
                         note_mutation_retry(&mut reconcile_retry_at, &reply_value.receipt);
+                        record_degraded_enforcement_audit(
+                            &runtime,
+                            Some(principal_id),
+                            reply_value.server.interface_id,
+                            AuditResourceKind::Server,
+                            &reply_value.receipt,
+                        );
                     }
                     let _ = reply.send(result);
                 }
                 WorkerCommand::SetupAmneziaServer { command, reply } => {
+                    let principal_id = command.principal_id;
                     let service = ProductService::new(runtime.store());
                     let result = run_product_mutation(&runtime, mutation_reconcile_budget, || {
                         service.setup_amnezia_server(command)
@@ -1697,10 +1728,18 @@ fn serve(
                     if let Ok(reply_value) = &result {
                         publish_read_snapshot(&runtime, read_snapshot);
                         note_mutation_retry(&mut reconcile_retry_at, &reply_value.receipt);
+                        record_degraded_enforcement_audit(
+                            &runtime,
+                            Some(principal_id),
+                            reply_value.server.interface_id,
+                            AuditResourceKind::Server,
+                            &reply_value.receipt,
+                        );
                     }
                     let _ = reply.send(result);
                 }
                 WorkerCommand::CreateClient { command, reply } => {
+                    let principal_id = command.principal_id;
                     let service = ProductService::new(runtime.store());
                     let result = run_product_mutation(&runtime, mutation_reconcile_budget, || {
                         service.create_client(command)
@@ -1710,10 +1749,18 @@ fn serve(
                     if let Ok(reply_value) = &result {
                         publish_read_snapshot(&runtime, read_snapshot);
                         note_mutation_retry(&mut reconcile_retry_at, &reply_value.receipt);
+                        record_degraded_enforcement_audit(
+                            &runtime,
+                            Some(principal_id),
+                            reply_value.client.client_id,
+                            AuditResourceKind::Client,
+                            &reply_value.receipt,
+                        );
                     }
                     let _ = reply.send(result);
                 }
                 WorkerCommand::UpdateClient { command, reply } => {
+                    let principal_id = command.principal_id;
                     let service = ProductService::new(runtime.store());
                     let result = run_product_mutation(&runtime, mutation_reconcile_budget, || {
                         service.update_client(command)
@@ -1723,10 +1770,18 @@ fn serve(
                     if let Ok(reply_value) = &result {
                         publish_read_snapshot(&runtime, read_snapshot);
                         note_mutation_retry(&mut reconcile_retry_at, &reply_value.receipt);
+                        record_degraded_enforcement_audit(
+                            &runtime,
+                            Some(principal_id),
+                            reply_value.client.client_id,
+                            AuditResourceKind::Client,
+                            &reply_value.receipt,
+                        );
                     }
                     let _ = reply.send(result);
                 }
                 WorkerCommand::SetClientEnabled { command, reply } => {
+                    let principal_id = command.principal_id;
                     let service = ProductService::new(runtime.store());
                     let result = run_product_mutation(&runtime, mutation_reconcile_budget, || {
                         service.set_client_enabled(command)
@@ -1736,10 +1791,19 @@ fn serve(
                     if let Ok(reply_value) = &result {
                         publish_read_snapshot(&runtime, read_snapshot);
                         note_mutation_retry(&mut reconcile_retry_at, &reply_value.receipt);
+                        record_degraded_enforcement_audit(
+                            &runtime,
+                            Some(principal_id),
+                            reply_value.client.client_id,
+                            AuditResourceKind::Client,
+                            &reply_value.receipt,
+                        );
                     }
                     let _ = reply.send(result);
                 }
                 WorkerCommand::DeleteClient { command, reply } => {
+                    let principal_id = command.principal_id;
+                    let client_id = command.client_id;
                     let service = ProductService::new(runtime.store());
                     let result = service
                         .delete_client(command)
@@ -1750,6 +1814,13 @@ fn serve(
                     if let Ok(receipt) = &result {
                         publish_read_snapshot(&runtime, read_snapshot);
                         note_mutation_retry(&mut reconcile_retry_at, receipt);
+                        record_degraded_enforcement_audit(
+                            &runtime,
+                            Some(principal_id),
+                            client_id,
+                            AuditResourceKind::Client,
+                            receipt,
+                        );
                     }
                     let _ = reply.send(result);
                 }
@@ -2269,6 +2340,108 @@ mod tests {
             Err(error) => assert!(error.is_overload(), "{error}"),
         }
         let _ = startup.stop().await;
+    }
+
+    #[tokio::test]
+    async fn degraded_committed_mutations_emit_enforcement_degraded_audit_rows() {
+        let temp = TempDir::new();
+        let startup = spawn(config_without_backend(&temp)).expect("worker starts");
+        let client = startup.client().clone();
+        let admin = client
+            .set_admin_password("admin".into(), "an administrator password".into())
+            .await
+            .expect("provision admin");
+
+        let setup = client
+            .setup_server(ServerSetupCommand {
+                principal_id: admin.principal_id,
+                expected_generation: DesiredGeneration::default(),
+                interface_name: "wg0".parse().unwrap(),
+                tunnel_prefix: crate::domain::NetworkPrefix::new("10.8.0.0/24".parse().unwrap()),
+                ipv6_tunnel_prefix: None,
+                server_address: None,
+                ipv6_server_address: None,
+                listen_port: 51820,
+                advertised_endpoint: crate::product::AdvertisedEndpoint::new(
+                    "vpn.example.com",
+                    51820,
+                )
+                .unwrap(),
+                egress_interface: "eth0".parse().unwrap(),
+                ipv4_forwarding_required: true,
+                ipv6_forwarding_required: false,
+                masquerade: true,
+                mode: None,
+                destination_prefixes: Vec::new(),
+                default_client_route_policy: crate::domain::ClientRoutePolicy::default(),
+            })
+            .await
+            .expect("server setup");
+        assert!(!setup.receipt.is_enforced());
+
+        let created = client
+            .create_client(ClientCreateCommand {
+                principal_id: admin.principal_id,
+                expected_generation: setup.receipt.generation,
+                interface_id: setup.server.interface_id,
+                label: crate::product::ClientLabel::new("degraded-audit").unwrap(),
+                requested_address: None,
+                requested_ipv6_address: None,
+                route_policy: None,
+                dns_servers: Vec::new(),
+                client_keepalive_seconds: None,
+                expires_at: None,
+                preshared_key: None,
+                mtu: None,
+                client_public_key: None,
+            })
+            .await
+            .expect("client create");
+        assert!(!created.receipt.is_enforced());
+
+        let deleted = client
+            .delete_client(crate::product::ClientDeleteCommand {
+                principal_id: admin.principal_id,
+                expected_generation: created.receipt.generation,
+                client_id: created.client.client_id,
+            })
+            .await
+            .expect("client delete");
+        assert!(!deleted.is_enforced());
+
+        let page = client.audit_page(None).await.expect("audit page");
+        let server_id = setup.server.interface_id.to_string();
+        let client_id = created.client.client_id.to_string();
+        let server_row = page
+            .events
+            .iter()
+            .find(|event| {
+                event.action == crate::product::AuditAction::EnforcementDegraded
+                    && event.resource_kind == AuditResourceKind::Server
+            })
+            .expect("server degraded audit row");
+        assert_eq!(server_row.resource_id.as_deref(), Some(server_id.as_str()));
+        assert_eq!(server_row.principal_id, Some(admin.principal_id));
+        let client_rows = page
+            .events
+            .iter()
+            .filter(|event| {
+                event.action == crate::product::AuditAction::EnforcementDegraded
+                    && event.resource_kind == AuditResourceKind::Client
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(client_rows.len(), 2, "create and delete both emit rows");
+        assert!(client_rows
+            .iter()
+            .all(|event| event.resource_id.as_deref() == Some(client_id.as_str())));
+        assert!(client_rows
+            .iter()
+            .all(|event| event.principal_id == Some(admin.principal_id)));
+        let serialized = serde_json::to_string(&page).expect("audit page is serializable");
+        assert!(!serialized.contains("private_key"));
+        assert!(!serialized.contains("preshared_key"));
+
+        startup.stop().await.expect("clean shutdown");
     }
 
     #[test]

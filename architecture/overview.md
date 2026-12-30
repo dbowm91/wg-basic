@@ -1,10 +1,12 @@
 # Architecture overview
 
-wg-basic is a Linux-native WireGuard management appliance: one small Rust
-executable with two separated privilege domains. The Linux kernel owns the
-WireGuard dataplane. This document is the bird's-eye view and the index for
-the per-component deep dives in this directory. Those files describe
-**current implemented behavior**; planned work belongs in `plans/`.
+wg-basic is a Linux-first WireGuard management appliance: one small Rust
+executable with two separated privilege domains. On Linux the kernel owns the
+WireGuard dataplane; on Darwin a hash-pinned `wireguard-go` helper carries a
+managed tunnel under `netd`'s supervision. This document is the bird's-eye
+view and the index for the per-component deep dives in this directory. Those
+files describe **current implemented behavior**; planned work belongs in
+`plans/`.
 
 ## Bird's-eye view
 
@@ -23,9 +25,9 @@ serve (unprivileged management role) ── owns ──► SQLite state store (a
   │   no raw netlink/nft/sysctl/file ops)       │  the committed snapshot
   ▼                                              ▼
 netd (privileged network role, CAP_NET_ADMIN) ◄── ManagementRuntime::reconcile
-  │  typed WireGuard observation/patch (Generic Netlink, nl-wireguard)
+  │  typed WireGuard/AmneziaWG observation/patch (Generic Netlink)
   │  typed link/address/route reconcile (RTNETLINK, rtnetlink)
-  │  typed IPv4 forwarding/NAT/firewall policy (bounded nft subprocess)
+  │  typed dual-stack forwarding + IPv4-only NAT/firewall policy (bounded nft)
   │  ownership proven per resource (IFLA_IFALIAS tags, table markers)
   └──► kernel state (derivative — only ever observed, never authoritative)
 ```
@@ -49,18 +51,20 @@ Two invariants shape everything:
 | `src/state/` | hardened SQLite store, ordered migrations, installation identity, CAS generations, projection, convergence evidence, backup/restore, service/maintenance leases | [state-store](state-store.md) |
 | `src/protocol/` | versioned UDS protocol: framing, peer-credential auth, capability inspection, dispatch, typed client | [privilege-boundary](privilege-boundary.md) |
 | `src/wireguard/` | kernel WireGuard and AmneziaWG backends over Generic Netlink (device/peer observe/patch, profile apply, telemetry); on Darwin the userspace helper backend with its durable ownership receipt | [wireguard-control](wireguard-control.md) |
-| `src/firewall/` | typed IPv4 forwarding/NAT policy, planner, bounded `nft` service, owned-table model; on Darwin the host-only contract plus the observed routed-LAN contract that reports its prerequisites and refuses what it cannot prove | [firewall](firewall.md) |
+| `src/firewall/` | typed dual-stack forwarding/firewall policy with IPv4-only NAT, planner, bounded `nft` service, owned-table model; on Darwin the host-only contract plus the observed routed-LAN contract that reports its prerequisites and refuses what it cannot prove | [firewall](firewall.md) |
 | `src/reconcile/` + `src/aggregate.rs` | deterministic link/address/route planner, shared portable apply/verify sequence, Linux applier, Darwin applier, aggregate coordinator, receipts | [reconciliation](reconciliation.md) |
 | ownership markers | `IFLA_IFALIAS` owner tags, `inet wg_basic` table markers, aggregate generation monotonicity, fail-closed rules | [ownership](ownership.md) |
 | `src/management/` | runtime lifecycle, bounded worker, reconcile coordinator, health projection, credential/session operations | [startup-recovery](startup-recovery.md), [management-http](management-http.md), [authentication](authentication.md) |
 | `src/http/` | EggServe surface: routing, Host/Origin/CSRF perimeter, security headers, rate limits, readiness, embedded assets, `serve` lifecycle | [management-http](management-http.md) |
 | `src/management/auth.rs` + `src/domain/auth.rs` | Argon2id credentials, opaque digest-only sessions, cookie/CSRF profile, login/logout/session routes | [authentication](authentication.md) |
 | `src/product/` | server setup, client lifecycle, address allocation, config/QR export, one-time enrollment, telemetry, audit, embedded product UI | [product-management](product-management.md) |
-| `src/distribution.rs` | canonical system layout, authenticated metadata identity, exact systemd/sysusers material, local install/status transaction | [service-hardening](service-hardening.md) |
+| `src/distribution.rs` | canonical system layout, authenticated metadata identity, exact systemd/sysusers material, local install/status/uninstall transaction | [service-hardening](service-hardening.md) |
+| `src/update.rs` + `src/release.rs` | checksums-only transactional self-update: release parsing, HTTPS acquisition, manifest-bound SHA-256 verification, journal, rollback, and crash recovery | [update-rollback-contract](update-rollback-contract.md) |
 | `src/launchd.rs` + `src/launchd_install.rs` | Darwin launchd layout: service identity, constrained plist rendering, owner receipts, exact filesystem/IPC layout, and the one bounded `launchctl` boundary | [privilege-boundary](privilege-boundary.md) |
-| `crates/darwin-sys/` | the single audited Darwin OS boundary: typed interface, address, route, process, and forwarding-state access; the only `unsafe` in the workspace | [privilege-boundary](privilege-boundary.md) |
+| `crates/darwin-sys/` | audited Darwin OS boundary: typed interface, address, route, process, and forwarding-state access; `unsafe` is isolated to its `ffi` module | [privilege-boundary](privilege-boundary.md) |
+| `crates/win32-sys/` | audited Windows OS boundary: typed pipe/IPC, identity, file-lock, WireGuard adapter/config, address, route, forwarding, NAT, firewall-filter, and service access; `unsafe` is isolated to its `ffi` module | [privilege-boundary](privilege-boundary.md) |
 | `src/doctor.rs` + `src/operational.rs` + maintenance | read-only doctor/preflight, structured stderr events, service/maintenance leases, disable/enable/purge, backup/restore ops | [diagnostics-maintenance](diagnostics-maintenance.md) |
-| `src/main.rs` CLI roles | `serve`, `netd`, `reconcile`, `health`, `doctor`, `admin`, `state`, `network`, `system install/status` command surface | [cli-roles](cli-roles.md) |
+| `src/main.rs` CLI roles | `serve`, `netd`, `reconcile`, `health`, `doctor`, `admin`, `state`, `network`, `system install/status/uninstall` command surface | [cli-roles](cli-roles.md) |
 | `tests/` + fixtures | unprivileged suites, rootful namespace fixtures, static architecture guards, upgrade rehearsal | [testing-qualification](testing-qualification.md) |
 | service contract | product-owned systemd service definitions and hardening profile | [service-hardening](service-hardening.md) |
 | update contract | current M004 transaction implementation, binary+database rollback order, crash-window matrix, and qualification status | [update-rollback-contract](update-rollback-contract.md) |
@@ -99,9 +103,10 @@ implementation and qualification are closed, including signed-fixture
 systemd update, rollback, interruption recovery, and native x86_64/aarch64
 release artifacts. Phase 10 lifecycle qualification is closed, including
 native systemd install/uninstall/reinstall evidence on both supported targets.
-Production updates remain unavailable until a maintainer-provisioned trust
-root and signed release are available; technical Phase 10 closure does not
-authorize publication.
+The supported self-update path is checksums-only: release artifacts are
+authenticated with HTTPS plus manifest-bound SHA-256 integrity. Minisign
+signing remains fixture-only and optional; a production trust root is not
+provisioned, and no production-signing claim is made.
 Implementation status lives in
 [the planning registry](../plans/registry.md).
 
@@ -110,7 +115,7 @@ Implementation status lives in
 - [domain-model](domain-model.md) — value types, secrets, generations, owner tags
 - [state-store](state-store.md) — durable SQLite store, migrations, leases
 - [startup-recovery](startup-recovery.md) — startup sequence, coordinator, retry, drift repair
-- [privilege-boundary](privilege-boundary.md) — UDS protocol, peer auth, intended service contract
+- [privilege-boundary](privilege-boundary.md) — UDS protocol, peer auth, service privilege contract
 - [wireguard-control](wireguard-control.md) — backend selection, M003 contract, key/error handling
 - [reconciliation](reconciliation.md) — RTNETLINK lifecycle, ordering, receipts
 - [firewall](firewall.md) — dual-stack policy, IPv4-only NAT, nftables boundary, disable/preservation
@@ -122,4 +127,4 @@ Implementation status lives in
 - [cli-roles](cli-roles.md) — every `wg-basic` subcommand and its contract
 - [testing-qualification](testing-qualification.md) — suites, rootful fixtures, guards
 - [service-hardening](service-hardening.md) — Phase 10 product-owned systemd service contract
-- [update-rollback-contract](update-rollback-contract.md) — update transaction (contract only)
+- [update-rollback-contract](update-rollback-contract.md) — checksums-only update transaction, rollback order, crash windows, qualification

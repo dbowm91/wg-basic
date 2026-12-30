@@ -9,9 +9,17 @@
 //! every refusal.
 //!
 //! Sealing happens after construction rather than during it, which is what makes
-//! it total. A route that builds its own [`Response`], or that returns one of the
-//! [`literal`](super::response) bodies, still comes out sealed, because there is
-//! no way to reach the wire that does not pass through [`seal`].
+//! it total for routed responses. A route that builds its own [`Response`], or
+//! that returns one of the [`literal`](super::response) bodies, still comes out
+//! sealed, because there is no way to reach the wire that does not pass through
+//! [`seal`].
+//!
+//! Transport- and runtime-level rejections (oversized target or headers, body
+//! limits, handler timeouts, admission saturation, panics) are generated before
+//! or around `ManagementService::dispatch` and never reach [`seal`].
+//! [`ManagementRejectionPresenter`] applies the same table, `no-store`
+//! policy, and conditional HSTS through EggServe's rejection hook so those
+//! responses do not ship as an unsealed exception.
 //!
 //! # What each header is for
 //!
@@ -39,6 +47,9 @@
 //! it is attacking.
 
 use eggserve_primitives::{HeaderBlock, Response};
+use eggserve_server::{
+    RuntimeErrorPresentation, RuntimeRejection, RuntimeRejectionKind, RuntimeRejectionPresenter,
+};
 
 /// The exact Content-Security-Policy this surface sends.
 ///
@@ -80,14 +91,29 @@ const SECURITY_HEADERS: &[(&str, &str)] = &[
     ("permissions-policy", PERMISSIONS_POLICY),
 ];
 
+/// Appends the constant security header table, plus HSTS on an HTTPS origin.
+fn push_security_headers(block: &mut HeaderBlock, is_secure_origin: bool) {
+    for (name, value) in SECURITY_HEADERS {
+        // Constant ASCII names and values with no CR, LF, or NUL, so validation
+        // cannot fail. Asserted rather than branched on: there is no error a
+        // `&'static str` can produce.
+        let pushed = block.push_str(*name, *value);
+        debug_assert!(pushed.is_ok(), "a constant security header must be valid");
+    }
+    if is_secure_origin {
+        let pushed = block.push_str("strict-transport-security", STRICT_TRANSPORT_SECURITY);
+        debug_assert!(pushed.is_ok(), "a constant HSTS header must be valid");
+    }
+}
+
 /// Applies the security headers to a finished response.
 ///
-/// This is the single point at which a response acquires its security headers,
-/// and the service calls it on **every** return path — success, refusal, and
-/// worker failure alike. Because it runs after construction rather than inside
-/// it, no route can build a response that skips it: the response does not exist
-/// yet when routing chooses it, and it does not reach the wire until it has been
-/// through here.
+/// This is the single point at which a routed response acquires its security
+/// headers, and the service calls it on **every** return path — success,
+/// refusal, and worker failure alike. Because it runs after construction rather
+/// than inside it, no route can build a response that skips it: the response
+/// does not exist yet when routing chooses it, and it does not reach the wire
+/// until it has been through here.
 ///
 /// `is_secure_origin` reflects the configured canonical origin, never the
 /// incoming connection, so a deployment cannot be talked into claiming a
@@ -98,19 +124,65 @@ const SECURITY_HEADERS: &[(&str, &str)] = &[
 /// per response, and `a_response_sealed_twice_is_a_bug` pins that expectation
 /// rather than making the duplicate harmless.
 pub fn seal(mut response: Response, is_secure_origin: bool) -> Response {
-    let block = response.head_mut().headers_mut();
-    for (name, value) in SECURITY_HEADERS {
-        // Constant ASCII names and values with no CR, LF, or NUL, so validation
-        // cannot fail. Asserted at startup by the tests below rather than
-        // branching on an error a `&'static str` cannot produce.
-        let pushed = block.push_str(*name, *value);
-        debug_assert!(pushed.is_ok(), "a constant security header must be valid");
-    }
-    if is_secure_origin {
-        let pushed = block.push_str("strict-transport-security", STRICT_TRANSPORT_SECURITY);
-        debug_assert!(pushed.is_ok(), "a constant HSTS header must be valid");
-    }
+    push_security_headers(response.head_mut().headers_mut(), is_secure_origin);
     response
+}
+
+/// Presents EggServe's runtime rejections with the same perimeter as `seal`.
+///
+/// Rejections selected by the transport or runtime — an oversized target or
+/// header block, body limits or timeouts, handler timeouts, admission
+/// saturation, panics — never reach `ManagementService::dispatch`, so they
+/// cannot pass through [`seal`]. Without a presenter they would carry the
+/// runtime's default body and none of the security headers or `no-store`
+/// policy. The bodies below are fixed literals: no request, transport, or panic
+/// detail is echoed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ManagementRejectionPresenter {
+    is_secure_origin: bool,
+}
+
+impl ManagementRejectionPresenter {
+    pub(crate) fn new(is_secure_origin: bool) -> Self {
+        Self { is_secure_origin }
+    }
+}
+
+impl RuntimeRejectionPresenter for ManagementRejectionPresenter {
+    fn present(&self, rejection: &RuntimeRejection) -> Option<RuntimeErrorPresentation> {
+        let body: &'static str = match rejection.kind() {
+            RuntimeRejectionKind::RequestTargetTooLong => "request target too long",
+            RuntimeRejectionKind::RequestHeadersTooLarge => "request headers too large",
+            RuntimeRejectionKind::RequestBodyTooLarge => "request body too large",
+            RuntimeRejectionKind::RequestBodyRejected => "request body rejected",
+            RuntimeRejectionKind::RequestBodyTimeout => "request body timed out",
+            RuntimeRejectionKind::ServiceAdmissionSaturated
+            | RuntimeRejectionKind::TunnelAdmissionSaturated => "service busy",
+            RuntimeRejectionKind::HandlerTimeout => "request timed out",
+            RuntimeRejectionKind::ServicePanic | RuntimeRejectionKind::Internal => {
+                "internal server error"
+            }
+            RuntimeRejectionKind::ServiceRejected => "request rejected",
+            _ => "request rejected",
+        };
+        let mut headers = HeaderBlock::new();
+        let content_type =
+            headers.push_str("content-type", crate::http::response::TEXT_CONTENT_TYPE);
+        debug_assert!(
+            content_type.is_ok(),
+            "a constant media type is a valid header"
+        );
+        let cache_control = headers.push_str("cache-control", crate::http::response::NO_STORE);
+        debug_assert!(
+            cache_control.is_ok(),
+            "a constant cache policy is a valid header"
+        );
+        push_security_headers(&mut headers, self.is_secure_origin);
+        Some(RuntimeErrorPresentation {
+            headers,
+            body: body.as_bytes().to_vec(),
+        })
+    }
 }
 
 /// Adds `Set-Cookie` to a finished response.
@@ -374,5 +446,72 @@ mod tests {
             CONTENT_SECURITY_POLICY.len() < 256,
             "the CSP must stay small enough to add to every response"
         );
+    }
+
+    #[test]
+    fn runtime_rejections_are_presented_with_the_full_security_perimeter() {
+        let kinds = [
+            RuntimeRejectionKind::RequestTargetTooLong,
+            RuntimeRejectionKind::RequestHeadersTooLarge,
+            RuntimeRejectionKind::RequestBodyRejected,
+            RuntimeRejectionKind::RequestBodyTooLarge,
+            RuntimeRejectionKind::RequestBodyTimeout,
+            RuntimeRejectionKind::ServiceAdmissionSaturated,
+            RuntimeRejectionKind::TunnelAdmissionSaturated,
+            RuntimeRejectionKind::HandlerTimeout,
+            RuntimeRejectionKind::ServicePanic,
+            RuntimeRejectionKind::ServiceRejected,
+            RuntimeRejectionKind::Internal,
+        ];
+        for is_secure in [false, true] {
+            let presenter = ManagementRejectionPresenter::new(is_secure);
+            for kind in kinds {
+                let rejection = RuntimeRejection::new(kind, StatusCode::BAD_REQUEST);
+                let presentation = presenter
+                    .present(&rejection)
+                    .expect("the management presenter answers every runtime rejection");
+                let value = |name: &str| {
+                    presentation
+                        .headers
+                        .get_first(name)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned)
+                };
+                assert_eq!(
+                    value("content-type").as_deref(),
+                    Some(crate::http::response::TEXT_CONTENT_TYPE),
+                    "runtime rejections stay plain text"
+                );
+                assert_eq!(
+                    value("cache-control").as_deref(),
+                    Some("no-store"),
+                    "runtime rejections are never cached"
+                );
+                for name in header_names(is_secure) {
+                    assert!(
+                        presentation.headers.get_first(name).is_some(),
+                        "runtime rejection is missing {name}"
+                    );
+                }
+                assert_eq!(
+                    presentation.headers.len(),
+                    header_names(is_secure).len() + 2,
+                    "runtime rejections carry only the perimeter, media type, and cache policy"
+                );
+                assert_eq!(
+                    value("strict-transport-security").as_deref(),
+                    is_secure.then_some(STRICT_TRANSPORT_SECURITY)
+                );
+                assert!(!presentation.body.is_empty());
+                assert!(presentation.body.len() <= 64);
+                let body = std::str::from_utf8(&presentation.body).unwrap();
+                for forbidden in ["eggserve", "hyper", "wg-basic", "panic"] {
+                    assert!(
+                        !body.to_lowercase().contains(forbidden),
+                        "rejection body must not leak {forbidden}"
+                    );
+                }
+            }
+        }
     }
 }

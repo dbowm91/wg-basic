@@ -2,7 +2,7 @@
 
 ## Current protocol behavior
 
-`wg-basic netd` binds only a Unix-domain stream socket. It serves one connection at a time, with at most 16 queued connections, one bounded request per connection, a two-second per-read/write inactivity timeout, and ten-second total frame-read and frame-write deadlines. On Linux it authenticates the kernel-reported peer UID with `SO_PEERCRED`; on macOS (M002) it uses the Apple-documented `getpeereid(3)` via the audited `nix::unistd::getpeereid` wrapper, rechecked on every connection, and accepted streams are forced to blocking mode so the per-read timeout and total frame deadlines hold on both OSes. It supports `ping`, `inspect_capabilities`, `observe_wireguard_device`, and `apply_wireguard_device`. The protocol uses JSON in a four-byte big-endian length frame capped at 32 MiB. Major protocol version and request ID are checked; malformed input is closed without reflecting request bytes.
+`wg-basic netd` binds only a Unix-domain stream socket. It serves one connection at a time, with at most 16 queued connections, one bounded request per connection, a two-second per-read/write inactivity timeout, and ten-second total frame-read and frame-write deadlines. On Linux it authenticates the kernel-reported peer UID with `SO_PEERCRED`; on macOS (M002) it uses the Apple-documented `getpeereid(3)` via the audited `nix::unistd::getpeereid` wrapper, rechecked on every connection, and accepted streams are forced to blocking mode so the per-read timeout and total frame deadlines hold on both OSes. It supports `ping`, `inspect_capabilities`, `observe_wire_guard_device`, `apply_wire_guard_device`, `plan_managed_interface`, `apply_managed_interface`, `plan_network_policy`, `apply_network_policy`, `plan_installation_network_intent`, and `apply_installation_network_intent`. The protocol uses JSON in a four-byte big-endian length frame capped at 32 MiB. Major protocol version and request ID are checked; malformed input is closed without reflecting request bytes.
 
 The socket parent must already exist, be a real directory owned by the effective netd UID, and not be group/world writable. The socket is created with mode `0660`. Existing regular files, symlinks, active sockets, and sockets owned by another UID are preserved and treated as conflicts. A stale socket owned by netd may be removed after a failed connect and inode/owner recheck. Shutdown removes the socket only if its device/inode/owner still match the socket netd created.
 
@@ -10,7 +10,7 @@ By default Linux netd authorizes its own effective UID and root, while macOS net
 
 The snapshot reports the OS, architecture, effective UID/GID, runtime-directory safety, and — on Linux — whether `CAP_NET_ADMIN` appears in `/proc/self/status` plus the kernel release from `/proc`. On macOS there are no Linux capabilities (`cap_net_admin` is absent) and the kernel release comes from `uname`; the namespace and nftables fields report `unavailable`, and the WireGuard field reports `available` only when the installed helper matches the pinned digest. Namespace, WireGuard, and nftables capability fields remain `unknown` on Linux until their owning backends provide authoritative probes. Capability inspection does not create links/namespaces, load modules, change sysctls, or install firewall objects. WireGuard and link/address/route operations use typed Rust netlink backends. Firewall policy uses a typed protocol operation and a bounded direct `nft` subprocess started from a fixed absolute path (`/usr/sbin/nft` then `/sbin/nft`); it does not consult `PATH`, invoke a shell, or accept raw nft source. Forwarding writes are fixed to `/proc/sys/net/ipv4/ip_forward` and explicitly requested `/proc/sys/net/ipv6/conf/all/forwarding`.
 
-## Intended service privilege contract
+## Service privilege contract
 
 When installed, use separate service identities where practical:
 
@@ -18,7 +18,7 @@ When installed, use separate service identities where practical:
 - network role: the only role granted `CAP_NET_ADMIN`, plus access to the runtime socket and narrowly required configuration;
 - no shell is needed for either role.
 
-No service unit is shipped yet; package installation and service lifecycle belong to later distribution work. The protocol exposes typed network operations alongside the original peer-authorized, bounded-framed read-only operations. Two further operations carry one installation's network intent at one desired generation: `PlanInstallationNetworkIntent` and `ApplyInstallationNetworkIntent`. They revalidate owner identity and generation before any privileged work and cannot carry raw nft source, sysctl paths, or key material beyond the typed configuration the interface intent already contains. Arbitrary command, path-based sysctl, nftables-source, file-write, and raw-netlink operations are not part of the protocol.
+Product-owned systemd units, sysusers material, install/status/uninstall transactions, and service hardening are implemented in `src/distribution.rs`; see [service hardening](service-hardening.md). The protocol exposes typed operations behind the same peer-authorized, bounded-framed channel: read-only `ping`/`inspect_capabilities`, typed WireGuard device observation/apply, managed interface plan/apply, network policy plan/apply, and one aggregate pair — `plan_installation_network_intent`/`apply_installation_network_intent` — that carry one installation's network intent at one desired generation. The aggregate pair revalidates owner identity and generation before any privileged work and cannot carry raw nft source, sysctl paths, or key material beyond the typed configuration the interface intent already contains. Arbitrary command, path-based sysctl, nftables-source, file-write, and raw-netlink operations are not part of the protocol.
 
 The Linux network service supports typed WireGuard configuration, managed interface/address/route reconciliation, and dual-stack firewall/forwarding policy. The firewall service owns only `inet wg_basic`; it never flushes unrelated tables. IPv4 forwarding and explicitly requested IPv6 global forwarding may only be enabled to `1`; policy disable removes the owned table but never resets either control. IPv6 uses the fixed `net.ipv6.conf.all.forwarding` control, with its host-wide Host/Router and Router Advertisement consequences documented for operators. The supported policy and external-firewall interaction are documented in [firewall ownership](firewall.md). Persistence is implemented and confined to the unprivileged management role, which publishes its browser surface through `serve`.
 
@@ -102,7 +102,9 @@ executable lookup, and the host forwarding state. No raw pointer, file
 descriptor, or `errno` escapes to a caller, and nothing in it parses a
 human-readable tool's output or executes a subprocess.
 
-The only process this product runs on Darwin is `launchctl`, from
-`src/launchd_install.rs`, with a closed verb set, a closed target set, and an
-absolute path. The pure layout module (`src/launchd.rs`) contains no process
-execution at all.
+On Darwin the product has three bounded subprocess boundaries, each with fixed
+arguments and an absolute executable path (no shell and no `PATH` lookup):
+`launchctl` from `src/launchd_install.rs` with a closed verb and target set,
+the hash-pinned `wireguard-go` helper from `src/wireguard/darwin*.rs`, and the
+fixed `/sbin/pfctl` firewall boundary from `src/firewall/pfctl.rs`. The pure
+layout module (`src/launchd.rs`) contains no process execution at all.

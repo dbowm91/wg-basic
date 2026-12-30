@@ -97,7 +97,9 @@ impl ManagementError {
     /// message. Errors with no honest category become
     /// [`AttemptDisposition::Rejected`] only when the network service was the
     /// refusing party; anything that is a local state or thread problem reports
-    /// `None` so a caller never invents convergence evidence for it.
+    /// `None` so a caller never invents convergence evidence for it. The
+    /// runtime records such an unclassified local failure as fail-fast
+    /// `StateConflict` evidence so health and retry decisions stay aligned.
     pub fn evidence_category(&self) -> Option<AttemptDisposition> {
         Some(match self {
             Self::BackendUnavailable | Self::BackendTimeout => {

@@ -210,7 +210,6 @@
 
   function renderClients() {
     const tbody = $("client-rows"); tbody.replaceChildren();
-    setVisible("empty-clients", clients.length === 0);
     const counts = $("health-summary");
     counts.querySelectorAll("[data-product-count]").forEach((item) => item.remove());
     for (const [label, value] of [
@@ -233,6 +232,10 @@
       if (filters.expiry !== "all" && client.expiry_state !== filters.expiry) return false;
       return true;
     });
+    $("empty-clients").textContent = clients.length === 0
+      ? "No clients yet. Add a client to create its first connection."
+      : "No clients match these filters.";
+    setVisible("empty-clients", visible.length === 0);
     const pages = Math.max(1, Math.ceil(visible.length / clientPageSize));
     if (clientPage > pages) clientPage = pages;
     const start = (clientPage - 1) * clientPageSize;
@@ -508,7 +511,17 @@
   }
 
   async function logout() {
-    await api("POST", "/api/v1/logout"); await showSignedOut(); message("You have signed out.", "info");
+    try {
+      const response = await api("POST", "/api/v1/logout");
+      if (response.ok || response.status === 401) {
+        await showSignedOut();
+        message("You have signed out.", "info");
+      } else {
+        message("Sign out failed. Please try again.", "danger");
+      }
+    } catch (_error) {
+      message("Sign out failed. Please try again.", "danger");
+    }
   }
 
   let setupTouched = false;

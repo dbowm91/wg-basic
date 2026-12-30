@@ -707,10 +707,12 @@ pub(crate) fn add_address(name: &str, address: IpNet) -> Result<(), SysError> {
         IpAddr::V4(_) => libc::AF_INET,
         IpAddr::V6(_) => libc::AF_INET6,
     };
+    // Resolve this before opening the ioctl descriptor so an error here cannot
+    // leak the descriptor.
+    let point_to_point = is_point_to_point(name)?;
     let descriptor = ioctl_socket_for(family)?;
     let outcome = match address.addr() {
         IpAddr::V4(_) => {
-            let point_to_point = is_point_to_point(name)?;
             let Some(mut request) = ifaliasreq_for(name, address, point_to_point) else {
                 // SAFETY: `descriptor` was opened by `ioctl_socket` and is not
                 // used again.
@@ -732,7 +734,6 @@ pub(crate) fn add_address(name: &str, address: IpNet) -> Result<(), SysError> {
             }
         }
         IpAddr::V6(_) => {
-            let point_to_point = is_point_to_point(name)?;
             let Some(mut request) = in6_aliasreq_for(name, address, point_to_point) else {
                 // SAFETY: `descriptor` was opened by `ioctl_socket` and is not
                 // used again.

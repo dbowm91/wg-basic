@@ -1,7 +1,8 @@
-# The Darwin kernel backends need audited FFI. Rather than weakening this
-# package's crate-wide `#![forbid(unsafe_code)]` (src/lib.rs), the FFI lives in
-# one tiny workspace member whose only unsafe module is the OS boundary: an
-# explicit lint exception rather than a crate-wide weakening.
+# The Darwin and Windows OS backends need audited FFI. Rather than weakening
+# this package's crate-wide `#![forbid(unsafe_code)]` (src/lib.rs), the FFI
+# lives in two tiny workspace members (`crates/darwin-sys` and
+# `crates/win32-sys`), each with `unsafe` isolated to its OS boundary module:
+# an explicit lint exception rather than a crate-wide weakening.
 [workspace]
 members = ["crates/darwin-sys", "crates/win32-sys"]
 default-members = [".", "crates/darwin-sys"]

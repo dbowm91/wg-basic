@@ -27,7 +27,7 @@ pub const MAX_MANAGEMENT_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// The management surface serves an operator's appliance state; a shared cache
 /// holding `ok`/`degraded` answers after an outage would be worse than no
 /// answer at all.
-const NO_STORE: &str = "no-store";
+pub(crate) const NO_STORE: &str = "no-store";
 
 /// The media type for the JSON API responses.
 pub const JSON_CONTENT_TYPE: &str = "application/json";

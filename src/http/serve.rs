@@ -248,7 +248,9 @@ pub async fn run_publishing(
     serving: impl FnOnce(&ServeReport),
 ) -> Result<ServeReport, ServeError> {
     // 1. Validate before anything authority-bearing is opened.
-    let runtime_config = config.http.runtime_config()?;
+    let runtime_config = config
+        .http
+        .runtime_config_for_origin(config.origin.is_secure())?;
     let off_host = config.is_off_host_bind();
 
     // 2. The worker opens the store and attempts the startup reconcile. Both a
@@ -681,7 +683,12 @@ mod tests {
         let worker = spawn(WorkerConfig::new(&config.state_path, &config.netd_socket))
             .expect("a fresh store and an absent netd still start");
         let server = Server::builder()
-            .runtime(config.http.runtime_config().unwrap())
+            .runtime(
+                config
+                    .http
+                    .runtime_config_for_origin(config.origin.is_secure())
+                    .unwrap(),
+            )
             .build()
             .expect("an ephemeral loopback listener builds");
         let handle = server

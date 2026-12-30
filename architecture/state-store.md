@@ -41,7 +41,10 @@ The state module depends on `crate::domain` only. It does not depend on the prot
 - `rusqlite::Error` is collapsed to a stable operator-facing message so SQL text and bound values never reach a log.
 - There is no environment-variable or argv key transport.
 
-Default production direction is `/var/lib/wg-basic/state.db`. Phase 10 owns installation and service layout; this path is a documented direction, not a frozen contract.
+The installed layout places the store at `/var/lib/wg-basic/state.db`
+(`distribution::STATE_PATH`); see [service hardening](service-hardening.md) and
+[state backup, restore, and migration](../docs/state-backup-restore.md) for the
+layout and ownership contract.
 
 ## Desired generations
 
@@ -200,7 +203,9 @@ The evidence is a record of a past apply, not a claim about the present kernel: 
 
 The store is synchronous by design. It owns exactly one `rusqlite::Connection` behind a single `Mutex`; `Connection` is never part of the public API and there are no async traits.
 
-> Phase 7 must cross into this blocking store through a bounded blocking-worker adapter. It must not make this API async and must not block HTTP executor threads on rusqlite.
+> The management worker crosses into this blocking store through a bounded
+> blocking-worker adapter. The store API stays synchronous, and HTTP executor
+> threads never block on rusqlite.
 
 ## Backup, restore, and migration
 

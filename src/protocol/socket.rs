@@ -16,9 +16,7 @@ use super::framing::{
     read_frame_within, write_frame_within, FRAME_READ_DEADLINE, FRAME_WRITE_DEADLINE,
 };
 use super::wire::RequestEnvelope;
-use crate::{
-    firewall::FirewallService, reconcile::ReconciliationService, wireguard::WireGuardBackend,
-};
+use crate::wireguard::WireGuardBackend;
 use nix::sys::socket::{listen, Backlog};
 use std::{
     fs, io,
@@ -47,8 +45,6 @@ pub struct SocketServer {
     pub(crate) runtime_directory: PathBuf,
     pub(crate) authorization: AuthorizationPolicy,
     pub(crate) wireguard: WireGuardBackend,
-    pub(crate) reconciliation: ReconciliationService,
-    pub(crate) firewall: FirewallService,
     pub(crate) aggregate: crate::aggregate::AggregateCoordinator,
 }
 
@@ -130,8 +126,6 @@ impl SocketServer {
             runtime_directory,
             authorization,
             wireguard: platform_wireguard_backend(),
-            reconciliation: ReconciliationService::default(),
-            firewall: FirewallService::default(),
             aggregate: crate::aggregate::AggregateCoordinator::default(),
         })
     }
@@ -199,8 +193,6 @@ impl SocketServer {
             &super::dispatch::DispatchTargets {
                 runtime_directory: &self.runtime_directory,
                 wireguard: &self.wireguard,
-                reconciliation: &self.reconciliation,
-                firewall: &self.firewall,
                 aggregate: &self.aggregate,
             },
             request,

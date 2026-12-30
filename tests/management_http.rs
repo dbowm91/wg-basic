@@ -625,6 +625,132 @@ fn assert_perimeter(reply: &Reply) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_requests_on_the_default_surface_are_rejected_with_the_perimeter() {
+    let scratch = Scratch::new();
+    let harness = Harness::start(&scratch).await;
+
+    let long_target = format!("/{}", "a".repeat(2048));
+    let reply = harness.request(&wire("GET", &long_target, &harness.host(), &[]));
+    assert_eq!(reply.status, 414);
+    assert_eq!(reply.body, "request target too long");
+    assert_perimeter(&reply);
+    assert_eq!(
+        reply.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(reply.header("server"), None);
+
+    let reply = harness.request(&wire(
+        "POST",
+        "/api/v1/login",
+        &harness.host(),
+        &[("Content-Length", "20000")],
+    ));
+    assert_eq!(reply.status, 413);
+    assert_eq!(reply.body, "request body too large");
+    assert_perimeter(&reply);
+
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_rejections_from_the_transport_carry_the_perimeter() {
+    use wg_basic::http::HttpLimits;
+
+    let scratch = Scratch::new();
+    let startup =
+        spawn(WorkerConfig::new(scratch.db(), scratch.absent_socket())).expect("worker starts");
+    let client = startup.client().clone();
+    client
+        .set_admin_password("admin".to_owned(), PASSWORD.to_owned())
+        .await
+        .expect("admin provisioned");
+    drop(startup);
+
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let limits = HttpLimits {
+        bind,
+        max_request_target_bytes: 128,
+        max_header_bytes: 1024,
+        max_request_body_bytes: 1024,
+        handler_timeout: std::time::Duration::from_millis(1),
+        ..HttpLimits::default()
+    };
+    let config = ManagementHttpConfig::from_limits(limits)
+        .expect("custom limits are valid")
+        .runtime_config()
+        .expect("valid runtime config");
+    let server = Server::builder()
+        .runtime(config)
+        .build()
+        .expect("valid runtime config");
+    let handle = server
+        .start_with_service(ManagementService::new(api_for(client), false))
+        .await
+        .expect("loopback bind succeeds");
+    let addr = handle.local_addr();
+    let host = addr.to_string();
+    let origin = format!("http://{host}");
+    let (control, mut completion) = handle.into_parts();
+
+    let long_target = format!("/{}", "a".repeat(128));
+    let reply = request_on(addr, &wire("GET", &long_target, &host, &[]));
+    assert_eq!(reply.status, 414);
+    assert_eq!(reply.body, "request target too long");
+    assert_perimeter(&reply);
+    assert_eq!(reply.header("server"), None);
+
+    let padding = "p".repeat(1600);
+    let reply = request_on(
+        addr,
+        &wire("GET", "/healthz", &host, &[("X-Pad", &padding)]),
+    );
+    assert_eq!(reply.status, 431);
+    assert_eq!(reply.body, "request headers too large");
+    assert_perimeter(&reply);
+
+    let reply = request_on(
+        addr,
+        &wire(
+            "POST",
+            "/api/v1/login",
+            &host,
+            &[("Content-Length", "1025")],
+        ),
+    );
+    assert_eq!(reply.status, 413);
+    assert_eq!(reply.body, "request body too large");
+    assert_perimeter(&reply);
+
+    let body = format!(r#"{{"username":"admin","password":"{PASSWORD}"}}"#);
+    let length = body.len().to_string();
+    let reply = request_on(
+        addr,
+        &wire_with_body(
+            "POST",
+            "/api/v1/login",
+            &host,
+            &[
+                ("Origin", &origin),
+                ("Content-Type", "application/json"),
+                ("Content-Length", &length),
+            ],
+            &body,
+        ),
+    );
+    assert_eq!(reply.status, 504, "{reply:?}");
+    assert_eq!(reply.body, "request timed out");
+    assert_perimeter(&reply);
+    assert_eq!(
+        reply.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+
+    control.shutdown();
+    completion.wait().await.expect("a clean shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_foreign_host_is_refused_before_the_request_body_is_read() {
     let scratch = Scratch::new();
     let harness = Harness::start(&scratch).await;
@@ -1172,6 +1298,7 @@ async fn authenticated_product_crud_uses_generation_cas_and_reports_degraded_com
     let enrollment_script = request_on(addr, &wire("GET", "/assets/enroll.js", &host, &[]));
     assert_eq!(enrollment_script.status, 200);
     assert!(enrollment_script.body.contains("history.replaceState"));
+    assert!(enrollment_script.body.contains("event.persisted"));
     assert!(!landing.body.contains(token));
     let consume_body = format!(r#"{{"token":"{token}"}}"#);
     let wrong_token = "A".repeat(43);

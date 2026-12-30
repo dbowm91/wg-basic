@@ -46,19 +46,22 @@ pub const ENROLL_JS: &str = include_str!("assets/enroll.js");
 
 /// The total embedded payload, as a ceiling rather than an observation.
 ///
-/// 54 KiB bounds the full management shell: independent IPv4/IPv6 route
+/// 56 KiB bounds the full management shell: independent IPv4/IPv6 route
 /// controls, the platform setup form, client expiry, preshared-key controls,
-/// the client MTU field, setup-flow operator guidance, and ephemeral per-client
-/// traffic sparklines in the same page. The complete same-origin UI stays small
-/// enough to review.
-pub const MAX_EMBEDDED_ASSET_BYTES: usize = 54 * 1024;
+/// the client MTU field, setup-flow operator guidance, ephemeral per-client
+/// traffic sparklines, failure-preserving sign-out, filtered-empty client
+/// states, and bfcache-safe enrollment in the same page. The complete
+/// same-origin UI stays small enough to review.
+pub const MAX_EMBEDDED_ASSET_BYTES: usize = 56 * 1024;
 
 /// The largest single embedded asset, as a ceiling.
 ///
 /// The client script crossed 24 KiB when setup, expiry, preshared-key, and
 /// MTU controls landed in the same file, again when phone-setup guidance
-/// joined the same script, and again when per-client traffic sparklines did.
-pub const MAX_EMBEDDED_ASSET_BYTES_EACH: usize = 32 * 1024;
+/// joined the same script, again when per-client traffic sparklines did, and
+/// again when failure-preserving sign-out and filtered-empty client states
+/// joined it.
+pub const MAX_EMBEDDED_ASSET_BYTES_EACH: usize = 34 * 1024;
 
 /// One embedded asset: where it is served, what it is, and what it contains.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

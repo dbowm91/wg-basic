@@ -1052,17 +1052,21 @@ async fn shutdown_with_a_request_in_flight_drains_and_exits() {
 /// Whether a stalled client got a bounded answer rather than being left hanging.
 ///
 /// Both shapes are acceptable and both are bounded: the runtime may close the
-/// connection outright, or answer `408` with a fixed body. What is *not*
-/// acceptable is holding the connection until the client's own deadline, which
-/// is what a removed read timeout looks like from here.
+/// connection outright, or answer `408` with the full security perimeter and a
+/// fixed body. What is *not* acceptable is holding the connection until the
+/// client's own deadline, which is what a removed read timeout looks like from
+/// here.
 fn ended_in_a_bounded_timeout_answer(socket: &mut TcpStream) -> bool {
-    let mut buffer = [0u8; 512];
+    // The runtime rejection presenter adds the same security headers as every
+    // routed response, so the bound below covers headers plus the fixed body
+    // rather than assuming a bare status line.
+    let mut buffer = [0u8; 4096];
     match socket.read(&mut buffer) {
         // End of stream: the server gave up on this connection.
         Ok(0) => true,
         Ok(read) => {
             let answer = String::from_utf8_lossy(&buffer[..read]);
-            answer.starts_with("HTTP/1.1 408") && answer.len() < 512
+            answer.starts_with("HTTP/1.1 408") && answer.len() < buffer.len()
         }
         // The read timed out on the *client* side, which is the failure this
         // case exists to catch.

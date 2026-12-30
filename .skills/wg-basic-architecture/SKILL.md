@@ -17,8 +17,8 @@ module has its own deep dive in `architecture/`:
 | Value types, generations, owner tags | `domain-model.md` |
 | SQLite store, migrations, leases | `state-store.md` |
 | UDS protocol, peer auth | `privilege-boundary.md` |
-| WireGuard backend (Generic Netlink) | `wireguard-control.md` |
-| IPv4 policy, nft boundary | `firewall.md` |
+| WireGuard/AmneziaWG backend (Generic Netlink, Darwin helper) | `wireguard-control.md` |
+| Dual-stack firewall policy, IPv4 NAT, nft boundary | `firewall.md` |
 | RTNETLINK lifecycle, receipts | `reconciliation.md` |
 | Ownership proof, aggregate rules | `ownership.md` |
 | Runtime, HTTP boundary, lifecycle | `startup-recovery.md`, `management-http.md` |
@@ -27,8 +27,8 @@ module has its own deep dive in `architecture/`:
 | Doctor, events, maintenance ops | `diagnostics-maintenance.md` |
 | All CLI roles and contracts | `cli-roles.md` |
 | Suites, rootful fixtures, guards | `testing-qualification.md` |
-| systemd profile (recommended, not shipped) | `service-hardening.md` |
-| Update transaction (contract only) | `update-rollback-contract.md` |
+| Product-owned systemd units, hardening, install/status/uninstall | `service-hardening.md` |
+| Checksums-only update transaction, rollback, crash recovery | `update-rollback-contract.md` |
 
 ## Invariants no change may break
 

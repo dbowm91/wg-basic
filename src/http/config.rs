@@ -20,7 +20,7 @@
 //!   connection lifetime so a keep-alive client cannot hold a slot forever.
 
 use eggserve_server::{config::RuntimeConfig, ServerError};
-use std::{fmt, net::SocketAddr, time::Duration};
+use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
 
 /// Maximum concurrent connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
@@ -200,7 +200,24 @@ impl HttpLimits {
     /// advertise its stack), no PROXY protocol, no trusted proxy (so forwarded
     /// headers cannot influence the observed client), no file-stream capacity,
     /// and no CONNECT tunnels.
+    ///
+    /// Runtime rejections are presented as if the canonical origin were plain
+    /// HTTP. Callers that know the origin's scheme use
+    /// [`to_runtime_config_for_origin`](Self::to_runtime_config_for_origin).
     pub fn to_runtime_config(&self) -> Result<RuntimeConfig, HttpError> {
+        self.to_runtime_config_for_origin(false)
+    }
+
+    /// Assembles the EggServe runtime configuration for a known origin scheme.
+    ///
+    /// The runtime's own rejections — before or around the service handler —
+    /// never reach `headers::seal`, so the rejection presenter applies the same
+    /// security header table, `no-store` policy, and conditional HSTS that a
+    /// routed response receives.
+    pub fn to_runtime_config_for_origin(
+        &self,
+        is_secure_origin: bool,
+    ) -> Result<RuntimeConfig, HttpError> {
         self.validate()?;
         RuntimeConfig::builder()
             .bind(self.bind)
@@ -230,6 +247,9 @@ impl HttpLimits {
             .proxy_protocol_enabled(false)
             .forwarded_standard(false)
             .forwarded_legacy(false)
+            .runtime_rejection_presenter(Arc::new(
+                crate::http::headers::ManagementRejectionPresenter::new(is_secure_origin),
+            ))
             .build()
             .map_err(HttpError::from)
     }
@@ -264,8 +284,20 @@ impl ManagementHttpConfig {
     }
 
     /// Assembles the EggServe runtime configuration.
+    ///
+    /// Uses the plain-HTTP presentation for runtime rejections; production
+    /// callers that know the canonical origin scheme use
+    /// [`runtime_config_for_origin`](Self::runtime_config_for_origin).
     pub fn runtime_config(&self) -> Result<RuntimeConfig, HttpError> {
         self.limits.to_runtime_config()
+    }
+
+    /// Assembles the EggServe runtime configuration for a known origin scheme.
+    pub fn runtime_config_for_origin(
+        &self,
+        is_secure_origin: bool,
+    ) -> Result<RuntimeConfig, HttpError> {
+        self.limits.to_runtime_config_for_origin(is_secure_origin)
     }
 
     /// The address the listener will bind.

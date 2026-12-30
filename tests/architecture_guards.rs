@@ -188,6 +188,10 @@ const PRODUCTION_SOURCES: &[(&str, &str)] = &[
         include_str!("../src/http/assets/app.js"),
     ),
     (
+        "src/http/assets/enroll.js",
+        include_str!("../src/http/assets/enroll.js"),
+    ),
+    (
         "src/http/headers.rs",
         include_str!("../src/http/headers.rs"),
     ),
@@ -634,30 +638,126 @@ fn privileged_protocol_exposes_no_generic_escape_hatch_operation() {
 
 #[test]
 fn protocol_operation_vocabulary_is_closed_and_version_pinned() {
-    use wg_basic::protocol::{RequestOperation, PROTOCOL_VERSION};
+    use wg_basic::{
+        aggregate::InstallationNetworkIntent,
+        domain::{DataplaneProtocol, DesiredGeneration, InstallationId, InterfaceId, OwnerTag},
+        protocol::{RequestEnvelope, RequestOperation, PROTOCOL_VERSION},
+        reconcile::{DesiredManagedInterface, LinkLifecycle, OwnershipDeclaration},
+        wireguard::{FieldUpdate, WireGuardDevicePatch},
+    };
 
     assert_eq!(
         PROTOCOL_VERSION, 1,
         "C001 must not bump the protocol version"
     );
 
-    // Each operation is identified on the wire by its snake_case tag. Pinning the
-    // tag set makes an added or renamed operation a visible, deliberate change.
-    let tags = [
-        RequestOperation::Ping,
-        RequestOperation::InspectCapabilities,
-    ];
-    let encoded: Vec<String> = tags
-        .iter()
-        .map(|operation| serde_json::to_string(operation).expect("operation encodes"))
-        .collect();
-    assert_eq!(
-        encoded,
-        vec![
-            "{\"operation\":\"ping\"}".to_owned(),
-            "{\"operation\":\"inspect_capabilities\"}".to_owned(),
-        ]
+    let installation_id = InstallationId::new();
+    let interface_id = InterfaceId::new();
+    let desired = DesiredManagedInterface {
+        interface: "wg0".parse().unwrap(),
+        ownership: OwnershipDeclaration::Managed,
+        lifecycle: LinkLifecycle::Present,
+        admin_up: Some(true),
+        link_mtu: None,
+        owner_tag: OwnerTag::new(installation_id, interface_id),
+        dataplane_protocol: DataplaneProtocol::WireGuard,
+        amnezia_profile: None,
+        wireguard: None,
+        addresses: Vec::new(),
+        routes: Vec::new(),
+    };
+    let intent = InstallationNetworkIntent::new(
+        installation_id,
+        DesiredGeneration::new(1).expect("generation 1 is valid"),
+        interface_id,
+        desired.clone(),
+        None,
+        true,
     );
+
+    // Each operation is identified on the wire by its snake_case tag. Pinning the
+    // whole tag set makes an added or renamed operation a visible, deliberate
+    // change; each variant is also round-tripped inside the tagged envelope.
+    let operations = [
+        (RequestOperation::Ping, "ping"),
+        (
+            RequestOperation::InspectCapabilities,
+            "inspect_capabilities",
+        ),
+        (
+            RequestOperation::ObserveWireGuardDevice {
+                interface: "wg0".parse().unwrap(),
+                dataplane_protocol: DataplaneProtocol::WireGuard,
+            },
+            "observe_wire_guard_device",
+        ),
+        (
+            RequestOperation::ApplyWireGuardDevice {
+                interface: "wg0".parse().unwrap(),
+                dataplane_protocol: DataplaneProtocol::WireGuard,
+                patch: WireGuardDevicePatch {
+                    private_key: FieldUpdate::Keep,
+                    listen_port: FieldUpdate::Keep,
+                    peer: None,
+                },
+            },
+            "apply_wire_guard_device",
+        ),
+        (
+            RequestOperation::PlanManagedInterface {
+                desired: desired.clone(),
+            },
+            "plan_managed_interface",
+        ),
+        (
+            RequestOperation::ApplyManagedInterface { desired },
+            "apply_managed_interface",
+        ),
+        (
+            RequestOperation::PlanNetworkPolicy {
+                installation_id,
+                wireguard_interface: "wg0".parse().unwrap(),
+                policy: None,
+            },
+            "plan_network_policy",
+        ),
+        (
+            RequestOperation::ApplyNetworkPolicy {
+                installation_id,
+                wireguard_interface: "wg0".parse().unwrap(),
+                policy: None,
+            },
+            "apply_network_policy",
+        ),
+        (
+            RequestOperation::PlanInstallationNetworkIntent {
+                intent: intent.clone(),
+            },
+            "plan_installation_network_intent",
+        ),
+        (
+            RequestOperation::ApplyInstallationNetworkIntent { intent },
+            "apply_installation_network_intent",
+        ),
+    ];
+    assert_eq!(operations.len(), 10);
+    for (operation, expected) in operations {
+        let value = serde_json::to_value(&operation).expect("operation encodes");
+        assert_eq!(
+            value["operation"].as_str(),
+            Some(expected),
+            "unexpected wire tag for {operation:?}"
+        );
+        let envelope = RequestEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 1,
+            operation,
+        };
+        let encoded = serde_json::to_vec(&envelope).expect("envelope encodes");
+        let decoded: RequestEnvelope =
+            serde_json::from_slice(&encoded).expect("envelope round-trips");
+        assert_eq!(decoded.protocol_version, PROTOCOL_VERSION);
+    }
 }
 
 #[test]
@@ -2846,5 +2946,40 @@ fn the_operator_shell_must_bring_a_rendered_artifact_into_view() {
         artifact.contains("addEventListener(\"load\""),
         "the QR image loads asynchronously: revealing before it has loaded measures \
          the artifact area without the code in it, and the code stays out of view"
+    );
+}
+
+#[test]
+fn the_operator_shell_keeps_its_state_on_failures_and_preserves_bfcache_restore() {
+    let js = source_of("src/http/assets/app.js");
+    let logout = js
+        .split_once("async function logout()")
+        .and_then(|(_, rest)| rest.split_once("\n  }"))
+        .map(|(body, _)| body)
+        .expect("the shell has a logout handler");
+    assert!(
+        logout.contains("response.ok") && logout.contains("response.status === 401"),
+        "logout must only clear the UI after success or an already-unauthorized session: {logout}"
+    );
+    assert!(
+        logout.contains("catch") && logout.contains("Sign out failed"),
+        "a failed logout must keep the session visible and explain the failure: {logout}"
+    );
+
+    let render_clients = js
+        .split_once("function renderClients()")
+        .and_then(|(_, rest)| rest.split_once("\n  }"))
+        .map(|(body, _)| body)
+        .expect("the shell renders the client table");
+    assert!(
+        render_clients.contains("No clients match these filters.")
+            && render_clients.contains("visible.length === 0"),
+        "client filtering must distinguish a filtered-empty table from a new installation: {render_clients}"
+    );
+
+    let enroll = source_of("src/http/assets/enroll.js");
+    assert!(
+        enroll.contains("event.persisted") && enroll.contains("replaceChildren()"),
+        "the enrollment landing must not clear its body when restored from bfcache"
     );
 }

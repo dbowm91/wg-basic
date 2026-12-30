@@ -27,8 +27,13 @@
 //! dispatch becomes concurrent.
 
 use crate::{
-    domain::{DesiredGeneration, InstallationId, InterfaceId, LinkLifecycle, OwnerTag},
-    firewall::{DesiredNetworkPolicy, FirewallApplyReceipt, FirewallPlanSummary, FirewallService},
+    domain::{
+        DesiredGeneration, InstallationId, InterfaceId, InterfaceName, LinkLifecycle, OwnerTag,
+    },
+    firewall::{
+        DesiredNetworkPolicy, FirewallApplyReceipt, FirewallError, FirewallPlanSummary,
+        FirewallService,
+    },
     reconcile::{
         ApplyReceipt, ApplyStatus, DesiredManagedInterface, ReconcileError, ReconcilePlanSummary,
         ReconciliationService,
@@ -264,6 +269,52 @@ impl AggregateCoordinator {
             mutation_lock: Mutex::new(()),
             accepted: Mutex::new(Accepted::default()),
         }
+    }
+
+    /// Plans one managed interface through the shared reconciliation service.
+    pub(crate) fn plan_managed_interface(
+        &self,
+        desired: &DesiredManagedInterface,
+    ) -> Result<ReconcilePlanSummary, ReconcileError> {
+        self.reconciliation.plan(desired)
+    }
+
+    /// Applies one managed interface through the shared service and outer lock.
+    pub(crate) fn apply_managed_interface(
+        &self,
+        desired: &DesiredManagedInterface,
+    ) -> Result<ApplyReceipt, ReconcileError> {
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .map_err(|_| ReconcileError::BackendFailure)?;
+        self.reconciliation.apply(desired)
+    }
+
+    /// Plans one network policy through the shared firewall service.
+    pub(crate) fn plan_network_policy(
+        &self,
+        installation_id: InstallationId,
+        wireguard_interface: &InterfaceName,
+        policy: Option<&DesiredNetworkPolicy>,
+    ) -> Result<FirewallPlanSummary, FirewallError> {
+        self.firewall
+            .plan(installation_id, wireguard_interface, policy)
+    }
+
+    /// Applies one network policy through the shared service and outer lock.
+    pub(crate) fn apply_network_policy(
+        &self,
+        installation_id: InstallationId,
+        wireguard_interface: &InterfaceName,
+        policy: Option<&DesiredNetworkPolicy>,
+    ) -> Result<FirewallApplyReceipt, FirewallError> {
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .map_err(|_| FirewallError::BackendFailure)?;
+        self.firewall
+            .apply(installation_id, wireguard_interface, policy)
     }
 
     /// Plans every layer of one generation without mutating anything.
@@ -687,6 +738,33 @@ mod tests {
             None,
             true,
         )
+    }
+
+    #[test]
+    fn direct_and_aggregate_applies_share_the_outer_mutation_lock() {
+        let coordinator = AggregateCoordinator::default();
+        let intent = present_intent();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = coordinator.mutation_lock.lock().unwrap();
+            panic!("poison the shared outer lock for this test");
+        }));
+        assert!(poisoned.is_err());
+        assert!(matches!(
+            coordinator.apply_managed_interface(&intent.desired_interface),
+            Err(ReconcileError::BackendFailure)
+        ));
+        assert!(matches!(
+            coordinator.apply_network_policy(
+                intent.installation_id,
+                &intent.desired_interface.interface,
+                None
+            ),
+            Err(FirewallError::BackendFailure)
+        ));
+        assert!(matches!(
+            coordinator.apply(&intent),
+            Err(ApplyRejection::Interface(ReconcileError::BackendFailure))
+        ));
     }
 
     #[test]

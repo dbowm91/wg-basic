@@ -29,8 +29,9 @@ pub mod http;
 pub mod launchd;
 /// Darwin launchd control and the privileged installer.
 ///
-/// This is the only module that executes a process on Darwin, and the only
-/// process it executes is `launchctl` with a closed verb and target set.
+/// This module executes `launchctl` at an absolute path with a closed verb and
+/// target set. Darwin's other bounded subprocesses are the hash-pinned
+/// `wireguard-go` helper and the fixed `/sbin/pfctl` firewall boundary.
 #[cfg(target_os = "macos")]
 pub mod launchd_install;
 pub mod management;

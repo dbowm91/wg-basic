@@ -18,8 +18,6 @@ use std::path::Path;
 pub(crate) struct DispatchTargets<'a> {
     pub runtime_directory: &'a Path,
     pub wireguard: &'a crate::wireguard::WireGuardBackend,
-    pub reconciliation: &'a crate::reconcile::ReconciliationService,
-    pub firewall: &'a crate::firewall::FirewallService,
     pub aggregate: &'a crate::aggregate::AggregateCoordinator,
 }
 
@@ -56,13 +54,13 @@ pub(crate) fn dispatch(
             .map(ResponseBody::WireGuardApplied)
             .map_err(map_wireguard_error),
         RequestOperation::PlanManagedInterface { desired } => targets
-            .reconciliation
-            .plan(&desired)
+            .aggregate
+            .plan_managed_interface(&desired)
             .map(ResponseBody::ManagedInterfacePlan)
             .map_err(map_reconcile_error),
         RequestOperation::ApplyManagedInterface { desired } => targets
-            .reconciliation
-            .apply(&desired)
+            .aggregate
+            .apply_managed_interface(&desired)
             .map(ResponseBody::ManagedInterfaceApplied)
             .map_err(map_reconcile_error),
         RequestOperation::PlanNetworkPolicy {
@@ -70,8 +68,8 @@ pub(crate) fn dispatch(
             wireguard_interface,
             policy,
         } => targets
-            .firewall
-            .plan(installation_id, &wireguard_interface, policy.as_ref())
+            .aggregate
+            .plan_network_policy(installation_id, &wireguard_interface, policy.as_ref())
             .map(ResponseBody::NetworkPolicyPlan)
             .map_err(map_firewall_error),
         RequestOperation::ApplyNetworkPolicy {
@@ -79,8 +77,8 @@ pub(crate) fn dispatch(
             wireguard_interface,
             policy,
         } => targets
-            .firewall
-            .apply(installation_id, &wireguard_interface, policy.as_ref())
+            .aggregate
+            .apply_network_policy(installation_id, &wireguard_interface, policy.as_ref())
             .map(ResponseBody::NetworkPolicyApplied)
             .map_err(map_firewall_error),
         RequestOperation::PlanInstallationNetworkIntent { intent } => targets
@@ -130,9 +128,8 @@ pub(crate) fn dispatch(
 
 fn map_firewall_error(error: FirewallError) -> ProtocolError {
     match error {
-        FirewallError::InvalidPolicy | FirewallError::ResourceLimitExceeded => {
-            ProtocolError::InvalidInput
-        }
+        FirewallError::InvalidPolicy => ProtocolError::InvalidInput,
+        FirewallError::ResourceLimitExceeded => ProtocolError::BackendFailure,
         FirewallError::TableOwnershipConflict
         | FirewallError::LegacyTableOwnership
         | FirewallError::ForeignNetNat => ProtocolError::Conflict,
@@ -273,9 +270,10 @@ fn map_aggregate_error(error: ApplyRejection) -> ProtocolError {
 
 fn map_reconcile_error(error: ReconcileError) -> ProtocolError {
     match error {
-        ReconcileError::InvalidDesiredState
-        | ReconcileError::ResourceLimitExceeded
-        | ReconcileError::DuplicateResource => ProtocolError::InvalidInput,
+        ReconcileError::InvalidDesiredState | ReconcileError::DuplicateResource => {
+            ProtocolError::InvalidInput
+        }
+        ReconcileError::ResourceLimitExceeded => ProtocolError::BackendFailure,
         // An absent, foreign, or duplicated durable owner tag is a conflict:
         // wg-basic cannot prove it owns the link, so it refuses authoritatively.
         ReconcileError::OwnershipRequired
@@ -500,6 +498,30 @@ mod tests {
         assert_eq!(
             map_aggregate_error(partial_conflict),
             ProtocolError::Conflict
+        );
+    }
+
+    #[test]
+    fn resource_limit_errors_map_to_backend_failure_like_their_receipts() {
+        assert_eq!(
+            map_firewall_error(FirewallError::ResourceLimitExceeded),
+            ProtocolError::BackendFailure
+        );
+        assert_eq!(
+            map_reconcile_error(ReconcileError::ResourceLimitExceeded),
+            ProtocolError::BackendFailure
+        );
+        assert_eq!(
+            map_aggregate_error(ApplyRejection::Firewall(
+                FirewallError::ResourceLimitExceeded
+            )),
+            ProtocolError::BackendFailure
+        );
+        assert_eq!(
+            map_aggregate_error(ApplyRejection::Interface(
+                ReconcileError::ResourceLimitExceeded
+            )),
+            ProtocolError::BackendFailure
         );
     }
 

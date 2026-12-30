@@ -242,6 +242,15 @@ listener it would poison a browser's cache for a host that legitimately serves
 HTTP. `includeSubDomains` is deliberately absent — an appliance has no business
 asserting HTTPS for an operator's whole domain.
 
+Transport- and runtime-level rejections never reach `dispatch`: an oversized
+request target or header block, body-limit or body-timeout failures, handler
+timeouts, admission saturation, and panic conversion are produced by EggServe
+around the handler. The runtime configuration installs a rejection presenter
+that applies the same header table, `Cache-Control: no-store`, and the
+HTTPS-origin HSTS condition, with fixed plain-text bodies selected only by
+rejection category. Nothing from the request, transport, or panic payload is
+echoed, and the no-stack rule holds there too.
+
 Nothing here names EggServe, Rust, Hyper, or wg-basic. Combined with the absent
 `Server` header, a probe learns nothing about the stack it is attacking.
 

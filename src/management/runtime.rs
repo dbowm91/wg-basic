@@ -48,11 +48,13 @@ struct IntentAttempt {
 ///
 /// Every failed attempt must carry a disposition, so the caller writes fresh
 /// evidence instead of leaving an earlier generation's convergence in place.
-/// An error with no honest evidence category is a failure before any mutation.
+/// A local error with no backend evidence category is a fail-fast state
+/// problem: it is not retryable by the transport rule, so it must not be
+/// recorded as retryable evidence that schedules no retry.
 fn attempt_from_error(error: ManagementError) -> IntentAttempt {
     let disposition = error
         .evidence_category()
-        .unwrap_or(AttemptDisposition::FailedBeforeMutation);
+        .unwrap_or(AttemptDisposition::StateConflict);
     IntentAttempt {
         disposition: Some(disposition),
         error: Some(error),
@@ -178,11 +180,16 @@ impl ManagementRuntime {
             if let Some(error) = attempt.error {
                 // Every managed interface is attempted even after an earlier
                 // failure, so one interface's conflict cannot starve the rest.
-                // The first terminal failure decides the returned error, and
-                // its own category decides the recorded outcome.
+                // The first error is kept unless it was retryable and a later
+                // interface produced a fail-fast aggregate disposition; in
+                // that case the fail-fast disposition and matching error win.
                 let disposition = attempt
                     .disposition
-                    .unwrap_or(AttemptDisposition::FailedBeforeMutation);
+                    .unwrap_or(AttemptDisposition::StateConflict);
+                if attempt.disposition.is_none() {
+                    aggregate_disposition =
+                        prefer_aggregate_disposition(aggregate_disposition, disposition);
+                }
                 if first_error.is_none() {
                     first_error = Some((error, disposition));
                 }
@@ -222,7 +229,19 @@ impl ManagementRuntime {
                 Some("aggregate_apply"),
             );
         }
-        if let Some((error, disposition)) = first_error {
+        if let Some((error, first_disposition)) = first_error {
+            let mut disposition = first_disposition;
+            let mut error = error;
+            if disposition_is_retryable(first_disposition) {
+                if let Some(aggregate) =
+                    aggregate_disposition.filter(|aggregate| !disposition_is_retryable(*aggregate))
+                {
+                    if let Some(fail_fast) = fail_fast_error(aggregate) {
+                        disposition = aggregate;
+                        error = fail_fast;
+                    }
+                }
+            }
             self.store.record_attempt_result(generation, &disposition)?;
             return Err(error);
         }
@@ -467,7 +486,7 @@ impl ManagementRuntime {
         if let Some(error) = attempt.error {
             let disposition = attempt
                 .disposition
-                .unwrap_or(AttemptDisposition::FailedBeforeMutation);
+                .unwrap_or(AttemptDisposition::StateConflict);
             self.store.record_attempt_result(generation, &disposition)?;
             return Err(error);
         }
@@ -871,6 +890,18 @@ fn prefer_aggregate_disposition(
     }
 }
 
+/// The caller-facing error category for a fail-fast aggregate disposition.
+fn fail_fast_error(disposition: AttemptDisposition) -> Option<ManagementError> {
+    match disposition {
+        AttemptDisposition::StateConflict => Some(ManagementError::Conflict),
+        AttemptDisposition::Unauthorized => Some(ManagementError::Unauthorized),
+        AttemptDisposition::VerificationFailed
+        | AttemptDisposition::Rejected
+        | AttemptDisposition::Superseded => Some(ManagementError::Rejected),
+        _ => None,
+    }
+}
+
 /// Whether a non-converged disposition can improve on a fresh attempt.
 ///
 /// Conflicts, authorization refusals, verification failures, rejections, and
@@ -1177,15 +1208,22 @@ mod tests {
     use crate::domain::InterfaceId;
 
     #[test]
-    fn unclassified_failures_become_failed_before_mutation_evidence() {
-        let unclassified =
+    fn unclassified_local_failures_become_fail_fast_state_conflict_evidence() {
+        for error in [
+            ManagementError::Projection(ProjectionFailure::Invalid),
+            ManagementError::State(StateError::Corrupt("x")),
+        ] {
+            let unclassified = attempt_from_error(error);
+            assert_eq!(
+                unclassified.disposition,
+                Some(AttemptDisposition::StateConflict)
+            );
+            assert!(!disposition_is_retryable(unclassified.disposition.unwrap()));
+        }
+        let projection =
             attempt_from_error(ManagementError::Projection(ProjectionFailure::Invalid));
-        assert_eq!(
-            unclassified.disposition,
-            Some(AttemptDisposition::FailedBeforeMutation)
-        );
         assert!(matches!(
-            unclassified.error,
+            projection.error,
             Some(ManagementError::Projection(ProjectionFailure::Invalid))
         ));
 
@@ -2007,6 +2045,47 @@ mod tests {
             convergence.last_outcome.as_deref(),
             Some("state_conflict"),
             "the terminal conflict wins over the earlier verification failure"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_later_fail_fast_aggregate_disposition_overrides_an_earlier_retryable_error() {
+        let temp = TempDir::new();
+        let state = two_interface_state(InterfaceId::new(), InterfaceId::new());
+        let (runtime, generation) = prepared_runtime(&temp, state);
+        let server = start_scripted_netd(
+            &temp.socket(),
+            vec![
+                Err(crate::protocol::ProtocolError::BackendFailure),
+                Err(crate::protocol::ProtocolError::BackendFailure),
+                Err(crate::protocol::ProtocolError::BackendFailure),
+                Ok(AggregateStatus::VerificationFailed),
+            ],
+        );
+
+        let result = runtime.reconcile_current();
+        assert!(matches!(result, Err(ManagementError::Rejected)));
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "wg0".to_owned(),
+                "wg0".to_owned(),
+                "wg0".to_owned(),
+                "wg1".to_owned()
+            ]
+        );
+        let convergence = runtime.store().convergence().unwrap();
+        assert_eq!(convergence.last_converged_generation, None);
+        assert_eq!(convergence.last_attempted_generation, Some(generation));
+        assert_eq!(
+            convergence.last_outcome.as_deref(),
+            Some("verification_failed"),
+            "the fail-fast aggregate disposition wins over the retryable error"
+        );
+        assert_eq!(
+            runtime.health().convergence,
+            crate::management::health::ConvergenceState::Failed
         );
     }
 

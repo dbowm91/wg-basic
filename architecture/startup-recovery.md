@@ -54,7 +54,7 @@ There is no unbounded per-write task. The management worker has one bounded time
 
 > a committed database transaction means the desired state is durable. It says nothing about whether the kernel matches it.
 
-So a caller can observe "committed generation 7, kernel not converged" without either fact hiding the other. In M003 this is exercised through the internal `reconcile` and `health` command roles; a future Phase 7 HTTP surface can render it as synchronous or asynchronous UX without changing the semantics.
+So a caller can observe "committed generation 7, kernel not converged" without either fact hiding the other. The CLI `reconcile` and `health` roles render the same split, and committed product mutations over HTTP return `200`/`201` when the receipt is enforced or `202` with a bounded pending/degraded category when enforcement is not yet converged; see [management HTTP](management-http.md).
 
 ## Failure classification and retry
 
@@ -75,7 +75,7 @@ The `netd` reply is preserved across the transport boundary. The protocol client
 
 After a committed mutation or an expiry commit, the worker reconciles inline within the reply budget or the expiry path's bounded background budget. If enforcement is not converged, the receipt carries the bounded degraded category and an explicit retryability fact derived from the failing layer's category: `BackendUnavailable` and transient backend-caused `PartialFailure`/`FailedBeforeMutation` outcomes are retryable, while `VerificationFailed`, `StateConflict`, `Unauthorized`, `Rejected`, `Superseded`, and non-backend reconcile faults (`ReconcileUnavailable`) are fail-fast. Permission refusals, unsupported backends, conflicts, and host-precondition failures returned inside an aggregate receipt keep their fail-fast category instead of being collapsed into a retryable status. A retryable outcome schedules one background attempt two seconds later; a converged or non-retryable outcome clears the pending retry, so a permanent conflict or verification failure cannot drive an endless loop. Each background attempt is bounded by a four-second wall-clock budget, which also stays below the default five-second reply deadline and the ten-second worker stop deadline, and runs on the single worker thread, so background retries and expiry reconciles never overlap.
 
-There is deliberately **no** permanent high-frequency reconciliation loop in the management role; the retry wake is a bounded response to a retryable committed outcome, not a poll. A future service manager may restart the process; that is the recovery mechanism, and it must not be built here.
+There is deliberately **no** permanent high-frequency reconciliation loop in the management role; the retry wake is a bounded response to a retryable committed outcome, not a poll. The shipped systemd units restart a failed process with `Restart=on-failure` and `RestartSec=2s` ([service hardening](service-hardening.md)); that supervisor restart is the crash-recovery mechanism, and the worker itself still does not poll.
 
 The privileged authority has one narrower exception, described below: it supervises the helper process it spawned. That is supervision of a child it owns, not a loop that decides whether the desired state changed.
 
@@ -120,7 +120,9 @@ The client's own view of this is available without any new surface: `GET /api/v1
 
 ## Health projection
 
-`ManagementHealth` is the safe surface a future Phase 7 endpoint may render:
+`ManagementHealth` is the safe projection rendered whole by the authenticated
+`GET /api/v1/health` route and reduced by the unauthenticated `GET /healthz`
+liveness probe to `ok` or `degraded`:
 
 - `database_healthy`, `netd_reachable`;
 - `current_desired_generation`, `last_converged_generation`;
@@ -179,7 +181,6 @@ CI runs this as the `durable-restart` job.
 
 ## Out of scope here
 
-- **HTTP / EggServe.** No web surface is added; `ManagementHealth` is shaped so one can be added later without exposing internals.
-- **Service installation.** `wg-basic state backup|restore` assumes the operator stopped the management service; a systemd unit is Phase 10 work.
-- **Service installation.** No systemd unit, packaging, or install command is introduced. "Restart the process" remains the operator or service manager's action.
-- **Package rollback.** Restore is implemented, but only for the database. Phase 10 owns install/update lifecycle and general package rollback; a restored database is validated and installed, but wg-basic does not roll back the binary or the host.
+- **HTTP details.** The HTTP boundary, worker pipeline, limits, and routes are documented in [management HTTP](management-http.md).
+- **Service installation.** Product-owned systemd units, service identities, install/status/uninstall transactions, and hardening are implemented in `src/distribution.rs` and documented in [service hardening](service-hardening.md). `wg-basic state backup|restore` assumes the operator stopped the management service.
+- **Package rollback.** `state restore` replaces only the database. Binary and service rollback, the restore ordering relative to the database, and crash-window recovery are implemented by the update transaction in [update-rollback-contract](update-rollback-contract.md).

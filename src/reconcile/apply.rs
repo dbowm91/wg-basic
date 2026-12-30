@@ -20,7 +20,7 @@ use super::model::{
 };
 use super::planner::{plan_execution, Mutation};
 use super::psk_cache::PresharedKeyApplyCache;
-use crate::domain::{InterfaceName, OwnerTag};
+use crate::domain::{AmneziaInterfaceProfile, InterfaceName, OwnerTag, PresharedKey, PublicKey};
 use crate::wireguard::WireGuardValidationError;
 
 /// The platform backend the portable service drives.
@@ -77,17 +77,27 @@ pub(crate) struct MutationBatchError {
 /// issued (all of them on a success path, through the failed index on a
 /// failure path). `failed` is the mutation that just failed, when this check
 /// runs on a failure path. A leftover unconfirmable write only proves
-/// convergence if it is not that failed mutation and was actually attempted:
-/// otherwise an unattempted write after an earlier failure, or the failed write
-/// itself, would be reported as converged merely because observation cannot
-/// see it.
+/// convergence if a mutation carrying the same semantic write was actually
+/// attempted and no failed mutation carries that same write. A fresh peer is
+/// applied by an `Add` and a combined update can carry a preshared key with
+/// other fields, while replanning reduces the leftover to a preshared-key-only
+/// update; matching on the affected peer/key (or profile) recognizes those
+/// writes without treating an unattempted or failed write as converged.
 pub(crate) fn plan_reached(
     plan: &super::planner::ExecutionPlan,
     attempted: &[Mutation],
     failed: Option<&Mutation>,
 ) -> bool {
     plan.mutations.iter().all(|mutation| {
-        failed != Some(mutation) && is_unconfirmable_write(mutation) && attempted.contains(mutation)
+        is_unconfirmable_write(mutation)
+            && unconfirmable_write(mutation).is_some_and(|leftover| {
+                let was_attempted = attempted
+                    .iter()
+                    .any(|candidate| unconfirmable_write(candidate) == Some(leftover));
+                let failed_matches = failed
+                    .is_some_and(|candidate| unconfirmable_write(candidate) == Some(leftover));
+                was_attempted && !failed_matches
+            })
     })
 }
 
@@ -108,6 +118,49 @@ fn is_unconfirmable_write(mutation: &Mutation) -> bool {
                 )
         }
         _ => false,
+    }
+}
+
+/// The semantic unobservable write carried by one mutation.
+///
+/// Verification compares this identity rather than the exact patch shape:
+/// the initial plan may add a peer with a key or update several fields while
+/// carrying a key, and the replanned leftover is the minimal preshared-key
+/// update or profile application for that same target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UnconfirmableWrite<'a> {
+    PresharedKey {
+        public_key: &'a PublicKey,
+        key: &'a PresharedKey,
+    },
+    AmneziaProfile(&'a AmneziaInterfaceProfile),
+}
+
+fn unconfirmable_write(mutation: &Mutation) -> Option<UnconfirmableWrite<'_>> {
+    use crate::wireguard::{FieldUpdate, PeerMutation};
+    match mutation {
+        Mutation::ConfigureAmneziaProfile(profile) => {
+            Some(UnconfirmableWrite::AmneziaProfile(profile))
+        }
+        Mutation::ConfigureWireGuard(patch) => match patch.peer.as_ref()? {
+            PeerMutation::Add(peer) => {
+                peer.preshared_key
+                    .as_ref()
+                    .map(|key| UnconfirmableWrite::PresharedKey {
+                        public_key: &peer.public_key,
+                        key,
+                    })
+            }
+            PeerMutation::Update(peer) => match &peer.preshared_key {
+                FieldUpdate::Set(key) => Some(UnconfirmableWrite::PresharedKey {
+                    public_key: &peer.public_key,
+                    key,
+                }),
+                FieldUpdate::Keep | FieldUpdate::Clear => None,
+            },
+            PeerMutation::Remove { .. } => None,
+        },
+        _ => None,
     }
 }
 
@@ -257,8 +310,140 @@ pub(crate) fn plan_with_backend(
 
 #[cfg(test)]
 mod tests {
+    use super::super::model::{
+        DesiredManagedPeer, DesiredWireGuardConfiguration, LinkLifecycle, ObservedLinkKind,
+        OwnershipDeclaration,
+    };
     use super::*;
-    use crate::wireguard::WireGuardValidationError;
+    use crate::domain::{
+        DataplaneProtocol, InstallationId, InterfaceId, InterfaceName, PresharedKey, PublicKey,
+    };
+    use crate::wireguard::{
+        derive_public_key, ObservedWireGuardDevice, ObservedWireGuardPeer, PeerMutation,
+        WireGuardValidationError,
+    };
+
+    struct PresharedKeyBackend {
+        state: std::sync::Mutex<ObservedManagedInterface>,
+    }
+
+    impl ReconcileBackend for PresharedKeyBackend {
+        fn observe(
+            &self,
+            interface: &InterfaceName,
+            owner_tag: &OwnerTag,
+        ) -> Result<ObservedManagedInterface, ReconcileError> {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| ReconcileError::BackendFailure)?;
+            if state.interface != *interface
+                || state.interface_alias.as_deref() != Some(&owner_tag.as_str())
+            {
+                return Err(ReconcileError::OwnershipRequired);
+            }
+            Ok(state.clone())
+        }
+
+        fn apply(
+            &self,
+            _interface: &InterfaceName,
+            mutation: Mutation,
+        ) -> Result<(), ReconcileError> {
+            let Mutation::ConfigureWireGuard(patch) = mutation else {
+                return Err(ReconcileError::BackendFailure);
+            };
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| ReconcileError::BackendFailure)?;
+            let device = state
+                .wireguard
+                .as_mut()
+                .ok_or(ReconcileError::WrongLinkKind)?;
+            if let Some(PeerMutation::Add(peer)) = patch.peer {
+                device.peers.push(ObservedWireGuardPeer {
+                    public_key: peer.public_key,
+                    allowed_ips: peer.allowed_ips,
+                    persistent_keepalive_seconds: peer.persistent_keepalive_seconds,
+                    endpoint: peer.endpoint,
+                    latest_handshake: None,
+                    rx_bytes: None,
+                    tx_bytes: None,
+                    preshared_key_configured: peer.preshared_key.is_some(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_fresh_peer_with_a_preshared_key_verifies_as_applied() {
+        let keypair = crate::wireguard::generate_keypair().unwrap();
+        let public_key =
+            PublicKey::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()).unwrap();
+        let preshared_key =
+            PresharedKey::new("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into()).unwrap();
+        let owner_tag = OwnerTag::new(InstallationId::new(), InterfaceId::new());
+        let interface: InterfaceName = "wg-test".parse().unwrap();
+        let desired = DesiredManagedInterface {
+            interface: interface.clone(),
+            owner_tag,
+            ownership: OwnershipDeclaration::Managed,
+            lifecycle: LinkLifecycle::Present,
+            admin_up: Some(true),
+            link_mtu: None,
+            dataplane_protocol: DataplaneProtocol::WireGuard,
+            amnezia_profile: None,
+            wireguard: Some(DesiredWireGuardConfiguration {
+                private_key: keypair.private_key.clone(),
+                listen_port: 51820,
+                peers: vec![DesiredManagedPeer {
+                    public_key: public_key.clone(),
+                    preshared_key: Some(preshared_key.clone()),
+                    allowed_ips: vec!["10.9.0.2/32".parse().unwrap()],
+                    persistent_keepalive_seconds: Some(25),
+                    endpoint: Some("198.51.100.8:51820".parse().unwrap()),
+                }],
+                manage_all_peers: true,
+            }),
+            addresses: Vec::new(),
+            routes: Vec::new(),
+        };
+        let observed = ObservedManagedInterface {
+            interface: interface.clone(),
+            ifindex: Some(7),
+            link_kind: Some(ObservedLinkKind::WireGuard),
+            admin_up: Some(true),
+            link_mtu: None,
+            addresses: Vec::new(),
+            routes: Vec::new(),
+            unsupported_route_count: 0,
+            interface_alias: Some(desired.owner_tag.as_str()),
+            duplicate_owner_tag: false,
+            wireguard: Some(ObservedWireGuardDevice {
+                interface: interface.clone(),
+                public_key: Some(
+                    derive_public_key(&desired.wireguard.as_ref().unwrap().private_key).unwrap(),
+                ),
+                listen_port: Some(51820),
+                peers: Vec::new(),
+            }),
+        };
+        let backend = PresharedKeyBackend {
+            state: std::sync::Mutex::new(observed),
+        };
+        let cache = PresharedKeyApplyCache::default();
+
+        let receipt = apply_with_backend_and_cache(&desired, &backend, Some(&cache)).unwrap();
+        assert_eq!(receipt.status, ApplyStatus::Applied);
+        assert_eq!(receipt.completed_actions, 1);
+        assert!(receipt.failure.is_none());
+        assert!(cache.satisfied(&interface, &public_key, &preshared_key));
+
+        let unchanged = apply_with_backend_and_cache(&desired, &backend, Some(&cache)).unwrap();
+        assert_eq!(unchanged.status, ApplyStatus::NoChange);
+    }
 
     #[test]
     fn failure_category_maps_ownership_and_validation_failures_to_conflict() {
