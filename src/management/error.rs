@@ -159,9 +159,11 @@ pub(super) fn classify_protocol(error: ProtocolError) -> ManagementError {
         ProtocolError::Unauthorized | ProtocolError::PermissionDenied => {
             ManagementError::Unauthorized
         }
-        // netd uses BackendFailure to report that an earlier layer already
-        // mutated state and a later layer failed. A fresh attempt is expected
-        // to converge, so this stays retryable under a bound.
+        // netd uses BackendFailure for a transient backend fault, including
+        // when an earlier layer already mutated state and a later one failed.
+        // A fresh attempt is expected to converge, so this stays retryable
+        // under a bound; permanent refusal categories arrive as their own
+        // ProtocolError variants.
         ProtocolError::BackendFailure => ManagementError::PartialFailure,
         ProtocolError::UnsupportedVersion
         | ProtocolError::MalformedRequest

@@ -63,16 +63,17 @@ Failures are separated by whether a fresh attempt can plausibly succeed.
 | Class | Examples | Policy |
 |---|---|---|
 | `BackendUnavailable` | netd not listening yet, connection refused, broken pipe | bounded retry |
-| `PartialFailure` | an earlier layer changed state and a later one failed | bounded retry |
+| `PartialFailure` | an earlier layer changed state and a later one failed with a transient backend fault | bounded retry |
+| `VerificationFailed` | a layer mutated but its post-apply observation did not verify | fail fast, operator or state change required |
 | `Conflict` | foreign owner tag, foreign `inet wg_basic` table, wrong link kind, stale generation | fail fast, operator or state change required |
 | `Unauthorized` | netd rejected the caller or lacks the capability | fail fast |
-| `Rejected` | unsupported backend, invalid input, kernel rejection, malformed reply | fail fast |
+| `Rejected` | unsupported backend, host precondition, invalid input, kernel rejection, malformed reply | fail fast |
 
 Retryable failures get at most `MAX_TRANSIENT_RETRIES` attempts with a short fixed backoff. Everything else fails immediately: retrying an ownership conflict cannot resolve it, and spinning on it would hide the condition an operator needs to see.
 
 The `netd` reply is preserved across the transport boundary. The protocol client stores the wire `ProtocolError` as the payload of the returned `io::Error` and keeps the historical `io::ErrorKind` mapping, so management classifies on what `netd` actually said instead of guessing from a lossy transport kind. This is why a foreign owner tag is diagnosed as a conflict rather than being retried as if `netd` were merely absent.
 
-After a committed mutation or an expiry commit, the worker reconciles inline within the reply budget or the expiry path's bounded background budget. If enforcement is not converged, the receipt carries the bounded degraded category and an explicit retryability fact: `BackendUnavailable`, `PartialFailure`, `VerificationFailed`, and `FailedBeforeMutation` are retryable, while `StateConflict`, `Unauthorized`, `Rejected`, `Superseded`, and non-backend reconcile faults (`ReconcileUnavailable`) are fail-fast. A retryable outcome schedules one background attempt two seconds later; a converged or non-retryable outcome clears the pending retry, so a permanent conflict cannot drive an endless loop. Each background attempt is bounded by a 30-second wall-clock budget and runs on the single worker thread, so background retries and expiry reconciles never overlap.
+After a committed mutation or an expiry commit, the worker reconciles inline within the reply budget or the expiry path's bounded background budget. If enforcement is not converged, the receipt carries the bounded degraded category and an explicit retryability fact derived from the failing layer's category: `BackendUnavailable` and transient backend-caused `PartialFailure`/`FailedBeforeMutation` outcomes are retryable, while `VerificationFailed`, `StateConflict`, `Unauthorized`, `Rejected`, `Superseded`, and non-backend reconcile faults (`ReconcileUnavailable`) are fail-fast. Permission refusals, unsupported backends, conflicts, and host-precondition failures returned inside an aggregate receipt keep their fail-fast category instead of being collapsed into a retryable status. A retryable outcome schedules one background attempt two seconds later; a converged or non-retryable outcome clears the pending retry, so a permanent conflict or verification failure cannot drive an endless loop. Each background attempt is bounded by a four-second wall-clock budget, which also stays below the default five-second reply deadline and the ten-second worker stop deadline, and runs on the single worker thread, so background retries and expiry reconciles never overlap.
 
 There is deliberately **no** permanent high-frequency reconciliation loop in the management role; the retry wake is a bounded response to a retryable committed outcome, not a poll. A future service manager may restart the process; that is the recovery mechanism, and it must not be built here.
 
@@ -126,6 +127,7 @@ The client's own view of this is available without any new surface: `GET /api/v1
 - `convergence`: `Converged`, `Pending`, `Retryable`, or `Failed`;
 - `last_failure_category`.
 
+Verification failures project as `Failed`, matching their fail-fast retryability.
 It has no field for a receipt, an error string, or key material. A stored `ProtocolError` or `FirewallError` message can carry kernel detail, so only the category is ever recorded.
 
 ## Secret handling during startup

@@ -12,7 +12,9 @@
 //! every connection.
 
 use super::auth::{peer_identity, AuthorizationPolicy};
-use super::framing::{read_frame_within, write_frame, FRAME_READ_DEADLINE};
+use super::framing::{
+    read_frame_within, write_frame_within, FRAME_READ_DEADLINE, FRAME_WRITE_DEADLINE,
+};
 use super::wire::RequestEnvelope;
 use crate::{
     firewall::FirewallService, reconcile::ReconciliationService, wireguard::WireGuardBackend,
@@ -30,8 +32,8 @@ use std::{
     time::Duration,
 };
 
-/// Per-read inactivity and per-write bound. The framing deadline separately
-/// bounds a whole request frame.
+/// Per-read inactivity and per-write bound. The framing deadlines separately
+/// bound a whole request frame and a whole response frame.
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 /// Shutdown poll interval while idle.
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
@@ -205,7 +207,7 @@ impl SocketServer {
         );
         let encoded = serde_json::to_vec(&response)
             .map_err(|_| io::Error::other("could not encode protocol response"))?;
-        write_frame(&mut stream, &encoded)
+        write_frame_within(&mut stream, &encoded, FRAME_WRITE_DEADLINE)
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -264,7 +266,7 @@ fn remove_stale_owned_socket(path: &Path, uid: u32) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::framing::read_frame;
+    use super::super::framing::{read_frame, write_frame};
     use super::*;
     use crate::protocol::CapabilityState;
     use crate::protocol::{

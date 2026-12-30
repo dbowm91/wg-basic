@@ -105,7 +105,9 @@ impl ReconcileBackend for WindowsNetworkBackend {
             Mutation::RemoveRoute(route) => apply_route(interface, &route, false),
             Mutation::SetLinkMtu(_) => Err(ReconcileError::BackendFailure),
             Mutation::CreateAmneziaWireGuardLink { .. } | Mutation::ConfigureAmneziaProfile(_) => {
-                Err(ReconcileError::BackendFailure)
+                Err(ReconcileError::WireGuard(
+                    crate::wireguard::WireGuardValidationError::UnsupportedBackend,
+                ))
             }
         }
     }

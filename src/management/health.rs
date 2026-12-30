@@ -87,10 +87,10 @@ pub(super) fn convergence_state(
     match category {
         Some(AttemptDisposition::StateConflict)
         | Some(AttemptDisposition::Unauthorized)
+        | Some(AttemptDisposition::VerificationFailed)
         | Some(AttemptDisposition::Rejected) => (ConvergenceState::Failed, category),
         Some(AttemptDisposition::BackendUnavailable)
         | Some(AttemptDisposition::PartialFailure)
-        | Some(AttemptDisposition::VerificationFailed)
         | Some(AttemptDisposition::FailedBeforeMutation) => (ConvergenceState::Retryable, category),
         _ => match record.last_converged_generation {
             Some(converged) if converged == current => (ConvergenceState::Converged, category),
@@ -286,7 +286,12 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         };
-        for category in ["state_conflict", "unauthorized", "rejected"] {
+        for category in [
+            "state_conflict",
+            "unauthorized",
+            "verification_failed",
+            "rejected",
+        ] {
             let record = ConvergenceRecord {
                 last_attempted_generation: Some(DesiredGeneration::new(2).unwrap()),
                 last_converged_generation: Some(DesiredGeneration::new(2).unwrap()),

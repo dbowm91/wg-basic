@@ -21,11 +21,16 @@ registers `amneziawg` version 3, not the stock `wireguard` version 1 family.
 `src/wireguard/amnezia.rs` is a typed client over that family built on
 `genetlink` and `netlink-packet-wireguard`: it carries the stock WireGuard
 device/peer message under the AmneziaWG family header and adds the bounded
-profile attributes JC/JMIN/JMAX and S1–S4 (native-endian `u16`) and H1–H4
-(native-endian `u64`). Linux reconciliation and management telemetry select the
-family from the interface's dataplane protocol; the capability snapshot reports
-`amneziawg_kernel` available only when the family resolves. No `awg` subprocess
-and no userspace UAPI socket are involved. Profile fields are applied through
+profile attributes JC/JMIN/JMAX and S1–S4 (native-endian `u16`), H1–H4
+(native-endian `u64` packed `u32_range_t` singletons
+`(value << 32) | value`), and the AWG3 peer persistent keepalive (native-endian
+4-byte packed `u16_range_t` singleton `(seconds << 16) | seconds`). The v1
+profile stores one fixed value per field; observation reports the low bound for
+an externally configured range. The client forwards `NLMSG_DONE` so a failed
+device dump is reported instead of silently truncated. Linux reconciliation and
+management telemetry select the family from the interface's dataplane protocol;
+the capability snapshot reports `amneziawg_kernel` available only when the
+family resolves. No `awg` subprocess and no userspace UAPI socket are involved. Profile fields are applied through
 the family; the current observation shape does not return them, so the
 process-local write cache records an applied profile until the interface is
 recreated or netd restarts.

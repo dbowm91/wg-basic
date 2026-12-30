@@ -272,11 +272,18 @@ fn matches_portless_loopback(host: &str, allowed_hosts: &[String]) -> bool {
     };
     let normalized = normalize_host(&bare);
     allowed_hosts.iter().any(|allowed| {
-        // The allowed entry's host part. `rfind` rather than `split` because an
-        // IPv6 entry is bracketed, so its last colon is the port separator.
-        let allowed_host = match allowed.rfind(':') {
-            Some(index) => &allowed[..index],
-            None => allowed.as_str(),
+        // The allowed entry's host part. A bracketed IPv6 entry ends at its
+        // closing bracket; otherwise the last colon is the port separator.
+        let allowed_host = if let Some(rest) = allowed.strip_prefix('[') {
+            match rest.find(']') {
+                Some(end) => &allowed[..end + 2],
+                None => return false,
+            }
+        } else {
+            match allowed.rfind(':') {
+                Some(index) => &allowed[..index],
+                None => allowed.as_str(),
+            }
         };
         allowed_host.eq_ignore_ascii_case(&normalized)
     })
@@ -778,5 +785,21 @@ mod tests {
             OriginPolicy::behind_https_proxy(bind(8000), "https://vpn.example.com").unwrap();
         assert!(policy.accepts_host("vpn.example.com.:443"));
         assert!(policy.accepts_host("VPN.Example.COM."));
+    }
+
+    #[test]
+    fn portless_loopback_matching_handles_ipv6_allowed_entries() {
+        let allowed = vec!["[::1]".to_owned(), "127.0.0.1:8000".to_owned()];
+        assert!(matches_portless_loopback("[::1]", &allowed));
+        assert!(matches_portless_loopback("[::1]:1234", &allowed));
+        assert!(matches_portless_loopback("127.0.0.1", &allowed));
+        assert!(matches_portless_loopback("127.0.0.1:4321", &allowed));
+
+        let ipv6_only = vec!["[::1]".to_owned()];
+        assert!(!matches_portless_loopback("127.0.0.1:8000", &ipv6_only));
+        assert!(!matches_portless_loopback("[::2]:8000", &ipv6_only));
+        let ipv4_only = vec!["127.0.0.1".to_owned()];
+        assert!(!matches_portless_loopback("[::1]", &ipv4_only));
+        assert!(!matches_portless_loopback("[::1]:8000", &ipv4_only));
     }
 }

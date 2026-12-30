@@ -97,14 +97,12 @@ const MUTATION_REPLY_MARGIN: Duration = Duration::from_secs(1);
 
 /// How long one background reconcile attempt may run.
 ///
-/// Deliberately independent of the HTTP reply deadline: a committed mutation
-/// has already been acknowledged, and a legitimate apply is bounded by netd's
-/// ten-second frame deadline, nft's five-second invocation bound, pfctl's
-/// ten-second invocation bound (which a gateway apply may invoke more than
-/// once), and the helper waits of five seconds plus five seconds. Thirty
-/// seconds covers those bounds without letting a stalled backend wedge the
-/// worker forever.
-const BACKGROUND_RECONCILE_BUDGET: Duration = Duration::from_secs(30);
+/// The budget is capped below the default five-second command reply deadline
+/// (leaving the same one-second margin as an inline mutation reconcile) and
+/// the ten-second worker stop deadline. A stalled backend therefore cannot
+/// hold the single worker thread past either bound while a committed mutation
+/// has already been acknowledged.
+const BACKGROUND_RECONCILE_BUDGET: Duration = Duration::from_secs(4);
 
 /// Delay between background attempts to converge a committed generation whose
 /// inline reconciliation exhausted its reply budget.
@@ -1523,7 +1521,9 @@ fn serve(
     read_snapshot: &Mutex<Option<ReadSnapshot>>,
     mutation_reconcile_budget: Duration,
 ) {
-    let background_reconcile_budget = BACKGROUND_RECONCILE_BUDGET;
+    // A configured reply deadline shorter than the default also bounds
+    // background work so the worker cannot block past it.
+    let background_reconcile_budget = BACKGROUND_RECONCILE_BUDGET.min(mutation_reconcile_budget);
     let mut reconcile_retry_at: Option<std::time::Instant> = None;
     // One current-thread timer. It exists so a stored deadline can wake this
     // thread. It does not accept commands and it does not run a fixed loop.
@@ -2339,6 +2339,16 @@ mod tests {
             retry.is_none(),
             "a fail-fast non-retryable outcome must clear the background retry"
         );
+    }
+
+    #[test]
+    fn background_reconcile_budget_fits_below_reply_and_stop_deadlines() {
+        assert_eq!(
+            BACKGROUND_RECONCILE_BUDGET,
+            DEFAULT_REPLY_DEADLINE - MUTATION_REPLY_MARGIN
+        );
+        assert!(BACKGROUND_RECONCILE_BUDGET < DEFAULT_REPLY_DEADLINE);
+        assert!(BACKGROUND_RECONCILE_BUDGET < WORKER_STOP_DEADLINE);
     }
 
     #[test]

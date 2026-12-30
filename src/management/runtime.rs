@@ -11,10 +11,12 @@ use super::{
     health::{convergence_state, netd_reachability, BackendProbe, ManagementHealth},
 };
 use crate::{
-    aggregate::{AggregateStatus, InstallationNetworkIntent},
+    aggregate::{AggregateLayer, AggregateStatus, InstallationNetworkIntent},
     domain::{DesiredGeneration, DesiredState, InstallationId, OwnerTag, PrincipalId},
+    firewall::FirewallFailure,
     product::{DegradedCategory, ProductMutationReceipt},
     protocol::{InstallationNetworkApplyBody, RequestOperation, ResponseBody},
+    reconcile::SafeFailureCategory,
     state::{
         project, AttemptDisposition, ClientVisibility, CommittedProductState, ProductAudit,
         ProductState, ResolvedNetworkIntent, StateError, StateStore,
@@ -170,9 +172,8 @@ impl ManagementRuntime {
             );
             let attempt = self.attempt_intent_before(intent, deadline);
             if let Some(disposition) = attempt.disposition {
-                if disposition != AttemptDisposition::Converged && aggregate_disposition.is_none() {
-                    aggregate_disposition = Some(disposition);
-                }
+                aggregate_disposition =
+                    prefer_aggregate_disposition(aggregate_disposition, disposition);
             }
             if let Some(error) = attempt.error {
                 // Every managed interface is attempted even after an earlier
@@ -371,9 +372,10 @@ impl ManagementRuntime {
             match self.submit_before(intent, deadline) {
                 Ok(body) => {
                     let disposition = disposition_for(&body);
-                    if disposition == AttemptDisposition::PartialFailure {
-                        // A partial apply is expected to converge on a fresh
-                        // retry while the desired generation is still current.
+                    if disposition_is_retryable(disposition) {
+                        // A transient partial or backend-failure outcome is
+                        // expected to converge on a fresh retry while the
+                        // desired generation is still current.
                         let still_current = match self.store.current_generation() {
                             Ok(current) => current == generation,
                             Err(error) => return attempt_from_error(error.into()),
@@ -848,16 +850,37 @@ fn receipt_for(
     )
 }
 
+/// Keeps the first non-converged aggregate disposition unless a later
+/// interface supplies a fail-fast one.
+///
+/// One interface's transient failure must not make the whole generation look
+/// retryable when another interface needs an operator or state change.
+fn prefer_aggregate_disposition(
+    current: Option<AttemptDisposition>,
+    next: AttemptDisposition,
+) -> Option<AttemptDisposition> {
+    if next == AttemptDisposition::Converged {
+        return current;
+    }
+    match current {
+        None => Some(next),
+        Some(existing) if disposition_is_retryable(existing) && !disposition_is_retryable(next) => {
+            Some(next)
+        }
+        Some(existing) => Some(existing),
+    }
+}
+
 /// Whether a non-converged disposition can improve on a fresh attempt.
 ///
-/// Conflicts, authorization refusals, rejections, and superseded attempts need
-/// an operator or a newer state change; retrying them only burns reconciles.
+/// Conflicts, authorization refusals, verification failures, rejections, and
+/// superseded attempts need an operator or a newer state change; retrying them
+/// only burns reconciles.
 pub(crate) fn disposition_is_retryable(disposition: AttemptDisposition) -> bool {
     matches!(
         disposition,
         AttemptDisposition::BackendUnavailable
             | AttemptDisposition::PartialFailure
-            | AttemptDisposition::VerificationFailed
             | AttemptDisposition::FailedBeforeMutation
     )
 }
@@ -925,13 +948,96 @@ pub(crate) fn degraded_receipt(
     )
 }
 
+fn permanent_failure_disposition(failure: SafeFailureCategory) -> Option<AttemptDisposition> {
+    match failure {
+        SafeFailureCategory::PermissionDenied => Some(AttemptDisposition::Unauthorized),
+        SafeFailureCategory::Conflict => Some(AttemptDisposition::StateConflict),
+        SafeFailureCategory::Unsupported | SafeFailureCategory::KernelRejected => {
+            Some(AttemptDisposition::Rejected)
+        }
+        SafeFailureCategory::BackendFailure => None,
+    }
+}
+
+fn permanent_firewall_disposition(failure: FirewallFailure) -> Option<AttemptDisposition> {
+    match failure {
+        FirewallFailure::PermissionDenied => Some(AttemptDisposition::Unauthorized),
+        FirewallFailure::Conflict | FirewallFailure::AnchorConflict => {
+            Some(AttemptDisposition::StateConflict)
+        }
+        FirewallFailure::Unsupported
+        | FirewallFailure::ForwardingDisabled
+        | FirewallFailure::FilterMissing
+        | FirewallFailure::FilterDrift
+        | FirewallFailure::MissingReturnRoute
+        | FirewallFailure::RouteConflict
+        | FirewallFailure::UnsupportedTopology
+        | FirewallFailure::GatewayAttachmentMissing
+        | FirewallFailure::NatDrift => Some(AttemptDisposition::Rejected),
+        FirewallFailure::BackendFailure => None,
+    }
+}
+
+/// The failing layer's permanent category, when it has one, and whether its
+/// category names a transient backend fault.
+fn layer_failure_disposition(
+    body: &InstallationNetworkApplyBody,
+) -> (Option<AttemptDisposition>, bool) {
+    match &body.failed_layer {
+        Some(AggregateLayer::Interface) => (
+            body.interface
+                .failure
+                .and_then(permanent_failure_disposition),
+            body.interface.failure == Some(SafeFailureCategory::BackendFailure),
+        ),
+        Some(AggregateLayer::Firewall) => (
+            body.firewall
+                .failure
+                .and_then(permanent_firewall_disposition),
+            body.firewall.failure == Some(FirewallFailure::BackendFailure),
+        ),
+        None => (
+            body.interface
+                .failure
+                .and_then(permanent_failure_disposition)
+                .or_else(|| {
+                    body.firewall
+                        .failure
+                        .and_then(permanent_firewall_disposition)
+                }),
+            body.interface.failure == Some(SafeFailureCategory::BackendFailure)
+                || body.firewall.failure == Some(FirewallFailure::BackendFailure),
+        ),
+    }
+}
+
+/// Maps an aggregate receipt to the disposition stored as attempt evidence.
+///
+/// Only a transient backend failure remains retryable. Permission refusals,
+/// unsupported backends, conflicts, host preconditions, and verification
+/// failures fail fast so a permanent condition cannot drive an endless
+/// background retry loop.
 fn disposition_for(body: &InstallationNetworkApplyBody) -> AttemptDisposition {
     match body.status {
-        AggregateStatus::Applied => AttemptDisposition::Converged,
-        AggregateStatus::NoChange => AttemptDisposition::Converged,
-        AggregateStatus::PartialFailure => AttemptDisposition::PartialFailure,
+        AggregateStatus::Applied | AggregateStatus::NoChange => AttemptDisposition::Converged,
         AggregateStatus::VerificationFailed => AttemptDisposition::VerificationFailed,
-        AggregateStatus::FailedBeforeMutation => AttemptDisposition::FailedBeforeMutation,
+        AggregateStatus::PartialFailure | AggregateStatus::FailedBeforeMutation => {
+            let (permanent, backend_failure) = layer_failure_disposition(body);
+            if let Some(disposition) = permanent {
+                return disposition;
+            }
+            if backend_failure {
+                if body.status == AggregateStatus::PartialFailure {
+                    AttemptDisposition::PartialFailure
+                } else {
+                    AttemptDisposition::FailedBeforeMutation
+                }
+            } else {
+                // A non-converged aggregate with no identifiable transient
+                // backend cause fails fast instead of spinning in background.
+                AttemptDisposition::Rejected
+            }
+        }
     }
 }
 
@@ -1158,13 +1264,223 @@ mod tests {
         );
         assert!(!conflict.is_retryable(), "same category, fail-fast cause");
         assert!(error_is_retryable(&ManagementError::BackendTimeout));
-        assert!(disposition_is_retryable(
+        assert!(!disposition_is_retryable(
             AttemptDisposition::VerificationFailed
         ));
+        assert!(disposition_is_retryable(
+            AttemptDisposition::FailedBeforeMutation
+        ));
+        assert!(disposition_is_retryable(AttemptDisposition::PartialFailure));
+        assert!(!disposition_is_retryable(AttemptDisposition::Unauthorized));
         assert!(!error_is_retryable(&ManagementError::Conflict));
         assert!(!error_is_retryable(&ManagementError::State(
             StateError::Corrupt("x")
         )));
+    }
+
+    fn aggregate_body(
+        status: AggregateStatus,
+        failed_layer: Option<AggregateLayer>,
+        interface_failure: Option<SafeFailureCategory>,
+        firewall_failure: Option<FirewallFailure>,
+        interface_status: crate::reconcile::ApplyStatus,
+        firewall_status: crate::reconcile::ApplyStatus,
+    ) -> InstallationNetworkApplyBody {
+        InstallationNetworkApplyBody {
+            installation_id: InstallationId::new(),
+            generation: DesiredGeneration::new(1).unwrap(),
+            status,
+            interface: crate::reconcile::ApplyReceipt {
+                interface: "wg0".parse().unwrap(),
+                status: interface_status,
+                planned_actions: Vec::new(),
+                completed_actions: 0,
+                failed_action: None,
+                failure: interface_failure,
+                observed_after: None,
+            },
+            firewall: crate::firewall::FirewallApplyReceipt {
+                wireguard_interface: "wg0".parse().unwrap(),
+                status: firewall_status,
+                actions: Vec::new(),
+                forwarding_changed: false,
+                table_changed: false,
+                failure: firewall_failure,
+                warnings: Vec::new(),
+            },
+            failed_layer,
+            observed_after: true,
+        }
+    }
+
+    #[test]
+    fn disposition_for_maps_permanent_layer_failures_to_fail_fast() {
+        use crate::reconcile::ApplyStatus;
+
+        for (failure, expected) in [
+            (
+                FirewallFailure::PermissionDenied,
+                AttemptDisposition::Unauthorized,
+            ),
+            (FirewallFailure::Conflict, AttemptDisposition::StateConflict),
+            (
+                FirewallFailure::AnchorConflict,
+                AttemptDisposition::StateConflict,
+            ),
+            (FirewallFailure::Unsupported, AttemptDisposition::Rejected),
+            (
+                FirewallFailure::ForwardingDisabled,
+                AttemptDisposition::Rejected,
+            ),
+            (FirewallFailure::NatDrift, AttemptDisposition::Rejected),
+        ] {
+            let body = aggregate_body(
+                AggregateStatus::FailedBeforeMutation,
+                Some(AggregateLayer::Firewall),
+                None,
+                Some(failure),
+                ApplyStatus::NoChange,
+                ApplyStatus::FailedBeforeMutation,
+            );
+            let disposition = disposition_for(&body);
+            assert_eq!(disposition, expected, "{failure:?}");
+            assert!(!disposition_is_retryable(disposition), "{failure:?}");
+        }
+
+        let transient = aggregate_body(
+            AggregateStatus::PartialFailure,
+            Some(AggregateLayer::Firewall),
+            None,
+            Some(FirewallFailure::BackendFailure),
+            ApplyStatus::Applied,
+            ApplyStatus::PartialFailure,
+        );
+        assert_eq!(
+            disposition_for(&transient),
+            AttemptDisposition::PartialFailure
+        );
+        assert!(disposition_is_retryable(disposition_for(&transient)));
+
+        for (failure, expected) in [
+            (
+                SafeFailureCategory::PermissionDenied,
+                AttemptDisposition::Unauthorized,
+            ),
+            (
+                SafeFailureCategory::Conflict,
+                AttemptDisposition::StateConflict,
+            ),
+            (
+                SafeFailureCategory::Unsupported,
+                AttemptDisposition::Rejected,
+            ),
+            (
+                SafeFailureCategory::KernelRejected,
+                AttemptDisposition::Rejected,
+            ),
+        ] {
+            let body = aggregate_body(
+                AggregateStatus::FailedBeforeMutation,
+                Some(AggregateLayer::Interface),
+                Some(failure),
+                None,
+                ApplyStatus::FailedBeforeMutation,
+                ApplyStatus::NoChange,
+            );
+            let disposition = disposition_for(&body);
+            assert_eq!(disposition, expected, "{failure:?}");
+            assert!(!disposition_is_retryable(disposition), "{failure:?}");
+        }
+
+        let interface_transient = aggregate_body(
+            AggregateStatus::FailedBeforeMutation,
+            Some(AggregateLayer::Interface),
+            Some(SafeFailureCategory::BackendFailure),
+            None,
+            ApplyStatus::FailedBeforeMutation,
+            ApplyStatus::NoChange,
+        );
+        assert_eq!(
+            disposition_for(&interface_transient),
+            AttemptDisposition::FailedBeforeMutation
+        );
+        assert!(disposition_is_retryable(disposition_for(
+            &interface_transient
+        )));
+
+        let verification = aggregate_body(
+            AggregateStatus::VerificationFailed,
+            Some(AggregateLayer::Firewall),
+            None,
+            Some(FirewallFailure::BackendFailure),
+            ApplyStatus::Applied,
+            ApplyStatus::VerificationFailed,
+        );
+        assert_eq!(
+            disposition_for(&verification),
+            AttemptDisposition::VerificationFailed
+        );
+
+        let unknown = aggregate_body(
+            AggregateStatus::PartialFailure,
+            Some(AggregateLayer::Firewall),
+            None,
+            None,
+            ApplyStatus::Applied,
+            ApplyStatus::PartialFailure,
+        );
+        assert_eq!(disposition_for(&unknown), AttemptDisposition::Rejected);
+        assert!(!disposition_is_retryable(disposition_for(&unknown)));
+
+        let applied = aggregate_body(
+            AggregateStatus::Applied,
+            None,
+            None,
+            None,
+            ApplyStatus::Applied,
+            ApplyStatus::NoChange,
+        );
+        assert_eq!(disposition_for(&applied), AttemptDisposition::Converged);
+    }
+
+    #[test]
+    fn aggregate_disposition_prefers_a_fail_fast_interface_outcome() {
+        assert_eq!(
+            prefer_aggregate_disposition(None, AttemptDisposition::PartialFailure),
+            Some(AttemptDisposition::PartialFailure)
+        );
+        assert_eq!(
+            prefer_aggregate_disposition(
+                Some(AttemptDisposition::PartialFailure),
+                AttemptDisposition::Unauthorized
+            ),
+            Some(AttemptDisposition::Unauthorized)
+        );
+        assert_eq!(
+            prefer_aggregate_disposition(
+                Some(AttemptDisposition::Unauthorized),
+                AttemptDisposition::PartialFailure
+            ),
+            Some(AttemptDisposition::Unauthorized)
+        );
+        assert_eq!(
+            prefer_aggregate_disposition(
+                Some(AttemptDisposition::VerificationFailed),
+                AttemptDisposition::PartialFailure
+            ),
+            Some(AttemptDisposition::VerificationFailed)
+        );
+        assert_eq!(
+            prefer_aggregate_disposition(
+                Some(AttemptDisposition::PartialFailure),
+                AttemptDisposition::Converged
+            ),
+            Some(AttemptDisposition::PartialFailure)
+        );
+        assert_eq!(
+            prefer_aggregate_disposition(None, AttemptDisposition::Converged),
+            None
+        );
     }
 
     #[test]

@@ -10,6 +10,13 @@ pub const MAX_FRAME_SIZE: usize = 32 * 1024 * 1024;
 /// read but never completes the frame.
 pub const FRAME_READ_DEADLINE: Duration = Duration::from_secs(10);
 
+/// Total time a server spends writing one response frame.
+///
+/// The per-write timeout of the underlying stream still bounds a stalled peer;
+/// this budget bounds a peer that drains bytes slowly enough to satisfy every
+/// write but never completes the frame.
+pub const FRAME_WRITE_DEADLINE: Duration = Duration::from_secs(10);
+
 /// Per-connection read and write bound for a protocol client.
 ///
 /// This is a client-side liveness bound, not the server's slow-peer bound. An
@@ -114,6 +121,18 @@ fn frame_deadline_exceeded() -> io::Error {
 
 pub fn write_frame(writer: &mut impl Write, payload: &[u8]) -> io::Result<()> {
     write_frame_before(writer, payload, None)
+}
+
+/// Writes one response frame under a total deadline.
+///
+/// Client request writes keep [`write_frame`] because connect and read already
+/// share one request deadline; the server bounds response framing this way.
+pub fn write_frame_within(
+    writer: &mut impl Write,
+    payload: &[u8],
+    budget: Duration,
+) -> io::Result<()> {
+    write_frame_before(writer, payload, Instant::now().checked_add(budget))
 }
 
 /// Writes one frame under an absolute deadline.
@@ -272,6 +291,29 @@ mod tests {
             writer.written < 36,
             "the deadline must fire before the whole frame is written"
         );
+    }
+
+    #[test]
+    fn a_trickling_writer_is_bounded_by_write_frame_within() {
+        struct Trickle {
+            written: usize,
+        }
+        impl Write for Trickle {
+            fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(15));
+                let take = buffer.len().min(1);
+                self.written += take;
+                Ok(take)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = Trickle { written: 0 };
+        let error =
+            write_frame_within(&mut writer, &[0u8; 32], Duration::from_millis(40)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(writer.written < 36);
     }
 
     #[test]

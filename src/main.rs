@@ -1371,6 +1371,8 @@ fn append_network_plan_checks(
     for (index, intent) in intents.into_iter().enumerate() {
         let request_base = 3 + (index as u64) * 2;
         let interface = intent.desired_interface.interface.clone();
+        let dataplane_protocol = intent.desired_interface.dataplane_protocol;
+        let protocol_label = dataplane_label(dataplane_protocol);
         let intended_port = intent
             .desired_interface
             .wireguard
@@ -1452,7 +1454,7 @@ fn append_network_plan_checks(
             socket,
             RequestOperation::ObserveWireGuardDevice {
                 interface,
-                dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
+                dataplane_protocol,
             },
             request_base + 1,
         ) {
@@ -1460,24 +1462,28 @@ fn append_network_plan_checks(
                 checks.push(DoctorCheck::new(
                     Id::WireGuard,
                     D::Pass,
-                    "WireGuard Generic Netlink observation succeeded",
+                    format!("{protocol_label} Generic Netlink observation succeeded"),
                     format!(
                         "managed interface observed; listen port {:?}",
                         device.listen_port
                     ),
                     "none",
                 ));
-                append_listen_port_check(checks, intended_port, device.listen_port);
+                append_listen_port_check(checks, intended_port, device.listen_port, protocol_label);
             }
             _ => {
                 checks.push(DoctorCheck::new(
                     Id::WireGuard,
                     D::Unknown,
-                    "WireGuard device observation is unavailable",
-                    "the interface is absent or the Generic Netlink probe did not complete",
-                    "check netd and kernel WireGuard support; ownership planning remains read-only",
+                    format!("{protocol_label} device observation is unavailable"),
+                    format!(
+                        "the interface is absent or the {protocol_label} Generic Netlink probe did not complete"
+                    ),
+                    format!(
+                        "check netd and kernel {protocol_label} support; ownership planning remains read-only"
+                    ),
                 ));
-                append_listen_port_check(checks, intended_port, None);
+                append_listen_port_check(checks, intended_port, None, protocol_label);
             }
         }
     }
@@ -1741,39 +1747,53 @@ fn append_gateway_check(
     ));
 }
 
+/// The operator-facing name for a dataplane protocol.
+fn dataplane_label(protocol: wg_basic::domain::DataplaneProtocol) -> &'static str {
+    match protocol {
+        wg_basic::domain::DataplaneProtocol::WireGuard => "WireGuard",
+        wg_basic::domain::DataplaneProtocol::AmneziaWireGuard => "AmneziaWG",
+    }
+}
+
 /// Portable: listen-port comparison is backend-agnostic.
 fn append_listen_port_check(
     checks: &mut Vec<wg_basic::doctor::DoctorCheck>,
     intended: Option<u16>,
     observed: Option<u16>,
+    protocol_label: &str,
 ) {
     use wg_basic::doctor::{DoctorCheck, DoctorCheckId as Id, DoctorDisposition as D};
-    let (disposition, summary, evidence, remediation) = match (intended, observed) {
-        (Some(wanted), Some(actual)) if wanted == actual => (
-            D::Pass,
-            "owned WireGuard interface uses the configured listen port",
-            format!("configured and observed UDP port {wanted}"),
-            "none",
-        ),
-        (Some(wanted), Some(actual)) => (
-            D::Warn,
-            "managed listen port differs from desired state",
-            format!("configured UDP port {wanted}; observed {actual}"),
-            "review the desired configuration and reconcile through wg-basic",
-        ),
-        (Some(wanted), None) => (
-            D::Unknown,
-            "listen-port availability is ambiguous",
-            format!("configured UDP port {wanted}; no active managed interface was observed"),
-            "check other host UDP/WireGuard users manually; doctor did not bind or mutate the port",
-        ),
-        _ => (
-            D::Unknown,
-            "no configured listen port was available to check",
-            "desired state has no active WireGuard listen-port value".to_owned(),
-            "review server configuration if this installation should expose WireGuard",
-        ),
-    };
+    let (disposition, summary, evidence, remediation): (D, String, String, String) =
+        match (intended, observed) {
+            (Some(wanted), Some(actual)) if wanted == actual => (
+                D::Pass,
+                format!("owned {protocol_label} interface uses the configured listen port"),
+                format!("configured and observed UDP port {wanted}"),
+                "none".to_owned(),
+            ),
+            (Some(wanted), Some(actual)) => (
+                D::Warn,
+                "managed listen port differs from desired state".to_owned(),
+                format!("configured UDP port {wanted}; observed {actual}"),
+                "review the desired configuration and reconcile through wg-basic".to_owned(),
+            ),
+            (Some(wanted), None) => (
+                D::Unknown,
+                "listen-port availability is ambiguous".to_owned(),
+                format!("configured UDP port {wanted}; no active managed interface was observed"),
+                format!(
+                    "check other host UDP/{protocol_label} users manually; doctor did not bind or mutate the port"
+                ),
+            ),
+            _ => (
+                D::Unknown,
+                "no configured listen port was available to check".to_owned(),
+                format!("desired state has no active {protocol_label} listen-port value"),
+                format!(
+                    "review server configuration if this installation should expose {protocol_label}"
+                ),
+            ),
+        };
     checks.push(DoctorCheck::new(
         Id::ListenPort,
         disposition,

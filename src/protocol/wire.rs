@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u16 = 1;
 
+fn is_stock_wireguard(protocol: &DataplaneProtocol) -> bool {
+    *protocol == DataplaneProtocol::WireGuard
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestEnvelope {
@@ -29,12 +33,12 @@ pub enum RequestOperation {
     InspectCapabilities,
     ObserveWireGuardDevice {
         interface: InterfaceName,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_stock_wireguard")]
         dataplane_protocol: DataplaneProtocol,
     },
     ApplyWireGuardDevice {
         interface: InterfaceName,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_stock_wireguard")]
         dataplane_protocol: DataplaneProtocol,
         patch: WireGuardDevicePatch,
     },
@@ -259,6 +263,62 @@ mod tests {
             RequestOperation::ApplyWireGuardDevice { .. }
         ));
         assert!(!format!("{decoded:?}").contains(&private_key));
+    }
+
+    #[test]
+    fn dataplane_protocol_is_omitted_for_stock_wireguard_and_round_trips_for_amnezia() {
+        let stock = RequestEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 9,
+            operation: RequestOperation::ObserveWireGuardDevice {
+                interface: "wg0".parse().unwrap(),
+                dataplane_protocol: DataplaneProtocol::WireGuard,
+            },
+        };
+        let encoded = serde_json::to_value(&stock).unwrap();
+        assert!(
+            encoded["operation"]["parameters"]
+                .get("dataplane_protocol")
+                .is_none(),
+            "stock WireGuard frames stay compatible with the version-1 wire shape"
+        );
+
+        let legacy = r#"{"protocol_version":1,"request_id":9,"operation":{"operation":"observe_wire_guard_device","parameters":{"interface":"wg0"}}}"#;
+        let decoded: RequestEnvelope = serde_json::from_str(legacy).unwrap();
+        assert!(matches!(
+            decoded.operation,
+            RequestOperation::ObserveWireGuardDevice {
+                dataplane_protocol: DataplaneProtocol::WireGuard,
+                ..
+            }
+        ));
+
+        let amnezia = RequestEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 10,
+            operation: RequestOperation::ApplyWireGuardDevice {
+                interface: "awg0".parse().unwrap(),
+                dataplane_protocol: DataplaneProtocol::AmneziaWireGuard,
+                patch: WireGuardDevicePatch {
+                    private_key: crate::wireguard::FieldUpdate::Keep,
+                    listen_port: crate::wireguard::FieldUpdate::Keep,
+                    peer: None,
+                },
+            },
+        };
+        let value = serde_json::to_value(&amnezia).unwrap();
+        assert_eq!(
+            value["operation"]["parameters"]["dataplane_protocol"],
+            "amneziawg"
+        );
+        let decoded: RequestEnvelope = serde_json::from_value(value).unwrap();
+        assert!(matches!(
+            decoded.operation,
+            RequestOperation::ApplyWireGuardDevice {
+                dataplane_protocol: DataplaneProtocol::AmneziaWireGuard,
+                ..
+            }
+        ));
     }
 
     #[test]

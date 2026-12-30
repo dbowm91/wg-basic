@@ -188,6 +188,30 @@ fn map_firewall_failure(failure: FirewallFailure) -> ProtocolError {
     }
 }
 
+/// Verification failures are fail-fast, preserving a permanent cause when the
+/// layer recorded one and otherwise naming a kernel verification rejection.
+fn map_interface_verification_failure(failure: Option<SafeFailureCategory>) -> ProtocolError {
+    match failure {
+        Some(SafeFailureCategory::PermissionDenied) => ProtocolError::PermissionDenied,
+        Some(SafeFailureCategory::Unsupported) => ProtocolError::UnsupportedBackend,
+        Some(SafeFailureCategory::Conflict) => ProtocolError::Conflict,
+        Some(SafeFailureCategory::KernelRejected | SafeFailureCategory::BackendFailure) | None => {
+            ProtocolError::KernelRejected
+        }
+    }
+}
+
+fn map_firewall_verification_failure(failure: Option<FirewallFailure>) -> ProtocolError {
+    match failure {
+        Some(FirewallFailure::PermissionDenied) => ProtocolError::PermissionDenied,
+        Some(FirewallFailure::Unsupported) => ProtocolError::UnsupportedBackend,
+        Some(FirewallFailure::Conflict | FirewallFailure::AnchorConflict) => {
+            ProtocolError::Conflict
+        }
+        _ => ProtocolError::KernelRejected,
+    }
+}
+
 fn map_intent_error(error: IntentError) -> ProtocolError {
     match error {
         IntentError::GenerationOutOfRange => ProtocolError::InvalidInput,
@@ -219,10 +243,12 @@ fn map_aggregate_error(error: ApplyRejection) -> ProtocolError {
         },
         ApplyRejection::Interface(inner) => map_reconcile_error(inner),
         ApplyRejection::InterfaceLayerIncomplete { receipt } => {
-            // Partial progress needs a retryable partial-failure answer, while
-            // a clean pre-mutation refusal keeps the category that explains it.
-            if receipt.completed_actions > 0 {
-                ProtocolError::BackendFailure
+            // A verification failure is fail-fast. Otherwise the layer's
+            // failure category is projected directly, so a permanent refusal
+            // is not hidden behind a retryable partial-failure answer just
+            // because an earlier action already ran.
+            if receipt.status == ApplyStatus::VerificationFailed {
+                map_interface_verification_failure(receipt.failure)
             } else {
                 receipt
                     .failure
@@ -231,18 +257,10 @@ fn map_aggregate_error(error: ApplyRejection) -> ProtocolError {
             }
         }
         ApplyRejection::Firewall(inner) => map_firewall_error(inner),
-        ApplyRejection::FirewallDuringApply { interface, error } => {
-            // An earlier layer already changed state, so this is a partial
-            // failure rather than a clean rejection.
-            if interface.completed_actions > 0 {
-                ProtocolError::BackendFailure
-            } else {
-                map_firewall_error(error)
-            }
-        }
+        ApplyRejection::FirewallDuringApply { error, .. } => map_firewall_error(error),
         ApplyRejection::FirewallLayerIncomplete { firewall } => {
-            if firewall.status != ApplyStatus::FailedBeforeMutation {
-                ProtocolError::BackendFailure
+            if firewall.status == ApplyStatus::VerificationFailed {
+                map_firewall_verification_failure(firewall.failure)
             } else {
                 firewall
                     .failure
@@ -355,17 +373,57 @@ mod tests {
         };
         assert_eq!(
             map_aggregate_error(uncategorized),
-            ProtocolError::InternalFailure
+            ProtocolError::KernelRejected
         );
 
-        let partial = ApplyRejection::InterfaceLayerIncomplete {
+        let partial_permission = ApplyRejection::InterfaceLayerIncomplete {
             receipt: Box::new(interface_receipt(
                 ApplyStatus::PartialFailure,
                 1,
                 Some(SafeFailureCategory::PermissionDenied),
             )),
         };
-        assert_eq!(map_aggregate_error(partial), ProtocolError::BackendFailure);
+        assert_eq!(
+            map_aggregate_error(partial_permission),
+            ProtocolError::PermissionDenied,
+            "completed actions must not hide a permanent refusal"
+        );
+
+        let partial_backend = ApplyRejection::InterfaceLayerIncomplete {
+            receipt: Box::new(interface_receipt(
+                ApplyStatus::PartialFailure,
+                1,
+                Some(SafeFailureCategory::BackendFailure),
+            )),
+        };
+        assert_eq!(
+            map_aggregate_error(partial_backend),
+            ProtocolError::BackendFailure
+        );
+
+        let verification_backend = ApplyRejection::InterfaceLayerIncomplete {
+            receipt: Box::new(interface_receipt(
+                ApplyStatus::VerificationFailed,
+                1,
+                Some(SafeFailureCategory::BackendFailure),
+            )),
+        };
+        assert_eq!(
+            map_aggregate_error(verification_backend),
+            ProtocolError::KernelRejected
+        );
+
+        let verification_permission = ApplyRejection::InterfaceLayerIncomplete {
+            receipt: Box::new(interface_receipt(
+                ApplyStatus::VerificationFailed,
+                1,
+                Some(SafeFailureCategory::PermissionDenied),
+            )),
+        };
+        assert_eq!(
+            map_aggregate_error(verification_permission),
+            ProtocolError::PermissionDenied
+        );
     }
 
     #[test]
@@ -400,15 +458,74 @@ mod tests {
             ProtocolError::InternalFailure
         );
 
-        let after_change = ApplyRejection::FirewallLayerIncomplete {
+        let after_change_permission = ApplyRejection::FirewallLayerIncomplete {
             firewall: Box::new(firewall_receipt(
                 ApplyStatus::VerificationFailed,
                 Some(FirewallFailure::PermissionDenied),
             )),
         };
         assert_eq!(
-            map_aggregate_error(after_change),
+            map_aggregate_error(after_change_permission),
+            ProtocolError::PermissionDenied
+        );
+
+        let after_change_backend = ApplyRejection::FirewallLayerIncomplete {
+            firewall: Box::new(firewall_receipt(
+                ApplyStatus::VerificationFailed,
+                Some(FirewallFailure::BackendFailure),
+            )),
+        };
+        assert_eq!(
+            map_aggregate_error(after_change_backend),
+            ProtocolError::KernelRejected
+        );
+
+        let partial_backend = ApplyRejection::FirewallLayerIncomplete {
+            firewall: Box::new(firewall_receipt(
+                ApplyStatus::PartialFailure,
+                Some(FirewallFailure::BackendFailure),
+            )),
+        };
+        assert_eq!(
+            map_aggregate_error(partial_backend),
             ProtocolError::BackendFailure
         );
+
+        let partial_conflict = ApplyRejection::FirewallLayerIncomplete {
+            firewall: Box::new(firewall_receipt(
+                ApplyStatus::PartialFailure,
+                Some(FirewallFailure::AnchorConflict),
+            )),
+        };
+        assert_eq!(
+            map_aggregate_error(partial_conflict),
+            ProtocolError::Conflict
+        );
+    }
+
+    #[test]
+    fn firewall_during_apply_preserves_the_failure_category() {
+        let interface = interface_receipt(ApplyStatus::Applied, 1, None);
+        for (error, expected) in [
+            (
+                FirewallError::Unsupported,
+                ProtocolError::UnsupportedBackend,
+            ),
+            (
+                FirewallError::TableOwnershipConflict,
+                ProtocolError::Conflict,
+            ),
+            (
+                FirewallError::PermissionDenied,
+                ProtocolError::PermissionDenied,
+            ),
+            (FirewallError::BackendFailure, ProtocolError::BackendFailure),
+        ] {
+            let rejection = ApplyRejection::FirewallDuringApply {
+                interface: Box::new(interface.clone()),
+                error,
+            };
+            assert_eq!(map_aggregate_error(rejection), expected);
+        }
     }
 }
