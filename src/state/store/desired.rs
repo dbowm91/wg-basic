@@ -749,52 +749,76 @@ fn write_desired(transaction: &Transaction<'_>, state: &DesiredState) -> Result<
     let mut retained_clients = std::collections::HashSet::new();
     for (position, interface) in state.interfaces.iter().enumerate() {
         let interface_id = interface.id.to_string();
-        transaction
-            .execute(
-                "INSERT INTO managed_interfaces
-                     (id, name, ownership, lifecycle, admin_up, private_key, listen_port,
-                      manage_all_peers, position, dataplane_protocol)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                rusqlite::params![
-                    interface_id,
-                    interface.name.as_str(),
-                    ownership_label(interface.ownership),
-                    lifecycle_label(interface.lifecycle),
-                    interface.admin_up.map(i64::from),
-                    interface.private_key.expose_secret(),
-                    interface.listen_port.map(i64::from),
-                    i64::from(interface.manage_all_peers),
-                    position as i64,
-                    interface.dataplane_protocol.as_str(),
-                ],
-            )
-            .map_err(StateError::database)?;
-
-        if let Some(profile) = &interface.amnezia_profile {
+        if schema_version >= 11 {
             transaction
                 .execute(
-                    "INSERT INTO interface_amnezia_profiles
-                         (interface_id, junk_packet_count, junk_packet_min_size, junk_packet_max_size,
-                          init_packet_junk_size, response_packet_junk_size, cookie_reply_packet_junk_size,
-                          transport_packet_junk_size, init_header, response_header, cookie_header,
-                          transport_header)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    "INSERT INTO managed_interfaces
+                         (id, name, ownership, lifecycle, admin_up, private_key, listen_port,
+                          manage_all_peers, position, dataplane_protocol)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                     rusqlite::params![
                         interface_id,
-                        profile.junk_packet_count,
-                        profile.junk_packet_min_size,
-                        profile.junk_packet_max_size,
-                        profile.init_packet_junk_size,
-                        profile.response_packet_junk_size,
-                        profile.cookie_reply_packet_junk_size,
-                        profile.transport_packet_junk_size,
-                        profile.init_header,
-                        profile.response_header,
-                        profile.cookie_header,
-                        profile.transport_header,
+                        interface.name.as_str(),
+                        ownership_label(interface.ownership),
+                        lifecycle_label(interface.lifecycle),
+                        interface.admin_up.map(i64::from),
+                        interface.private_key.expose_secret(),
+                        interface.listen_port.map(i64::from),
+                        i64::from(interface.manage_all_peers),
+                        position as i64,
+                        interface.dataplane_protocol.as_str(),
                     ],
                 )
                 .map_err(StateError::database)?;
+        } else {
+            transaction
+                .execute(
+                    "INSERT INTO managed_interfaces
+                         (id, name, ownership, lifecycle, admin_up, private_key, listen_port,
+                          manage_all_peers, position)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    rusqlite::params![
+                        interface_id,
+                        interface.name.as_str(),
+                        ownership_label(interface.ownership),
+                        lifecycle_label(interface.lifecycle),
+                        interface.admin_up.map(i64::from),
+                        interface.private_key.expose_secret(),
+                        interface.listen_port.map(i64::from),
+                        i64::from(interface.manage_all_peers),
+                        position as i64,
+                    ],
+                )
+                .map_err(StateError::database)?;
+        }
+
+        if schema_version >= 11 {
+            if let Some(profile) = &interface.amnezia_profile {
+                transaction
+                    .execute(
+                        "INSERT INTO interface_amnezia_profiles
+                             (interface_id, junk_packet_count, junk_packet_min_size, junk_packet_max_size,
+                              init_packet_junk_size, response_packet_junk_size, cookie_reply_packet_junk_size,
+                              transport_packet_junk_size, init_header, response_header, cookie_header,
+                              transport_header)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        rusqlite::params![
+                            interface_id,
+                            profile.junk_packet_count,
+                            profile.junk_packet_min_size,
+                            profile.junk_packet_max_size,
+                            profile.init_packet_junk_size,
+                            profile.response_packet_junk_size,
+                            profile.cookie_reply_packet_junk_size,
+                            profile.transport_packet_junk_size,
+                            profile.init_header,
+                            profile.response_header,
+                            profile.cookie_header,
+                            profile.transport_header,
+                        ],
+                    )
+                    .map_err(StateError::database)?;
+            }
         }
 
         insert_prefixes(
@@ -870,21 +894,52 @@ fn write_desired(transaction: &Transaction<'_>, state: &DesiredState) -> Result<
                     continue;
                 }
                 let client_id = client.id.to_string();
-                transaction
-                    .execute(
-                        "INSERT INTO clients (id, interface_id, peer_id, assigned_address, position, assigned_ipv6_address, dataplane_protocol)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        rusqlite::params![
-                            client_id,
-                            interface_id,
-                            peer_id,
-                            client.assigned_address.to_string(),
-                            client_index as i64,
-                            client.assigned_ipv6_address.map(|address| address.to_string()),
-                            client.dataplane_protocol.as_str(),
-                        ],
-                    )
-                    .map_err(StateError::database)?;
+                if schema_version >= 11 {
+                    transaction
+                        .execute(
+                            "INSERT INTO clients (id, interface_id, peer_id, assigned_address, position, assigned_ipv6_address, dataplane_protocol)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            rusqlite::params![
+                                client_id,
+                                interface_id,
+                                peer_id,
+                                client.assigned_address.to_string(),
+                                client_index as i64,
+                                client.assigned_ipv6_address.map(|address| address.to_string()),
+                                client.dataplane_protocol.as_str(),
+                            ],
+                        )
+                        .map_err(StateError::database)?;
+                } else if schema_version >= 6 {
+                    transaction
+                        .execute(
+                            "INSERT INTO clients (id, interface_id, peer_id, assigned_address, position, assigned_ipv6_address)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            rusqlite::params![
+                                client_id,
+                                interface_id,
+                                peer_id,
+                                client.assigned_address.to_string(),
+                                client_index as i64,
+                                client.assigned_ipv6_address.map(|address| address.to_string()),
+                            ],
+                        )
+                        .map_err(StateError::database)?;
+                } else {
+                    transaction
+                        .execute(
+                            "INSERT INTO clients (id, interface_id, peer_id, assigned_address, position)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            rusqlite::params![
+                                client_id,
+                                interface_id,
+                                peer_id,
+                                client.assigned_address.to_string(),
+                                client_index as i64,
+                            ],
+                        )
+                        .map_err(StateError::database)?;
+                }
                 retained_clients.insert(client_id.clone());
                 insert_prefixes(
                     transaction,
@@ -930,7 +985,7 @@ fn write_desired(transaction: &Transaction<'_>, state: &DesiredState) -> Result<
                 "",
                 "INSERT INTO network_policy_destination_prefixes (position, prefix) VALUES (?1, ?2)",
             )?;
-        } else {
+        } else if schema_version >= 7 {
             transaction
                 .execute(
                     "INSERT INTO network_policy
@@ -943,6 +998,20 @@ fn write_desired(transaction: &Transaction<'_>, state: &DesiredState) -> Result<
                         policy.egress_interface.as_str(),
                         i64::from(policy.masquerade),
                         i64::from(policy.ipv6_forwarding_required),
+                    ],
+                )
+                .map_err(StateError::database)?;
+        } else {
+            transaction
+                .execute(
+                    "INSERT INTO network_policy
+                         (singleton, wireguard_interface, ipv4_forwarding_required, egress_interface, masquerade)
+                     VALUES (1, ?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        policy.wireguard_interface.as_str(),
+                        i64::from(policy.ipv4_forwarding_required),
+                        policy.egress_interface.as_str(),
+                        i64::from(policy.masquerade),
                     ],
                 )
                 .map_err(StateError::database)?;
@@ -1068,9 +1137,9 @@ mod tests {
     use super::*;
     use crate::{
         domain::{
-            ClientId, DataplaneProtocol, DesiredClient, DesiredInterface, DesiredPeer, InterfaceId,
-            LinkLifecycle, NetworkPrefix, OwnershipDeclaration, PeerId, PrivateKey, PublicKey,
-            INITIAL_DESIRED_GENERATION,
+            ClientId, DataplaneProtocol, DesiredClient, DesiredInterface, DesiredNetworkPolicy,
+            DesiredPeer, InterfaceId, LinkLifecycle, NetworkPolicyMode, NetworkPrefix,
+            OwnershipDeclaration, PeerId, PrivateKey, PublicKey, INITIAL_DESIRED_GENERATION,
         },
         product::{AdvertisedEndpoint, AuditAction, ClientLabel},
         state::{ClientProductRecord, InterfaceProductState, ProductAudit},
@@ -1119,6 +1188,90 @@ mod tests {
             client_routes: Default::default(),
             network_policy: None,
         }
+    }
+
+    #[test]
+    fn mutations_on_a_v4_schema_gate_newer_columns_and_tables() {
+        let root =
+            std::env::temp_dir().join(format!("wg-basic-v4-mutation-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        crate::state::privacy::restrict_directory(&root).unwrap();
+        let path = root.join("state.db");
+        crate::state::schema::initialize_at_version_for_test(&path, 4).unwrap();
+        let store = StateStore::open_without_migrating(&path).unwrap();
+
+        let mut state = populated_state();
+        let interface_name = state.interfaces[0].name.clone();
+        let source_prefix = state.interfaces[0].tunnel_prefixes[0].clone();
+        state.network_policy = Some(DesiredNetworkPolicy {
+            wireguard_interface: interface_name,
+            mode: NetworkPolicyMode::HostOnly,
+            ipv4_forwarding_required: false,
+            ipv6_forwarding_required: false,
+            egress_interface: "eth0".parse().unwrap(),
+            source_prefixes: vec![source_prefix],
+            destination_prefixes: Vec::new(),
+            masquerade: false,
+            tunnel_ingress: Vec::new(),
+        });
+        let initial = store
+            .mutate(INITIAL_DESIRED_GENERATION, |_| Ok(state))
+            .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.generation, initial.generation);
+        assert_eq!(
+            loaded
+                .state
+                .network_policy
+                .as_ref()
+                .map(|policy| policy.mode),
+            Some(NetworkPolicyMode::HostOnly)
+        );
+
+        let interface_id = initial.state.interfaces[0].id;
+        let client_id = initial.state.interfaces[0].clients[0].id;
+        let with_product = store
+            .mutate_product(initial.generation, None, |state, product| {
+                product.interfaces.insert(
+                    interface_id,
+                    InterfaceProductState {
+                        interface_id,
+                        advertised_endpoint: AdvertisedEndpoint::new("vpn.example.com", 51820)
+                            .unwrap(),
+                    },
+                );
+                product
+                    .network_operational_enabled
+                    .insert(interface_id, false);
+                let mut record = ClientProductRecord::new(ClientLabel::new("laptop").unwrap(), 1);
+                record.dns_servers.push("192.0.2.53".parse().unwrap());
+                record.expires_at = Some(1_900_000_000);
+                record.mtu = Some(1400);
+                product.clients.insert(client_id, record);
+                Ok((
+                    state.clone(),
+                    ProductAudit::client(AuditAction::ClientUpdate, client_id),
+                ))
+            })
+            .unwrap();
+        assert_eq!(with_product.generation, initial.generation.next().unwrap());
+        let product = store.load_product().unwrap().state;
+        assert!(product.interfaces.contains_key(&interface_id));
+        assert_eq!(
+            product.network_operational_enabled.get(&interface_id),
+            Some(&true),
+            "a v4 database predates operational state, so its read side defaults to enabled"
+        );
+        let stored = product.clients.get(&client_id).unwrap();
+        assert_eq!(stored.settings.label.as_str(), "laptop");
+        assert_eq!(
+            stored.dns_servers,
+            vec!["192.0.2.53".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert_eq!(stored.expires_at, None);
+        assert_eq!(stored.mtu, None);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

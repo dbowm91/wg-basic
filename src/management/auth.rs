@@ -135,18 +135,30 @@ pub fn status_at(path: impl AsRef<std::path::Path>) -> Result<Option<AdminStatus
 /// initialize arm, `wg-basic admin set-password` failed on exactly the fresh
 /// install it exists to set up.
 ///
-/// Reporting a storage failure as `StorageUnavailable` rather than surfacing the
-/// underlying `StateError` is deliberate: this is a one-shot operator command
-/// and the underlying error already names the database path, while this string
-/// reaches a terminal on a machine the operator is sitting at.
+/// A concurrent first start can win the creation race after the probe sees a
+/// missing database; that case reopens the newly created store instead of
+/// failing. Reporting a storage failure as `StorageUnavailable` rather than
+/// surfacing the underlying `StateError` is deliberate: this is a one-shot
+/// operator command and the underlying error already names the database path,
+/// while this string reaches a terminal on a machine the operator is sitting at.
 fn open_or_initialize(
     path: impl AsRef<std::path::Path>,
 ) -> Result<StateStore, crate::state::StateError> {
     let path = path.as_ref();
     match StateStore::open(path) {
         Ok(store) => Ok(store),
-        Err(crate::state::StateError::MissingParent { .. }) => StateStore::initialize(path),
-        Err(crate::state::StateError::DatabaseAlreadyExists { .. }) => StateStore::open(path),
+        Err(crate::state::StateError::MissingParent { .. }) => {
+            match StateStore::initialize(path) {
+                Ok(store) => Ok(store),
+                // A concurrent first start won the creation race after our
+                // probe. Reopening is safe because migration is serialized and
+                // idempotent.
+                Err(crate::state::StateError::DatabaseAlreadyExists { .. }) => {
+                    StateStore::open(path)
+                }
+                Err(other) => Err(other),
+            }
+        }
         Err(other) => Err(other),
     }
 }

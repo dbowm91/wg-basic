@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct PublicKey(String);
@@ -103,7 +103,8 @@ impl<'de> Deserialize<'de> for PresharedKey {
 }
 
 fn validate_key(value: &str) -> Result<(), KeyError> {
-    if !STANDARD.decode(value).is_ok_and(|key| key.len() == 32) {
+    let decoded = Zeroizing::new(STANDARD.decode(value).map_err(|_| KeyError)?);
+    if decoded.len() != 32 {
         return Err(KeyError);
     }
     Ok(())

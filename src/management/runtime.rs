@@ -1208,10 +1208,14 @@ fn open_store(path: &Path) -> Result<StateStore, StateError> {
         Ok(store) => Ok(store),
         Err(StateError::MissingParent { .. }) => {
             // A first start initializes the store; migrations run inside the
-            // canonical initializer either way.
-            StateStore::initialize(path)
+            // canonical initializer either way. If a concurrent starter won
+            // the creation race after our probe, reopen the store it created.
+            match StateStore::initialize(path) {
+                Ok(store) => Ok(store),
+                Err(StateError::DatabaseAlreadyExists { .. }) => StateStore::open(path),
+                Err(other) => Err(other),
+            }
         }
-        Err(StateError::DatabaseAlreadyExists { .. }) => StateStore::open(path),
         Err(other) => Err(other),
     }
 }

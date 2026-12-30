@@ -89,7 +89,7 @@ pub enum OriginConfigError {
 pub struct CanonicalOrigin {
     /// `http` or `https`.
     pub scheme: OriginScheme,
-    /// The host, already lowercased and without a port.
+    /// The host, already lowercased, without a port or trailing DNS dot.
     pub host: String,
     /// The explicit port, when one was given or implied by the scheme.
     pub port: u16,
@@ -116,7 +116,8 @@ impl CanonicalOrigin {
     ///
     /// The port is implied when absent: 443 for HTTPS, 80 for HTTP. Storing the
     /// implied port means an `Origin` header that omits it and one that states it
-    /// compare equal, which is what a browser actually sends.
+    /// compare equal, which is what a browser actually sends. A single trailing
+    /// DNS dot on the host is normalized away, matching `Host` normalization.
     pub fn parse(raw: &str) -> Result<Self, OriginConfigError> {
         let raw = raw.trim();
         let (scheme, rest) = raw
@@ -139,6 +140,7 @@ impl CanonicalOrigin {
         // inside brackets rather than the first.
         let (host, port) = split_authority(rest)
             .ok_or_else(|| OriginConfigError::NotAnAuthority(raw.to_owned()))?;
+        let host = host.strip_suffix('.').unwrap_or(host);
         if host.is_empty() {
             return Err(OriginConfigError::NotAnAuthority(raw.to_owned()));
         }
@@ -214,10 +216,14 @@ fn format_host(host: &str) -> String {
 }
 
 /// Splits `host[:port]`, tolerating a bracketed IPv6 literal.
+///
+/// Rejects an unbracketed authority with more than one colon and a bracketed
+/// host that is not a parseable IPv6 address.
 fn split_authority(authority: &str) -> Option<(&str, Option<&str>)> {
     if let Some(rest) = authority.strip_prefix('[') {
         let end = rest.find(']')?;
         let host = &rest[..end];
+        host.parse::<std::net::Ipv6Addr>().ok()?;
         let after = &rest[end + 1..];
         return match after.strip_prefix(':') {
             Some(port) => Some((host, Some(port))),
@@ -225,9 +231,10 @@ fn split_authority(authority: &str) -> Option<(&str, Option<&str>)> {
             None => None,
         };
     }
+    if authority.matches(':').count() > 1 {
+        return None;
+    }
     match authority.rsplit_once(':') {
-        // More than one colon means a bare IPv6 literal, which must be bracketed.
-        Some(_) if authority.matches(':').count() > 1 => Some((authority, None)),
         Some((host, port)) => Some((host, Some(port))),
         None => Some((authority, None)),
     }
@@ -267,7 +274,8 @@ pub struct OriginPolicy {
 /// exactly. A malformed port is a refusal rather than a wildcard, so
 /// `Host: 127.0.0.1:evil` does not slip through as a bare `127.0.0.1`.
 fn matches_portless_loopback(host: &str, allowed_hosts: &[String]) -> bool {
-    let Some(bare) = strip_host_port(host) else {
+    let candidate = normalize_host(host);
+    let Some(bare) = strip_host_port(&candidate) else {
         return false;
     };
     let normalized = normalize_host(&bare);
@@ -533,10 +541,28 @@ fn allowed_hosts_for(canonical: &CanonicalOrigin, extra_loopback: &[&str]) -> Ve
 /// browser may send either. It deliberately does **not** strip a port or a
 /// bracket: those change which origin is being addressed and must be compared,
 /// so a trailing dot before an explicit port is stripped from the host part
-/// while the port survives.
+/// while the port survives. A trailing dot after the port itself
+/// (`127.0.0.1:8000.` or `[::1]:8000.`) is stripped too.
 pub(crate) fn normalize_host(host: &str) -> String {
     let trimmed = host.trim();
     if trimmed.starts_with('[') {
+        if let Some(end) = trimmed.find(']') {
+            let literal = trimmed[..=end].to_ascii_lowercase();
+            let after = &trimmed[end + 1..];
+            if after.is_empty() {
+                return literal;
+            }
+            if let Some(port) = after.strip_prefix(':') {
+                if port.parse::<u16>().is_ok() {
+                    return format!("{literal}:{port}");
+                }
+                if let Some(port) = port.strip_suffix('.') {
+                    if port.parse::<u16>().is_ok() {
+                        return format!("{literal}:{port}");
+                    }
+                }
+            }
+        }
         return trimmed.to_ascii_lowercase();
     }
     if let Some((host_part, port_part)) = trimmed.rsplit_once(':') {
@@ -623,6 +649,58 @@ mod tests {
                 "{raw} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn dotted_canonical_origins_normalize_to_the_bare_host() {
+        let parsed = CanonicalOrigin::parse("https://VPN.Example.COM.:443").unwrap();
+        assert_eq!(parsed.host, "vpn.example.com");
+        assert_eq!(parsed.port, 443);
+        assert_eq!(parsed.as_header_value(), "https://vpn.example.com");
+
+        let policy =
+            OriginPolicy::behind_https_proxy(bind(8000), "https://vpn.example.com.").unwrap();
+        assert_eq!(
+            policy.canonical.as_header_value(),
+            "https://vpn.example.com"
+        );
+        assert!(policy.accepts_host("vpn.example.com"));
+        assert!(policy.accepts_host("vpn.example.com."));
+        assert!(policy.accepts_host("vpn.example.com.:443"));
+        assert!(policy.accepts_origin("https://vpn.example.com"));
+        assert!(policy.accepts_origin("https://vpn.example.com."));
+        assert!(CanonicalOrigin::parse("https://.").is_err());
+    }
+
+    #[test]
+    fn malformed_and_non_ipv6_bracket_authorities_are_refused() {
+        for raw in [
+            "https://::1:8443",
+            "http://foo:bar:baz",
+            "http://[foo]:8000",
+            "http://[::1",
+            "http://[::1]x",
+        ] {
+            assert!(
+                CanonicalOrigin::parse(raw).is_err(),
+                "{raw} must be refused"
+            );
+        }
+        assert_eq!(
+            CanonicalOrigin::parse("http://[2001:db8::1]:8000")
+                .unwrap()
+                .host,
+            "2001:db8::1"
+        );
+    }
+
+    #[test]
+    fn ephemeral_loopback_matching_normalizes_a_dotted_authority() {
+        let policy = OriginPolicy::loopback_only(bind(0));
+        assert!(policy.accepts_host("127.0.0.1:54321."));
+        assert!(policy.accepts_host("[::1]:54321."));
+        assert!(policy.accepts_host("127.0.0.1.:54321"));
+        assert!(!policy.accepts_host("127.0.0.1:evil"));
     }
 
     #[test]
@@ -780,6 +858,7 @@ mod tests {
             "vpn.example.com:443"
         );
         assert_eq!(normalize_host("[::1]:8000"), "[::1]:8000");
+        assert_eq!(normalize_host("[::1]:8000."), "[::1]:8000");
         assert_eq!(normalize_host("127.0.0.1:8000."), "127.0.0.1:8000");
         let policy =
             OriginPolicy::behind_https_proxy(bind(8000), "https://vpn.example.com").unwrap();
@@ -794,6 +873,8 @@ mod tests {
         assert!(matches_portless_loopback("[::1]:1234", &allowed));
         assert!(matches_portless_loopback("127.0.0.1", &allowed));
         assert!(matches_portless_loopback("127.0.0.1:4321", &allowed));
+        assert!(matches_portless_loopback("127.0.0.1:4321.", &allowed));
+        assert!(matches_portless_loopback("[::1]:4321.", &allowed));
 
         let ipv6_only = vec!["[::1]".to_owned()];
         assert!(!matches_portless_loopback("127.0.0.1:8000", &ipv6_only));

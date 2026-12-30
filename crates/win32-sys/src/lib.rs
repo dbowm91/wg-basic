@@ -194,9 +194,9 @@ pub fn restrict_to_sid(path: &Path, sid: &Sid) -> Result<(), SysError> {
     ffi::restrict_to_sid(&path, sid.as_str())
 }
 
-/// A non-reparse file or directory owned by the current user whose DACL
-/// admits only that user, LocalSystem, and Administrators, with an allow ACE
-/// for the owner.
+/// A non-reparse file or directory owned by the current user whose protected
+/// DACL admits only that user, LocalSystem, and Administrators, and grants
+/// full control to the owner on the object itself.
 pub fn is_private(path: &Path) -> Result<bool, SysError> {
     let path = path_string(path)?;
     ffi::is_private(&path)

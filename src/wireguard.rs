@@ -385,6 +385,113 @@ pub fn prefixes_overlap(first: &NetworkPrefix, second: &NetworkPrefix) -> bool {
         && (first_net.contains(&second_net.addr()) || second_net.contains(&first_net.addr()))
 }
 
+/// Validates a patch's peer operation against the device observed immediately
+/// before applying it.
+///
+/// The Linux and Windows backends derive the same expectations from their
+/// pre-apply snapshot; a backend that talks to an external daemon must enforce
+/// them before sending the mutation instead of relying on the daemon to reject
+/// it.
+pub fn validate_patch_against_observed_device(
+    patch: &WireGuardDevicePatch,
+    observed: &ObservedWireGuardDevice,
+) -> Result<(), WireGuardValidationError> {
+    let Some(mutation) = &patch.peer else {
+        return Ok(());
+    };
+    match mutation {
+        PeerMutation::Add(peer) => {
+            if observed
+                .peers
+                .iter()
+                .any(|existing| existing.public_key == peer.public_key)
+            {
+                return Err(WireGuardValidationError::PeerAlreadyExists);
+            }
+            validate_peer_prefixes_against_other_peers(
+                observed,
+                &peer.public_key,
+                &peer.allowed_ips,
+            )
+        }
+        PeerMutation::Update(peer) => {
+            if !observed
+                .peers
+                .iter()
+                .any(|existing| existing.public_key == peer.public_key)
+            {
+                return Err(WireGuardValidationError::PeerNotFound);
+            }
+            if let FieldUpdate::Set(prefixes) = &peer.allowed_ips {
+                validate_peer_prefixes_against_other_peers(observed, &peer.public_key, prefixes)?;
+            }
+            Ok(())
+        }
+        PeerMutation::Remove { .. } => Ok(()),
+    }
+}
+
+fn validate_peer_prefixes_against_other_peers(
+    observed: &ObservedWireGuardDevice,
+    public_key: &PublicKey,
+    prefixes: &[NetworkPrefix],
+) -> Result<(), WireGuardValidationError> {
+    validate_allowed_ips(prefixes)?;
+    for existing in &observed.peers {
+        if &existing.public_key == public_key {
+            continue;
+        }
+        if prefixes.iter().any(|prefix| {
+            existing
+                .allowed_ips
+                .iter()
+                .any(|current| prefixes_overlap(prefix, current))
+        }) {
+            return Err(WireGuardValidationError::ConflictingAllowedIps);
+        }
+    }
+    Ok(())
+}
+
+/// Whether two observations describe the same device configuration.
+///
+/// Telemetry (latest handshake and byte counters) is excluded, and peers and
+/// their AllowedIPs are compared without regard to ordering because a UAPI
+/// dump does not promise either.
+pub fn same_observed_configuration(
+    left: &ObservedWireGuardDevice,
+    right: &ObservedWireGuardDevice,
+) -> bool {
+    if left.interface != right.interface
+        || left.public_key != right.public_key
+        || left.listen_port != right.listen_port
+        || left.peers.len() != right.peers.len()
+    {
+        return false;
+    }
+    left.peers.iter().all(|left_peer| {
+        right
+            .peers
+            .iter()
+            .find(|right_peer| right_peer.public_key == left_peer.public_key)
+            .is_some_and(|right_peer| observed_peer_configuration_matches(left_peer, right_peer))
+    })
+}
+
+fn observed_peer_configuration_matches(
+    left: &ObservedWireGuardPeer,
+    right: &ObservedWireGuardPeer,
+) -> bool {
+    left.persistent_keepalive_seconds == right.persistent_keepalive_seconds
+        && left.endpoint == right.endpoint
+        && left.preshared_key_configured == right.preshared_key_configured
+        && left.allowed_ips.len() == right.allowed_ips.len()
+        && left
+            .allowed_ips
+            .iter()
+            .all(|prefix| right.allowed_ips.contains(prefix))
+}
+
 /// Checks that an observed device fits the bounds the protocol frame is sized
 /// for, failing closed rather than emitting an unbounded observation.
 pub(crate) fn validate_observed_bounds(
@@ -508,5 +615,200 @@ mod tests {
         let encoded = serde_json::to_string(&patch).unwrap();
         let decoded: WireGuardDevicePatch = serde_json::from_str(&encoded).unwrap();
         assert!(!format!("{decoded:?}").contains(&secret));
+    }
+
+    fn other_key() -> PublicKey {
+        PublicKey::new("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into()).unwrap()
+    }
+
+    fn third_key() -> PublicKey {
+        PublicKey::new("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=".into()).unwrap()
+    }
+
+    fn observed_peer(
+        public_key: PublicKey,
+        allowed_ips: &[&str],
+        endpoint: Option<SocketAddr>,
+        persistent_keepalive_seconds: Option<u16>,
+    ) -> ObservedWireGuardPeer {
+        ObservedWireGuardPeer {
+            public_key,
+            allowed_ips: allowed_ips
+                .iter()
+                .map(|prefix| prefix.parse().unwrap())
+                .collect(),
+            persistent_keepalive_seconds,
+            endpoint,
+            latest_handshake: None,
+            rx_bytes: None,
+            tx_bytes: None,
+            preshared_key_configured: false,
+        }
+    }
+
+    fn observed_device(peers: Vec<ObservedWireGuardPeer>) -> ObservedWireGuardDevice {
+        ObservedWireGuardDevice {
+            interface: "wg0".parse().unwrap(),
+            public_key: Some(other_key()),
+            listen_port: Some(51820),
+            peers,
+        }
+    }
+
+    fn peer_update(
+        public_key: PublicKey,
+        allowed_ips: FieldUpdate<Vec<NetworkPrefix>>,
+    ) -> WireGuardDevicePatch {
+        WireGuardDevicePatch {
+            private_key: FieldUpdate::Keep,
+            listen_port: FieldUpdate::Keep,
+            peer: Some(PeerMutation::Update(WireGuardPeerPatch {
+                public_key,
+                preshared_key: FieldUpdate::Keep,
+                allowed_ips,
+                persistent_keepalive_seconds: FieldUpdate::Keep,
+                endpoint: FieldUpdate::Keep,
+            })),
+        }
+    }
+
+    #[test]
+    fn observed_patch_validation_enforces_peer_existence_and_overlap() {
+        let existing_one = key();
+        let existing_two = other_key();
+        let missing = third_key();
+        let device = observed_device(vec![
+            observed_peer(existing_one.clone(), &["10.0.0.0/24"], None, None),
+            observed_peer(existing_two.clone(), &["10.1.0.0/24"], None, None),
+        ]);
+
+        let add_existing = WireGuardDevicePatch {
+            private_key: FieldUpdate::Keep,
+            listen_port: FieldUpdate::Keep,
+            peer: Some(PeerMutation::Add(DesiredWireGuardPeer {
+                public_key: existing_one.clone(),
+                preshared_key: None,
+                allowed_ips: vec!["10.2.0.0/24".parse().unwrap()],
+                persistent_keepalive_seconds: None,
+                endpoint: None,
+            })),
+        };
+        assert_eq!(
+            validate_patch_against_observed_device(&add_existing, &device),
+            Err(WireGuardValidationError::PeerAlreadyExists)
+        );
+
+        let update_missing = peer_update(
+            missing.clone(),
+            FieldUpdate::Set(vec!["10.2.0.0/24".parse().unwrap()]),
+        );
+        assert_eq!(
+            validate_patch_against_observed_device(&update_missing, &device),
+            Err(WireGuardValidationError::PeerNotFound)
+        );
+
+        let conflicting_update = peer_update(
+            existing_two.clone(),
+            FieldUpdate::Set(vec!["10.0.0.10/32".parse().unwrap()]),
+        );
+        assert_eq!(
+            validate_patch_against_observed_device(&conflicting_update, &device),
+            Err(WireGuardValidationError::ConflictingAllowedIps)
+        );
+
+        let self_update = peer_update(
+            existing_one.clone(),
+            FieldUpdate::Set(vec!["10.0.0.10/32".parse().unwrap()]),
+        );
+        assert!(validate_patch_against_observed_device(&self_update, &device).is_ok());
+
+        let conflicting_add = WireGuardDevicePatch {
+            private_key: FieldUpdate::Keep,
+            listen_port: FieldUpdate::Keep,
+            peer: Some(PeerMutation::Add(DesiredWireGuardPeer {
+                public_key: missing.clone(),
+                preshared_key: None,
+                allowed_ips: vec!["10.1.0.200/32".parse().unwrap()],
+                persistent_keepalive_seconds: None,
+                endpoint: None,
+            })),
+        };
+        assert_eq!(
+            validate_patch_against_observed_device(&conflicting_add, &device),
+            Err(WireGuardValidationError::ConflictingAllowedIps)
+        );
+
+        let valid_add = WireGuardDevicePatch {
+            private_key: FieldUpdate::Keep,
+            listen_port: FieldUpdate::Keep,
+            peer: Some(PeerMutation::Add(DesiredWireGuardPeer {
+                public_key: missing,
+                preshared_key: None,
+                allowed_ips: vec!["10.2.0.0/24".parse().unwrap()],
+                persistent_keepalive_seconds: None,
+                endpoint: None,
+            })),
+        };
+        assert!(validate_patch_against_observed_device(&valid_add, &device).is_ok());
+        let remove_absent = WireGuardDevicePatch {
+            private_key: FieldUpdate::Keep,
+            listen_port: FieldUpdate::Keep,
+            peer: Some(PeerMutation::Remove {
+                public_key: third_key(),
+            }),
+        };
+        assert!(validate_patch_against_observed_device(&remove_absent, &device).is_ok());
+    }
+
+    #[test]
+    fn observed_configuration_comparison_ignores_telemetry_and_ordering() {
+        let first_key = key();
+        let second_key = other_key();
+        let endpoint_a: SocketAddr = "192.0.2.1:51820".parse().unwrap();
+        let endpoint_b: SocketAddr = "192.0.2.2:51820".parse().unwrap();
+
+        let first = observed_peer(
+            first_key.clone(),
+            &["10.0.0.2/32", "10.0.0.0/24"],
+            Some(endpoint_a),
+            Some(25),
+        );
+        let second = observed_peer(second_key.clone(), &["10.1.0.0/24"], Some(endpoint_b), None);
+        let mut left = observed_device(vec![first, second]);
+        left.peers[0].latest_handshake = Some(std::time::Duration::from_secs(10));
+        left.peers[0].rx_bytes = Some(100);
+
+        let mut reordered = observed_device(vec![
+            observed_peer(second_key.clone(), &["10.1.0.0/24"], Some(endpoint_b), None),
+            observed_peer(
+                first_key.clone(),
+                &["10.0.0.0/24", "10.0.0.2/32"],
+                Some(endpoint_a),
+                Some(25),
+            ),
+        ]);
+        reordered.peers[1].latest_handshake = Some(std::time::Duration::from_secs(99));
+        reordered.peers[1].tx_bytes = Some(999);
+        assert!(same_observed_configuration(&left, &reordered));
+
+        let mut changed = reordered.clone();
+        changed.peers[0].endpoint = None;
+        assert!(!same_observed_configuration(&left, &changed));
+
+        let mut changed = reordered.clone();
+        changed.peers[0].allowed_ips = vec!["10.2.0.0/24".parse().unwrap()];
+        assert!(!same_observed_configuration(&left, &changed));
+
+        let mut changed = reordered.clone();
+        changed.peers[0].preshared_key_configured = true;
+        assert!(!same_observed_configuration(&left, &changed));
+
+        let mut changed = reordered.clone();
+        changed.listen_port = Some(51821);
+        assert!(!same_observed_configuration(&left, &changed));
+
+        let mut changed = reordered;
+        changed.peers.pop();
+        assert!(!same_observed_configuration(&left, &changed));
     }
 }

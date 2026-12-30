@@ -599,7 +599,10 @@ pub fn validate_product(state: &DesiredState, product: &ProductState) -> Result<
 // ---------------------------------------------------------------------------
 
 pub(crate) fn read_product(connection: &Connection) -> Result<ProductState, StateError> {
-    read_product_at_schema(connection, schema::supported_version())
+    let schema_version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(StateError::database)?;
+    read_product_at_schema(connection, schema_version)
 }
 
 /// Reads product state from a known schema without migrating it. Schema v4
@@ -805,16 +808,25 @@ pub(super) fn write_product(
     transaction: &Transaction<'_>,
     product: &ProductState,
 ) -> Result<(), StateError> {
+    let schema_version: i64 = transaction
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(StateError::database)?;
+    // Migration 003 introduced the product tables. A genuine v1/v2 file has
+    // none of them, so there is nothing for a product write to replace.
+    if schema_version < 3 {
+        return Ok(());
+    }
     // Rewritten wholesale for the same reason `write_desired` rewrites the
     // snapshot: the stored state must not retain a row the product state no
     // longer contains.
-    for table in [
-        "client_dns_servers",
-        "client_product_settings",
-        "network_operational_state",
-    ] {
+    for table in ["client_dns_servers", "client_product_settings"] {
         transaction
             .execute(&format!("DELETE FROM {table}"), [])
+            .map_err(StateError::database)?;
+    }
+    if schema_version >= 5 {
+        transaction
+            .execute("DELETE FROM network_operational_state", [])
             .map_err(StateError::database)?;
     }
     transaction
@@ -836,36 +848,75 @@ pub(super) fn write_product(
             .map_err(StateError::database)?;
     }
 
-    for (interface_id, enabled) in &product.network_operational_enabled {
-        transaction
-            .execute(
-                "INSERT INTO network_operational_state (interface_id, operational_enabled)
-                 VALUES (?1, ?2)",
-                rusqlite::params![interface_id.to_string(), i64::from(*enabled)],
-            )
-            .map_err(StateError::database)?;
+    if schema_version >= 5 {
+        for (interface_id, enabled) in &product.network_operational_enabled {
+            transaction
+                .execute(
+                    "INSERT INTO network_operational_state (interface_id, operational_enabled)
+                     VALUES (?1, ?2)",
+                    rusqlite::params![interface_id.to_string(), i64::from(*enabled)],
+                )
+                .map_err(StateError::database)?;
+        }
     }
 
     for (client_id, record) in &product.clients {
         let client_id = client_id.to_string();
-        transaction
-            .execute(
-                "INSERT INTO client_product_settings
-                     (client_id, label, enabled, client_keepalive_seconds,
-                      created_at, updated_at, expires_at, mtu)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                rusqlite::params![
-                    client_id,
-                    record.settings.label.as_str(),
-                    i64::from(record.settings.enabled.is_enabled()),
-                    record.settings.client_keepalive_seconds.map(i64::from),
-                    record.settings.created_at,
-                    record.settings.updated_at,
-                    record.expires_at,
-                    record.mtu.map(i64::from),
-                ],
-            )
-            .map_err(StateError::database)?;
+        if schema_version >= 10 {
+            transaction
+                .execute(
+                    "INSERT INTO client_product_settings
+                         (client_id, label, enabled, client_keepalive_seconds,
+                          created_at, updated_at, expires_at, mtu)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    rusqlite::params![
+                        client_id,
+                        record.settings.label.as_str(),
+                        i64::from(record.settings.enabled.is_enabled()),
+                        record.settings.client_keepalive_seconds.map(i64::from),
+                        record.settings.created_at,
+                        record.settings.updated_at,
+                        record.expires_at,
+                        record.mtu.map(i64::from),
+                    ],
+                )
+                .map_err(StateError::database)?;
+        } else if schema_version >= 9 {
+            transaction
+                .execute(
+                    "INSERT INTO client_product_settings
+                         (client_id, label, enabled, client_keepalive_seconds,
+                          created_at, updated_at, expires_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![
+                        client_id,
+                        record.settings.label.as_str(),
+                        i64::from(record.settings.enabled.is_enabled()),
+                        record.settings.client_keepalive_seconds.map(i64::from),
+                        record.settings.created_at,
+                        record.settings.updated_at,
+                        record.expires_at,
+                    ],
+                )
+                .map_err(StateError::database)?;
+        } else {
+            transaction
+                .execute(
+                    "INSERT INTO client_product_settings
+                         (client_id, label, enabled, client_keepalive_seconds,
+                          created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![
+                        client_id,
+                        record.settings.label.as_str(),
+                        i64::from(record.settings.enabled.is_enabled()),
+                        record.settings.client_keepalive_seconds.map(i64::from),
+                        record.settings.created_at,
+                        record.settings.updated_at,
+                    ],
+                )
+                .map_err(StateError::database)?;
+        }
         for (position, dns) in record.dns_servers.iter().enumerate() {
             transaction
                 .execute(

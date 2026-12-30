@@ -50,17 +50,18 @@ use windows_sys::Win32::Security::Authorization::{
     SetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, GetTokenInformation, LookupAccountNameW, LookupPrivilegeValueW,
-    TokenIntegrityLevel, TokenUser, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
+    AdjustTokenPrivileges, GetSecurityDescriptorControl, GetTokenInformation, LookupAccountNameW,
+    LookupPrivilegeValueW, TokenIntegrityLevel, TokenUser, DACL_SECURITY_INFORMATION,
+    INHERIT_ONLY_ACE, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED,
     SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileAttributesW, LockFileEx, MoveFileExW, ReadFile, WriteFile, CREATE_NEW,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, INVALID_FILE_ATTRIBUTES,
-    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -840,10 +841,17 @@ pub fn is_private(path: &str) -> Result<bool, SysError> {
         if code != 0 {
             return Err(SysError::os("GetNamedSecurityInfoW", code));
         }
+        let mut control: windows_sys::Win32::Security::SECURITY_DESCRIPTOR_CONTROL = 0;
+        let mut revision = 0u32;
+        if GetSecurityDescriptorControl(sd, &mut control, &mut revision) == FALSE {
+            let error = SysError::last("GetSecurityDescriptorControl");
+            windows_sys::Win32::Foundation::LocalFree(sd.cast());
+            return Err(error);
+        }
         let owner_text = sid_string(owner);
-        let private = owner_text
-            .as_ref()
-            .is_ok_and(|text| text == &sid && dacl_is_private(dacl, text));
+        let private = owner_text.as_ref().is_ok_and(|text| {
+            text == &sid && dacl_is_protected(control) && dacl_is_private(dacl, text)
+        });
         windows_sys::Win32::Foundation::LocalFree(sd.cast());
         owner_text?;
         Ok(private)
@@ -851,7 +859,7 @@ pub fn is_private(path: &str) -> Result<bool, SysError> {
 }
 
 /// Whether every ACE is an allow ACE for the owner, LocalSystem, or
-/// Administrators, and the owner is granted access at least once.
+/// Administrators, and an effective owner ACE grants full control.
 unsafe fn dacl_is_private(dacl: *mut windows_sys::Win32::Security::ACL, owner_sid: &str) -> bool {
     use windows_sys::Win32::Security::{
         AclSizeInformation, GetAce, GetAclInformation, ACCESS_ALLOWED_ACE, ACL_SIZE_INFORMATION,
@@ -885,12 +893,22 @@ unsafe fn dacl_is_private(dacl: *mut windows_sys::Win32::Security::ACL, owner_si
             return false;
         };
         if sid == owner_sid {
-            owner_granted = true;
+            owner_granted |= owner_ace_grants_full_control(header.AceFlags, allowed.Mask);
         } else if sid != LOCAL_SYSTEM_SID && sid != ADMINISTRATORS_SID {
             return false;
         }
     }
     owner_granted
+}
+
+/// Whether the security descriptor's DACL is protected from inheritance.
+fn dacl_is_protected(control: windows_sys::Win32::Security::SECURITY_DESCRIPTOR_CONTROL) -> bool {
+    control & SE_DACL_PROTECTED != 0
+}
+
+/// Whether an ACE is effective on the object itself and grants full control.
+fn owner_ace_grants_full_control(ace_flags: u8, mask: u32) -> bool {
+    u32::from(ace_flags) & INHERIT_ONLY_ACE == 0 && (mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS
 }
 
 fn is_reparse(path: &str) -> Result<bool, SysError> {
@@ -3338,6 +3356,22 @@ mod tests {
             private_sddl(ADMINISTRATORS_SID),
             "D:P(A;;FA;;;S-1-5-32-544)(A;;FA;;;S-1-5-18)"
         );
+    }
+
+    #[test]
+    fn private_acl_requires_dacl_protection_and_effective_full_control() {
+        assert!(dacl_is_protected(SE_DACL_PROTECTED));
+        assert!(!dacl_is_protected(0));
+        assert!(owner_ace_grants_full_control(0, FILE_ALL_ACCESS));
+        assert!(owner_ace_grants_full_control(
+            u8::try_from(INHERIT_ONLY_ACE | 1).unwrap(),
+            FILE_ALL_ACCESS
+        ));
+        assert!(!owner_ace_grants_full_control(
+            u8::try_from(INHERIT_ONLY_ACE).unwrap(),
+            FILE_ALL_ACCESS
+        ));
+        assert!(!owner_ace_grants_full_control(0, FILE_ALL_ACCESS & !1));
     }
 
     #[test]

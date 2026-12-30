@@ -2,7 +2,7 @@ use super::{KeyError, PrivateKey, PublicKey};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::fmt;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub struct WireGuardKeyPair {
     pub private_key: PrivateKey,
@@ -45,11 +45,12 @@ pub fn generate_keypair() -> Result<WireGuardKeyPair, KeyError> {
 }
 
 pub fn derive_public_key(private_key: &PrivateKey) -> Result<PublicKey, KeyError> {
-    let mut private_bytes: [u8; 32] = STANDARD
-        .decode(private_key.expose_secret())
-        .map_err(|_| KeyError)?
-        .try_into()
-        .map_err(|_| KeyError)?;
+    let decoded = Zeroizing::new(
+        STANDARD
+            .decode(private_key.expose_secret())
+            .map_err(|_| KeyError)?,
+    );
+    let mut private_bytes: [u8; 32] = decoded.as_slice().try_into().map_err(|_| KeyError)?;
     let secret = StaticSecret::from(private_bytes);
     private_bytes.zeroize();
     let public = X25519PublicKey::from(&secret);

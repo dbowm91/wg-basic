@@ -92,19 +92,21 @@ impl PasswordPolicyError {
     }
 }
 
-/// Applies the length policy to raw input bytes.
+/// Checks the password policy against raw input bytes.
 ///
-/// Returns the password as a `String` only after the byte bounds are checked, so
-/// an over-long input is rejected on its byte length before any allocation
-/// proportional to it happens.
-pub fn check_password_policy(raw: &[u8]) -> Result<String, PasswordPolicyError> {
+/// Validates byte bounds before UTF-8 and returns no owned plaintext copy, so
+/// the caller's buffer remains the only copy of the password and an over-long
+/// input is rejected on its byte length.
+pub fn check_password_policy(raw: &[u8]) -> Result<(), PasswordPolicyError> {
     if raw.len() < MIN_PASSWORD_BYTES {
         return Err(PasswordPolicyError::TooShort);
     }
     if raw.len() > MAX_PASSWORD_BYTES {
         return Err(PasswordPolicyError::TooLong);
     }
-    String::from_utf8(raw.to_vec()).map_err(|_| PasswordPolicyError::NotUtf8)
+    std::str::from_utf8(raw)
+        .map(|_| ())
+        .map_err(|_| PasswordPolicyError::NotUtf8)
 }
 
 /// The configured Argon2id parameters.

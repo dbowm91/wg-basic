@@ -735,6 +735,8 @@ impl DarwinWireGuardBackend {
             report_helper_failure(interface, &error);
             classify_helper_error(error)
         })?;
+        crate::wireguard::validate_patch_against_observed_device(&patch, &before)
+            .inspect_err(|error| report_validation_failure(interface, error))?;
         let command = Zeroizing::new(render_uapi_patch(&patch).map_err(|error| {
             report_helper_failure(interface, &error);
             classify_helper_error(error)
@@ -772,7 +774,7 @@ impl DarwinWireGuardBackend {
         })?;
         Ok(WireGuardApplyReceipt {
             interface: interface.clone(),
-            disposition: if after == before {
+            disposition: if crate::wireguard::same_observed_configuration(&before, &after) {
                 ApplyDisposition::NoChange
             } else {
                 ApplyDisposition::Applied
@@ -1170,6 +1172,7 @@ fn render_peer_update(out: &mut String, peer: &WireGuardPeerPatch) -> Result<(),
             base64_key_to_hex(peer.public_key.expose())?
         ),
     );
+    out.push_str("update_only=true\n");
     match &peer.preshared_key {
         FieldUpdate::Keep => {}
         FieldUpdate::Clear => append_fmt(out, format_args!("preshared_key={}\n", "0".repeat(64))),
@@ -1387,6 +1390,7 @@ mod tests {
         };
         let rendered = render_uapi_patch(&patch).unwrap();
         assert!(rendered.starts_with("set=1\n"));
+        assert!(rendered.contains("update_only=true\n"));
         assert!(rendered.contains("replace_allowed_ips=true\n"));
         assert!(rendered.contains("allowed_ip=10.0.0.0/24\n"));
         assert!(!rendered.contains("endpoint="));

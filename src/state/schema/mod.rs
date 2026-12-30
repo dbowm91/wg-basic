@@ -726,12 +726,11 @@ mod tests {
     /// equivalent desired state with the installation identity, so a later step
     /// can compare it against the upgrade.
     ///
-    /// The rows are seeded with plain SQL rather than through `StateStore::mutate`,
-    /// and that is the point: `mutate` writes the product tables, which do
-    /// not exist in a version-1 file, so it cannot be the tool that fills one. A
-    /// genuine historical database was written by a binary that had never heard of
-    /// those tables, and seeding it that way is what makes "the upgrade preserved
-    /// the data" a claim about an older writer's rows rather than about this one.
+    /// The rows are seeded with plain SQL rather than through `StateStore::mutate`
+    /// because this fixture represents rows written by a binary from that era,
+    /// before the product tables existed. Seeding the historical snapshot directly
+    /// is what makes "the upgrade preserved the data" a claim about an older
+    /// writer's rows rather than about this one.
     fn commit_snapshot_at_v2(
         temp: &TempDir,
     ) -> (crate::domain::InstallationId, crate::domain::DesiredState) {

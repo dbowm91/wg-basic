@@ -262,6 +262,21 @@ impl DesiredNetworkPolicy {
                 {
                     return Err(FirewallError::InvalidPolicy);
                 }
+                // A routed LAN forwards within one address family. An approved
+                // destination whose family the source pool does not carry could
+                // never be delivered, so it is refused rather than accepted and
+                // then silently unreachable.
+                let source_has_v4 = self
+                    .source_prefixes
+                    .iter()
+                    .any(|source| source.network().addr().is_ipv4());
+                let source_has_v6 = self
+                    .source_prefixes
+                    .iter()
+                    .any(|source| source.network().addr().is_ipv6());
+                if (has_v4 && !source_has_v4) || (has_v6 && !source_has_v6) {
+                    return Err(FirewallError::InvalidPolicy);
+                }
             }
         }
         Ok(())
@@ -750,12 +765,41 @@ mod tests {
         );
 
         // A destination family the policy does not forward for is refused.
-        let mut invalid = policy;
+        let mut invalid = policy.clone();
         invalid.destination_prefixes = vec!["2001:db8:9::/64".parse().unwrap()];
         assert_eq!(
             invalid.validate(&interface),
             Err(FirewallError::InvalidPolicy)
         );
+
+        // A destination whose family the source pool does not carry is refused
+        // even when forwarding for that family is enabled.
+        let mut invalid = policy.clone();
+        invalid.ipv6_forwarding = Ipv6Forwarding::Required;
+        invalid.destination_prefixes = vec!["2001:db8:9::/64".parse().unwrap()];
+        assert_eq!(
+            invalid.validate(&interface),
+            Err(FirewallError::InvalidPolicy)
+        );
+
+        let mut invalid = policy.clone();
+        invalid.ipv6_forwarding = Ipv6Forwarding::Required;
+        invalid.source_prefixes = vec!["2001:db8:77::/64".parse().unwrap()];
+        assert_eq!(
+            invalid.validate(&interface),
+            Err(FirewallError::InvalidPolicy)
+        );
+
+        // Carrying both families makes both destination families reachable.
+        let mut valid = policy;
+        valid.ipv6_forwarding = Ipv6Forwarding::Required;
+        valid
+            .source_prefixes
+            .push("2001:db8:77::/64".parse().unwrap());
+        valid
+            .destination_prefixes
+            .push("2001:db8:9::/64".parse().unwrap());
+        assert!(valid.validate(&interface).is_ok());
     }
 
     #[test]

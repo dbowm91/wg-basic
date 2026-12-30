@@ -106,8 +106,15 @@ pub(super) fn verify_path(
         // Create the file with the restrictive mode up front. Letting SQLite
         // create it would briefly expose a world-readable file (and its WAL
         // sidecars inherit the database mode) before any check could run.
-        crate::state::privacy::create_secret_file(path)
-            .map_err(|_| StateError::DatabaseOpenFailed)?;
+        crate::state::privacy::create_secret_file(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                StateError::DatabaseAlreadyExists {
+                    path: path.display().to_string(),
+                }
+            } else {
+                StateError::DatabaseOpenFailed
+            }
+        })?;
     }
     Ok(())
 }
@@ -117,16 +124,18 @@ pub(super) fn verify_path(
 /// Every pragma is read back so a typo or an unsupported setting fails loudly
 /// instead of silently leaving the database weaker than intended.
 pub(super) fn configure(connection: &Connection) -> Result<(), StateError> {
+    // Install the wait bound before any PRAGMA writes so a concurrent opener
+    // migrating the same file waits rather than failing with SQLITE_BUSY.
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(StateError::database)?;
+
     connection
         .pragma_update(None, "foreign_keys", true)
         .and_then(|_| connection.pragma_update(None, "trusted_schema", false))
         .and_then(|_| connection.pragma_update(None, "journal_mode", "WAL"))
         .and_then(|_| connection.pragma_update(None, "synchronous", "FULL"))
         .and_then(|_| connection.pragma_update(None, "mmap_size", 0i64))
-        .map_err(StateError::database)?;
-
-    connection
-        .busy_timeout(std::time::Duration::from_secs(5))
         .map_err(StateError::database)?;
 
     // Read back the settings that change correctness or durability.
