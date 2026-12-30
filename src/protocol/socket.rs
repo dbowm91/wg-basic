@@ -415,6 +415,7 @@ mod tests {
             &path,
             RequestOperation::ApplyWireGuardDevice {
                 interface: "wg0".parse().unwrap(),
+                dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
                 patch,
             },
             55,

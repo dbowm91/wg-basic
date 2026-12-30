@@ -1832,6 +1832,7 @@ mod tests {
             crate::product::ProductMutationReceipt::degraded(
                 generation,
                 crate::product::DegradedCategory::ReconcileUnavailable,
+                false,
             ),
         ));
         assert_eq!(code, 202);

@@ -45,6 +45,10 @@ const MAX_OBSERVED_ADDRESSES: usize = 64;
 /// The maximum number of observed routes on one managed interface.
 const MAX_OBSERVED_ROUTES: usize = 256;
 
+/// The maximum number of supported routes on other interfaces observed for
+/// conflict detection.
+const MAX_OBSERVED_FOREIGN_ROUTES: usize = 65_536;
+
 /// How long the backend waits for a deleted helper's device to disappear.
 const DEVICE_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -381,7 +385,7 @@ impl DarwinNetworkBackend {
     ) -> Result<ObservedManagedInterface, ReconcileError> {
         let registry = self.registry()?;
         let Some(runtime) = registry.get(interface) else {
-            return Ok(absent(interface));
+            return observe_absent(interface);
         };
         let interfaces =
             wg_basic_darwin_sys::interfaces().map_err(|_| ReconcileError::BackendFailure)?;
@@ -389,10 +393,10 @@ impl DarwinNetworkBackend {
             .iter()
             .find(|candidate| candidate.name == runtime.utun_name);
         let Some(device) = device else {
-            return Ok(absent(interface));
+            return observe_absent(interface);
         };
         if !prove_ownership(&runtime, true).is_proven() {
-            return Ok(absent(interface));
+            return observe_absent(interface);
         }
         // The recorded receipt must belong to the requested owner tag. A
         // foreign receipt is reported as a foreign alias so the planner
@@ -402,7 +406,7 @@ impl DarwinNetworkBackend {
 
         let routes = wg_basic_darwin_sys::routes().map_err(|_| ReconcileError::BackendFailure)?;
         let (observed_routes, unsupported_route_count) =
-            classify_routes(&routes, device.index, &device.addresses);
+            classify_routes(&routes, Some(device.index), &device.addresses)?;
         // The duplicate check is against the *requested* owner tag: it is the
         // tag the planner is asking about, and another receipt claiming it
         // means two devices would carry the same durable proof.
@@ -415,7 +419,7 @@ impl DarwinNetworkBackend {
 
         let wireguard = Some(
             self.wireguard
-                .observe_device(interface)
+                .observe_device(interface, crate::domain::DataplaneProtocol::WireGuard)
                 .map_err(ReconcileError::WireGuard)?,
         );
 
@@ -449,7 +453,11 @@ impl DarwinNetworkBackend {
             }
             Mutation::ConfigureWireGuard(patch) => self
                 .wireguard
-                .apply_patch(interface, patch)
+                .apply_patch(
+                    interface,
+                    crate::domain::DataplaneProtocol::WireGuard,
+                    patch,
+                )
                 .map(|_| ())
                 .map_err(ReconcileError::WireGuard),
             Mutation::AddAddress(address) => {
@@ -731,7 +739,7 @@ fn monitor_loop(backend: DarwinNetworkBackend, stopping: Arc<AtomicBool>) {
 }
 
 /// The observation of an interface that does not exist.
-fn absent(interface: &InterfaceName) -> ObservedManagedInterface {
+fn absent(interface: &InterfaceName, routes: Vec<ObservedRoute>) -> ObservedManagedInterface {
     ObservedManagedInterface {
         interface: interface.clone(),
         ifindex: None,
@@ -739,12 +747,25 @@ fn absent(interface: &InterfaceName) -> ObservedManagedInterface {
         admin_up: None,
         link_mtu: None,
         addresses: Vec::new(),
-        routes: Vec::new(),
+        routes,
         unsupported_route_count: 0,
         interface_alias: None,
         duplicate_owner_tag: false,
         wireguard: None,
     }
+}
+
+/// Observes an absent interface while still collecting the host's supported
+/// routes.
+///
+/// Creating the interface will add the desired routes, and a same-destination
+/// route on another interface conflicts with that addition. No route can
+/// select an interface that does not exist, so no unsupported shape blocks a
+/// delete or a create.
+fn observe_absent(interface: &InterfaceName) -> Result<ObservedManagedInterface, ReconcileError> {
+    let routes = wg_basic_darwin_sys::routes().map_err(|_| ReconcileError::BackendFailure)?;
+    let (observed_routes, _) = classify_routes(&routes, None, &[])?;
+    Ok(absent(interface, observed_routes))
 }
 
 /// Splits the routing table into supported observed routes and unsupported
@@ -755,16 +776,41 @@ fn absent(interface: &InterfaceName) -> ObservedManagedInterface {
 /// planner as a conflict. Kernel-derived routes are skipped. Unsupported
 /// shapes are counted only when they use the managed interface so a delete
 /// refuses rather than silently orphaning a route the operator did not list;
-/// unsupported shapes on other interfaces are unrelated.
+/// unsupported shapes on other interfaces are unrelated. `None` means the
+/// managed interface is absent, so no route selects it.
+///
+/// Supported routes are bounded per scope: routes on the managed interface
+/// and routes on other interfaces have separate caps, and exceeding either is
+/// an explicit `ResourceLimitExceeded` rather than a silent truncation that
+/// could hide a foreign route.
 fn classify_routes(
     routes: &[wg_basic_darwin_sys::RouteInfo],
-    interface_index: u32,
+    interface_index: Option<u32>,
     addresses: &[ipnet::IpNet],
-) -> (Vec<ObservedRoute>, usize) {
-    let mut managed = Vec::new();
+) -> Result<(Vec<ObservedRoute>, usize), ReconcileError> {
+    classify_routes_with_limits(
+        routes,
+        interface_index,
+        addresses,
+        MAX_OBSERVED_ROUTES,
+        MAX_OBSERVED_FOREIGN_ROUTES,
+    )
+}
+
+fn classify_routes_with_limits(
+    routes: &[wg_basic_darwin_sys::RouteInfo],
+    interface_index: Option<u32>,
+    addresses: &[ipnet::IpNet],
+    managed_limit: usize,
+    foreign_limit: usize,
+) -> Result<(Vec<ObservedRoute>, usize), ReconcileError> {
+    let mut observed = Vec::new();
     let mut unsupported = 0usize;
+    let mut managed_route_count = 0usize;
+    let mut foreign_route_count = 0usize;
     for route in routes {
-        let on_managed_interface = route.interface_index == interface_index;
+        let on_managed_interface =
+            interface_index.is_some_and(|index| route.interface_index == index);
         if route.flags & RTF_LOCAL != 0
             || route.flags & RTF_BROADCAST != 0
             || route.flags & RTF_MULTICAST != 0
@@ -787,26 +833,31 @@ fn classify_routes(
             // The connected network the kernel derives from the address.
             continue;
         }
-        if managed.len() >= MAX_OBSERVED_ROUTES {
-            if on_managed_interface {
-                unsupported += 1;
+        if on_managed_interface {
+            managed_route_count = managed_route_count.saturating_add(1);
+            if managed_route_count > managed_limit {
+                return Err(ReconcileError::ResourceLimitExceeded);
             }
-            continue;
+        } else {
+            foreign_route_count = foreign_route_count.saturating_add(1);
+            if foreign_route_count > foreign_limit {
+                return Err(ReconcileError::ResourceLimitExceeded);
+            }
         }
-        managed.push(ObservedRoute {
+        observed.push(ObservedRoute {
             destination: crate::domain::NetworkPrefix::new(route.destination),
             gateway: route.gateway,
             output_interface: Some(route.interface_index),
         });
     }
-    managed.sort_by_key(|route| {
+    observed.sort_by_key(|route| {
         (
             route.destination.to_string(),
             route.output_interface,
             route.gateway,
         )
     });
-    (managed, unsupported)
+    Ok((observed, unsupported))
 }
 
 /// Reads the pinned helper identity from the installed launchd receipt.
@@ -939,12 +990,65 @@ mod tests {
         );
     }
 
+    fn route(
+        destination: &str,
+        gateway: Option<&str>,
+        interface_index: u32,
+        flags: u32,
+    ) -> wg_basic_darwin_sys::RouteInfo {
+        wg_basic_darwin_sys::RouteInfo {
+            destination: destination.parse().unwrap(),
+            gateway: gateway.map(|value| value.parse().unwrap()),
+            interface_index,
+            interface_name: format!("if{interface_index}"),
+            flags,
+        }
+    }
+
     #[test]
     fn an_interface_with_no_receipt_is_observed_as_absent() {
-        let observed = absent(&InterfaceName::new("wg-test").unwrap());
+        let observed = absent(&InterfaceName::new("wg-test").unwrap(), Vec::new());
         assert_eq!(observed.ifindex, None);
         assert_eq!(observed.interface_alias, None);
         assert_eq!(observed.link_kind, None);
+    }
+
+    #[test]
+    fn classify_routes_accepts_an_absent_interface_without_counting_unsupported_shapes() {
+        let routes = vec![
+            route("10.1.0.0/16", None, 20, 0),
+            route("10.9.0.0/24", None, 20, RTF_REJECT),
+        ];
+        let (observed, unsupported) = classify_routes(&routes, None, &[]).unwrap();
+        assert_eq!(unsupported, 0);
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].destination.to_string(), "10.1.0.0/16");
+    }
+
+    #[test]
+    fn route_caps_are_scoped_and_overflow_is_an_explicit_error() {
+        let managed = vec![route("10.0.0.0/24", None, 19, 0)];
+        let foreign = vec![
+            route("10.1.0.0/16", None, 20, 0),
+            route("10.2.0.0/16", None, 20, 0),
+        ];
+        let mut combined = managed.clone();
+        combined.extend(foreign.clone());
+        // Foreign routes do not consume the managed-interface allowance.
+        let (observed, unsupported) =
+            classify_routes_with_limits(&combined, Some(19), &[], 1, 2).unwrap();
+        assert_eq!(observed.len(), 3);
+        assert_eq!(unsupported, 0);
+        // Overflow in either scope is an explicit complete-observation error,
+        // never a silent truncation.
+        assert_eq!(
+            classify_routes_with_limits(&foreign, Some(19), &[], 10, 1),
+            Err(ReconcileError::ResourceLimitExceeded)
+        );
+        assert_eq!(
+            classify_routes_with_limits(&managed, Some(19), &[], 0, 10),
+            Err(ReconcileError::ResourceLimitExceeded)
+        );
     }
 
     #[test]
@@ -973,7 +1077,7 @@ mod tests {
             },
         ];
         let addresses = vec!["10.0.0.1/24".parse().unwrap()];
-        let (managed, unsupported) = classify_routes(&routes, 19, &addresses);
+        let (managed, unsupported) = classify_routes(&routes, Some(19), &addresses).unwrap();
         assert_eq!(unsupported, 0);
         assert_eq!(managed.len(), 1);
         assert_eq!(managed[0].destination.to_string(), "10.0.0.2/32");
@@ -1005,7 +1109,7 @@ mod tests {
             },
         ];
         let addresses = vec!["10.0.0.1/24".parse().unwrap()];
-        let (observed, unsupported) = classify_routes(&routes, 19, &addresses);
+        let (observed, unsupported) = classify_routes(&routes, Some(19), &addresses).unwrap();
         assert_eq!(unsupported, 0);
         assert_eq!(observed.len(), 2);
         assert!(observed.iter().any(|route| {
@@ -1025,7 +1129,7 @@ mod tests {
             interface_name: "utun7".to_owned(),
             flags: RTF_REJECT,
         }];
-        let (managed, unsupported) = classify_routes(&routes, 19, &[]);
+        let (managed, unsupported) = classify_routes(&routes, Some(19), &[]).unwrap();
         assert!(managed.is_empty());
         assert_eq!(unsupported, 1);
     }

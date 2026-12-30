@@ -1,9 +1,10 @@
 //! In-memory record of unobservable kernel writes already applied.
 //!
-//! The kernel does not return preshared-key bytes on observe and AmneziaWG has
-//! no UAPI profile readback, so steady-state planning cannot treat an unchanged
-//! desired key or profile as satisfied without metadata. This cache is
-//! process-local; after netd restarts one redundant set is acceptable.
+//! The kernel does not return preshared-key bytes on observe and the observed
+//! device shape does not carry AmneziaWG profile fields, so steady-state
+//! planning cannot treat an unchanged desired key or profile as satisfied
+//! without metadata. This cache is process-local; after netd restarts one
+//! redundant set is acceptable.
 
 use super::model::DesiredManagedInterface;
 use crate::domain::{AmneziaInterfaceProfile, InterfaceName, PresharedKey, PublicKey};

@@ -38,14 +38,21 @@ pub(crate) fn dispatch(
         RequestOperation::InspectCapabilities => Ok(ResponseBody::Capabilities(
             NetworkCapabilitySnapshot::observe(targets.runtime_directory),
         )),
-        RequestOperation::ObserveWireGuardDevice { interface } => targets
+        RequestOperation::ObserveWireGuardDevice {
+            interface,
+            dataplane_protocol,
+        } => targets
             .wireguard
-            .observe_device(&interface)
+            .observe_device(&interface, dataplane_protocol)
             .map(ResponseBody::WireGuardDevice)
             .map_err(map_wireguard_error),
-        RequestOperation::ApplyWireGuardDevice { interface, patch } => targets
+        RequestOperation::ApplyWireGuardDevice {
+            interface,
+            dataplane_protocol,
+            patch,
+        } => targets
             .wireguard
-            .apply_patch(&interface, patch)
+            .apply_patch(&interface, dataplane_protocol, patch)
             .map(ResponseBody::WireGuardApplied)
             .map_err(map_wireguard_error),
         RequestOperation::PlanManagedInterface { desired } => targets
@@ -146,8 +153,8 @@ fn map_firewall_error(error: FirewallError) -> ProtocolError {
         | FirewallError::RouteConflict
         | FirewallError::UnsupportedTopology
         // The administrator's PF configuration does not invoke the
-        // installation anchor in both rule classes, and the anchor's NAT
-        // rules are not the rendered policy. Both are host-state
+        // installation anchor in every required rule class, and the anchor's
+        // NAT rules are not the rendered policy. Both are host-state
         // preconditions that the operator has to change.
         | FirewallError::GatewayAttachmentMissing
         | FirewallError::NatDrift => ProtocolError::UnsupportedBackend,

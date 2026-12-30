@@ -3098,6 +3098,22 @@ mod nat {
         Ok(false)
     }
 
+    /// Whether any rule with this display name exists, regardless of its
+    /// direction, action, enabled state, protocol, or port.
+    ///
+    /// Teardown and replacement remove by name, so a drifted or disabled
+    /// product-named rule must still count as present; `filter_installed`
+    /// remains the exact convergence check.
+    pub fn filter_present(name: &str) -> Result<bool, SysError> {
+        let connection = connect()?;
+        let query =
+            format!("SELECT InstanceID FROM MSFT_NetFirewallRule WHERE DisplayName = '{name}'");
+        let rules: Vec<FilterRuleRow> = connection
+            .raw_query(&query)
+            .map_err(|error| explain("MSFT_NetFirewallRule query", error))?;
+        Ok(!rules.is_empty())
+    }
+
     /// Escapes a value inside a WQL double-quoted string literal.
     fn wql_string(value: &str) -> String {
         value.replace('\\', "\\\\").replace('"', "\\\"")

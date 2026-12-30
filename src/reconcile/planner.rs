@@ -321,7 +321,9 @@ fn plan_routes(
             .collect::<Vec<_>>();
         let managed_destination = same_destination
             .iter()
-            .filter(|current| current.output_interface == observed.ifindex)
+            .filter(|current| {
+                observed.ifindex.is_some() && current.output_interface == observed.ifindex
+            })
             .collect::<Vec<_>>();
         let induced_by_desired_address = route.gateway.is_none()
             && desired.addresses.iter().any(|address| {
@@ -344,15 +346,30 @@ fn plan_routes(
                 .any(|current| current.gateway == route.gateway),
         };
         match route.presence {
-            ResourcePresence::Present if exact => {}
-            ResourcePresence::Present if !same_destination.is_empty() => {
-                return Err(ReconcileError::Conflict);
+            ResourcePresence::Present => {
+                // A same-destination route anywhere else is a conflict even
+                // when the managed route itself already exists. Only the
+                // route that satisfies this declaration (same interface and
+                // gateway, or the address-derived connected route) is exempt.
+                let competing = same_destination.iter().any(|current| {
+                    !(observed.ifindex.is_some()
+                        && current.output_interface == observed.ifindex
+                        && current.gateway == route.gateway)
+                });
+                if exact {
+                    if competing {
+                        return Err(ReconcileError::Conflict);
+                    }
+                } else if !same_destination.is_empty() {
+                    return Err(ReconcileError::Conflict);
+                } else {
+                    mutations.push(Mutation::AddRoute(ObservedRoute {
+                        destination: route.destination.clone(),
+                        gateway: route.gateway,
+                        output_interface: observed.ifindex,
+                    }));
+                }
             }
-            ResourcePresence::Present => mutations.push(Mutation::AddRoute(ObservedRoute {
-                destination: route.destination.clone(),
-                gateway: route.gateway,
-                output_interface: observed.ifindex,
-            })),
             ResourcePresence::Absent if exact => {
                 mutations.push(Mutation::RemoveRoute(ObservedRoute {
                     destination: route.destination.clone(),
@@ -789,6 +806,65 @@ mod tests {
             plan_managed_interface(&desired(), &state),
             Err(ReconcileError::Conflict)
         );
+    }
+
+    #[test]
+    fn a_route_conflict_is_not_bypassed_by_an_existing_managed_route() {
+        let state = ObservedManagedInterface {
+            routes: vec![
+                ObservedRoute {
+                    destination: "10.1.0.0/16".parse().unwrap(),
+                    gateway: None,
+                    output_interface: Some(7),
+                },
+                ObservedRoute {
+                    destination: "10.1.0.0/16".parse().unwrap(),
+                    gateway: None,
+                    output_interface: Some(99),
+                },
+            ],
+            ..observed()
+        };
+        assert_eq!(
+            plan_managed_interface(&desired(), &state),
+            Err(ReconcileError::Conflict)
+        );
+    }
+
+    #[test]
+    fn a_foreign_route_conflicts_when_the_managed_interface_is_absent() {
+        let state = ObservedManagedInterface {
+            ifindex: None,
+            link_kind: None,
+            admin_up: None,
+            interface_alias: None,
+            routes: vec![ObservedRoute {
+                destination: "10.1.0.0/16".parse().unwrap(),
+                gateway: None,
+                output_interface: Some(99),
+            }],
+            ..observed()
+        };
+        assert_eq!(
+            plan_managed_interface(&desired(), &state),
+            Err(ReconcileError::Conflict)
+        );
+    }
+
+    #[test]
+    fn an_exact_managed_route_without_competitors_converges() {
+        let state = ObservedManagedInterface {
+            admin_up: Some(true),
+            addresses: vec!["10.0.0.1/24".parse().unwrap()],
+            routes: vec![ObservedRoute {
+                destination: "10.1.0.0/16".parse().unwrap(),
+                gateway: None,
+                output_interface: Some(7),
+            }],
+            ..observed()
+        };
+        let plan = plan_execution(&desired(), &state, None).unwrap();
+        assert!(plan.mutations.is_empty());
     }
 
     #[test]

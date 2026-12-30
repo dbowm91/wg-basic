@@ -451,6 +451,7 @@ impl Topology {
             netd.socket(),
             RequestOperation::ObserveWireGuardDevice {
                 interface: interface.parse().unwrap(),
+                dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
             },
             9100,
         ) {

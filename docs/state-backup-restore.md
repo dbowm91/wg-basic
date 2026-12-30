@@ -40,8 +40,10 @@ in the backup. Online backup can run while `serve` is active.
 The destination must be new. Its parent must be an existing real directory
 owned by the calling user and must not be group- or world-writable. The
 destination cannot be a symlink. Staging and final files use mode `0600`. On
-failure, the command removes only its own staging file. Replace the example
-`/secure/wg-basic` path with a directory that meets these requirements.
+failure, the command removes only its own staging file; if the final directory
+sync fails after promotion, the destination is removed before the failure is
+reported, and an incomplete rollback is reported as its own error. Replace the
+example `/secure/wg-basic` path with a directory that meets these requirements.
 
 ```sh
 wg-basic state backup /secure/wg-basic/before-maintenance.db \
@@ -68,7 +70,8 @@ candidate is a regular file owned by the caller, checks SQLite integrity and
 foreign keys, rejects a schema newer than the binary supports, copies the
 candidate to a private staging database, applies migrations to that copy, and
 validates the full typed desired state. It then syncs the staged file and
-retains the previous database as `<state>.pre-restore` before promotion.
+retains the previous database and its `-wal`/`-shm` sidecars as
+`<state>.pre-restore` before promotion.
 
 If validation or promotion fails, the current database remains in place and
 the candidate is not modified. Do not start an older binary against a database
@@ -117,12 +120,15 @@ recorded as converged, and a fresh no-op `netd` plan proving that owned
 networking is gone. Stop `serve` before purge and keep `netd` available for the
 plan. To perform the purge, repeat the command without `--dry-run`.
 
-Purge also removes crash-left updater staging files
-(`.wg-basic-update-<uuid>.db` and
+Purge removes the retained `<state>.pre-restore` database and its
+`-wal`/`-shm` sidecars, plus any crash-left preserved recovery copy
+(`.state.db.pre-restore.prior.<uuid>` and its sidecars), migration snapshot
+partials, and updater staging files (`.wg-basic-update-<uuid>.db` and
 `.wg-basic-restore-<transaction-uuid>-<uuid>.db`), which the updater itself
-removes on every failure path. Service and maintenance lock files may remain
-after purge. Keeping them avoids locking a different inode if the state path is
-later recreated.
+removes on every failure path. Every existing path is checked for regular-file
+ownership and private permissions before removal. Service and maintenance lock
+files may remain after purge. Keeping them avoids locking a different inode if
+the state path is later recreated.
 
 ## Durability limits
 

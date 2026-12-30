@@ -26,7 +26,7 @@ impl ReconcileBackend for WindowsNetworkBackend {
     ) -> Result<ObservedManagedInterface, ReconcileError> {
         let guid = adapter_guid(owner_tag.installation_id(), owner_tag.interface_id());
         match nt::probe(interface, guid) {
-            Ok(nt::Presence::Absent) => return absent(interface),
+            Ok(nt::Presence::Absent) => return observe_absent(interface),
             // A same-name adapter with a foreign GUID or receipt is left in
             // place; the name contention is a typed conflict, not absence.
             Ok(nt::Presence::Foreign) => return Err(ReconcileError::Conflict),
@@ -44,24 +44,7 @@ impl ReconcileBackend for WindowsNetworkBackend {
             .into_iter()
             .filter_map(|address| IpNet::new(address.addr, address.prefix_len).ok())
             .collect();
-        let routes = wg_basic_win32_sys::routes()
-            .map_err(|_| ReconcileError::BackendFailure)?
-            .into_iter()
-            .filter(|route| route.prefix_len != 0)
-            .filter_map(|route| {
-                let output_interface = if route.luid == luid {
-                    index
-                } else {
-                    wg_basic_win32_sys::interface_index(route.luid).ok()?
-                };
-                let destination = IpNet::new(route.destination, route.prefix_len).ok()?;
-                Some(ObservedRoute {
-                    destination: NetworkPrefix::new(destination),
-                    gateway: route.gateway,
-                    output_interface: Some(output_interface),
-                })
-            })
-            .collect();
+        let routes = observe_routes(Some((luid, index)))?;
         let wireguard =
             Some(nt::observe_device(interface).map_err(|_| ReconcileError::BackendFailure)?);
         let admin_up = nt::is_up(interface).ok();
@@ -89,7 +72,11 @@ impl ReconcileBackend for WindowsNetworkBackend {
             Mutation::DeleteLink => nt::delete_adapter(interface).map_err(map_wg),
             Mutation::SetLinkUp(up) => nt::set_up(interface, up).map_err(map_wg),
             Mutation::ConfigureWireGuard(patch) => crate::wireguard::WireGuardBackend::default()
-                .apply_patch(interface, patch)
+                .apply_patch(
+                    interface,
+                    crate::domain::DataplaneProtocol::WireGuard,
+                    patch,
+                )
                 .map(|_| ())
                 .map_err(ReconcileError::WireGuard),
             Mutation::AddAddress(address) => {
@@ -148,20 +135,54 @@ fn apply_route(
     result.map_err(|_| ReconcileError::BackendFailure)
 }
 
-fn absent(interface: &InterfaceName) -> Result<ObservedManagedInterface, ReconcileError> {
-    Ok(ObservedManagedInterface {
+fn observe_absent(interface: &InterfaceName) -> Result<ObservedManagedInterface, ReconcileError> {
+    // Creating the adapter will add the desired routes, so a host route with
+    // the same destination must still be visible to the planner.
+    let routes = observe_routes(None)?;
+    Ok(absent(interface, routes))
+}
+
+fn absent(interface: &InterfaceName, routes: Vec<ObservedRoute>) -> ObservedManagedInterface {
+    ObservedManagedInterface {
         interface: interface.clone(),
         ifindex: None,
         link_kind: None,
         admin_up: None,
         link_mtu: None,
         addresses: Vec::new(),
-        routes: Vec::new(),
+        routes,
         unsupported_route_count: 0,
         interface_alias: None,
         duplicate_owner_tag: false,
         wireguard: None,
-    })
+    }
+}
+
+/// Observes supported host routes for conflict detection.
+///
+/// `managed` names the owned adapter's LUID and interface index so its routes
+/// are attributed to the managed interface without another lookup. Every
+/// other route keeps its own interface index when it can be resolved; an
+/// unresolvable output interface is still observed with `None` so a
+/// same-destination route cannot disappear from conflict detection.
+fn observe_routes(managed: Option<(u64, u32)>) -> Result<Vec<ObservedRoute>, ReconcileError> {
+    let routes = wg_basic_win32_sys::routes().map_err(|_| ReconcileError::BackendFailure)?;
+    let mut observed = Vec::new();
+    for route in routes.into_iter().filter(|route| route.prefix_len != 0) {
+        let output_interface = match managed {
+            Some((luid, index)) if route.luid == luid => Some(index),
+            _ => wg_basic_win32_sys::interface_index(route.luid).ok(),
+        };
+        let Some(destination) = IpNet::new(route.destination, route.prefix_len).ok() else {
+            continue;
+        };
+        observed.push(ObservedRoute {
+            destination: NetworkPrefix::new(destination),
+            gateway: route.gateway,
+            output_interface,
+        });
+    }
+    Ok(observed)
 }
 
 fn map_wg(error: crate::wireguard::WireGuardValidationError) -> ReconcileError {

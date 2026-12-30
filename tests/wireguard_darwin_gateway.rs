@@ -1663,10 +1663,16 @@ fn run_gateway_leg(evidence: &mut Evidence, context: &mut Option<FilterContext>)
     // The anchor's file has to exist before the parent is loaded: with the
     // `load anchor` line present and the file absent, the host's whole
     // packet-filter configuration fails to load and the kernel keeps the
-    // previous ruleset. An empty file is enough, and it is created here,
-    // before the first attachment, because every attachment below reloads the
-    // host's own configuration.
-    root_command(evidence, "touch", &[&anchor_path]);
+    // previous ruleset. A marker-only file is enough: it is a valid empty
+    // rules file, and it carries the product's ownership marker, so the
+    // fail-closed ownership check recognizes it as the product's own state
+    // rather than a foreign file.
+    let marker = firewall::anchor_file_marker(installation);
+    root_command(
+        evidence,
+        "sh",
+        &["-c", &format!("printf '%s\n' '{marker}' > '{anchor_path}'")],
+    );
     attach_anchor(evidence, &anchor, &anchor_path, &[RuleClass::Filter]);
     let verdict = diagnose(evidence, false);
     log_verdict(evidence, &verdict);
@@ -1689,6 +1695,35 @@ fn run_gateway_leg(evidence: &mut Evidence, context: &mut Option<FilterContext>)
     // The administrator enables the host's packet filter, so the attachment
     // is effective.
     enable_the_filter(evidence);
+
+    // The fail-closed ownership refusal: a markerless anchor file belongs to
+    // somebody else, so even with the full attachment and PF enabled the
+    // gateway must refuse to overwrite it and must name the ownership
+    // conflict.
+    root_command(
+        evidence,
+        "sh",
+        &["-c", &format!("printf '' > '{anchor_path}'")],
+    );
+    let verdict = diagnose(evidence, false);
+    log_verdict(evidence, &verdict);
+    assert!(
+        verdict.summary.contains("belong to somebody else"),
+        "a markerless anchor file must be reported as an ownership conflict: {}",
+        verdict.summary
+    );
+    assert_eq!(
+        verdict.disposition, "fail",
+        "a markerless anchor file must be a failure, not a pass: {}",
+        verdict.disposition
+    );
+    // The administrator restores the product's marker-only file before the
+    // product installs its rules.
+    root_command(
+        evidence,
+        "sh",
+        &["-c", &format!("printf '%s\n' '{marker}' > '{anchor_path}'")],
+    );
 
     // The product's own action is measured from both sides: the host's filter
     // and forwarding state before the reconcile and after it. A difference

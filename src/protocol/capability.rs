@@ -117,10 +117,13 @@ impl NetworkCapabilitySnapshot {
 
 #[cfg(target_os = "linux")]
 fn linux_amneziawg_kernel_state() -> CapabilityState {
-    if fs::metadata("/sys/module/amneziawg").is_ok() {
-        CapabilityState::Available
-    } else {
-        CapabilityState::Unavailable
+    match crate::wireguard::amneziawg_family_available() {
+        Ok(true) => CapabilityState::Available,
+        Ok(false) => CapabilityState::Unavailable,
+        Err(crate::wireguard::WireGuardValidationError::PermissionDenied) => {
+            CapabilityState::Unknown
+        }
+        Err(_) => CapabilityState::Unknown,
     }
 }
 

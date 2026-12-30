@@ -342,7 +342,9 @@ pub struct GatewayChangeInput {
     pub desired_filter_installed: bool,
     pub recorded_filter: Option<String>,
     pub recorded_filter_port: Option<u16>,
-    pub recorded_filter_installed: bool,
+    /// Any rule with the recorded name exists, even if disabled or drifted.
+    /// Removal is by name, so presence rather than exact convergence decides it.
+    pub recorded_filter_present: bool,
     pub forwarding: ForwardingAction,
     pub receipt_matches: bool,
 }
@@ -404,10 +406,10 @@ pub fn plan_gateway_changes(input: &GatewayChangeInput) -> Result<GatewayChangeS
     }
     match (&input.desired_filter, input.desired_port) {
         (Some(desired), Some(_port)) => {
-            match (&input.recorded_filter, input.recorded_filter_installed) {
-                (Some(recorded), installed) if recorded != desired => {
+            match (&input.recorded_filter, input.recorded_filter_present) {
+                (Some(recorded), present) if recorded != desired => {
                     changes.install_filter = !input.desired_filter_installed;
-                    if installed {
+                    if present {
                         changes.remove_filters.push(recorded.clone());
                     }
                 }
@@ -957,7 +959,7 @@ mod tests {
             desired_filter_installed: true,
             recorded_filter: Some("wg-basic-1-udp-51820".into()),
             recorded_filter_port: Some(51820),
-            recorded_filter_installed: true,
+            recorded_filter_present: true,
             forwarding: ForwardingAction::None,
             receipt_matches: true,
         }
@@ -977,7 +979,7 @@ mod tests {
             desired_filter_installed: false,
             recorded_filter: None,
             recorded_filter_port: None,
-            recorded_filter_installed: false,
+            recorded_filter_present: false,
             forwarding: ForwardingAction::Enable,
             receipt_matches: false,
             ..converged_gateway_input()
@@ -1027,7 +1029,7 @@ mod tests {
             desired_filter_installed: false,
             recorded_filter: Some("wg-basic-1-udp-51820".into()),
             recorded_filter_port: Some(51820),
-            recorded_filter_installed: true,
+            recorded_filter_present: true,
             receipt_matches: false,
             ..converged_gateway_input()
         };
@@ -1051,6 +1053,37 @@ mod tests {
             vec!["wg-basic-1-udp-51820".to_owned()]
         );
         assert!(changes.write_receipt);
+    }
+
+    #[test]
+    fn a_present_drifted_recorded_filter_is_removed_by_name() {
+        let drifted = GatewayChangeInput {
+            desired_filter: Some("wg-basic-1-udp-51821".into()),
+            desired_port: Some(51821),
+            desired_filter_installed: true,
+            recorded_filter: Some("wg-basic-1-udp-51820".into()),
+            recorded_filter_port: Some(51820),
+            recorded_filter_present: true,
+            receipt_matches: false,
+            ..converged_gateway_input()
+        };
+        let changes = plan_gateway_changes(&drifted).unwrap();
+        assert!(!changes.install_filter);
+        assert_eq!(
+            changes.remove_filters,
+            vec!["wg-basic-1-udp-51820".to_owned()],
+            "a disabled or drifted rule is still present and must be removed by name"
+        );
+
+        let absent = GatewayChangeInput {
+            recorded_filter_present: false,
+            ..drifted
+        };
+        let changes = plan_gateway_changes(&absent).unwrap();
+        assert!(
+            changes.remove_filters.is_empty(),
+            "an absent recorded filter must not be deleted by name"
+        );
     }
 
     #[test]

@@ -1450,7 +1450,10 @@ fn append_network_plan_checks(
         }
         match wg_basic::protocol::request(
             socket,
-            RequestOperation::ObserveWireGuardDevice { interface },
+            RequestOperation::ObserveWireGuardDevice {
+                interface,
+                dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
+            },
             request_base + 1,
         ) {
             Ok(ResponseBody::WireGuardDevice(device)) => {
@@ -1621,7 +1624,31 @@ fn append_gateway_check(
     let anchor = anchor_name(plan.installation_id);
     let path = anchor_file_path(&anchor);
     let attachment = operator_attachment(&anchor, &path.to_string_lossy());
-    let lines = attachment.lines().join("; ");
+    let requires_nat = plan.firewall_plan.gateway_requires_nat;
+    let lines = if requires_nat {
+        attachment.lines().join("; ")
+    } else {
+        [
+            attachment.filter_anchor.as_str(),
+            attachment.load_anchor.as_str(),
+        ]
+        .join("; ")
+    };
+    let rule_classes = if requires_nat {
+        "both rule classes"
+    } else {
+        "the filter rule class"
+    };
+    let attachment_evidence = if requires_nat {
+        "both the filter table's parent and the NAT table's parent"
+    } else {
+        "the filter table's parent"
+    };
+    let remediation_instruction = if requires_nat {
+        "add the nat-anchor line in the translation section of /etc/pf.conf and the anchor and load anchor lines at the end"
+    } else {
+        "add the anchor and load anchor lines at the end of /etc/pf.conf"
+    };
     let pending_install = plan
         .firewall_plan
         .actions
@@ -1631,15 +1658,17 @@ fn append_gateway_check(
             D::Pass,
             "the gateway prerequisites are in place and the managed anchor is ready to install"
                 .to_owned(),
-            "host forwarding is enabled, the administrator's parent invokes the installation anchor in both rule classes, and the anchor is absent or product-owned"
-                .to_owned(),
+            format!(
+                "host forwarding is enabled, the administrator's parent invokes the installation anchor in {rule_classes}, and the anchor is absent or product-owned"
+            ),
             "none".to_owned(),
         ),
         GatewayVerdict::Ready => (
             D::Pass,
             "the gateway prerequisites are in place".to_owned(),
-            "host forwarding is enabled, the administrator's parent invokes the installation anchor in both rule classes, and the anchor's rules match the rendered policy"
-                .to_owned(),
+            format!(
+                "host forwarding is enabled, the administrator's parent invokes the installation anchor in {rule_classes}, and the anchor's rules match the rendered policy"
+            ),
             "none".to_owned(),
         ),
         GatewayVerdict::ForwardingDisabled => (
@@ -1652,13 +1681,14 @@ fn append_gateway_check(
         ),
         GatewayVerdict::AttachmentMissing => (
             D::Fail,
-            "the administrator's PF configuration does not invoke the installation anchor in both rule classes"
-                .to_owned(),
             format!(
-                "the installation anchor was not observed as invoked by both the filter table's parent and the NAT table's parent; the lines are: {lines}"
+                "the administrator's PF configuration does not invoke the installation anchor in {rule_classes}"
             ),
             format!(
-                "create {} first, then add the nat-anchor line in the translation section of /etc/pf.conf and the anchor and load anchor lines at the end, then run pfctl -f /etc/pf.conf",
+                "the installation anchor was not observed as invoked by {attachment_evidence}; the lines are: {lines}"
+            ),
+            format!(
+                "create {} first, then {remediation_instruction}, then run pfctl -f /etc/pf.conf",
                 path.display()
             ),
         ),
@@ -2935,14 +2965,22 @@ fn print_purge_report(
 }
 
 /// Portable: purge path enumeration uses Unix metadata on both OSes.
-fn purge_paths(state: &std::path::Path, schema_version: i64) -> Result<Vec<PathBuf>, String> {
-    let mut paths = vec![state.to_path_buf()];
+fn push_sidecar_paths(paths: &mut Vec<PathBuf>, base: &std::path::Path) {
     for suffix in ["-wal", "-shm"] {
-        let mut name = state.as_os_str().to_os_string();
+        let mut name = base.as_os_str().to_os_string();
         name.push(suffix);
         paths.push(PathBuf::from(name));
     }
-    paths.push(wg_basic::state::retained_previous_path(state));
+}
+
+fn purge_paths(state: &std::path::Path, schema_version: i64) -> Result<Vec<PathBuf>, String> {
+    let mut paths = vec![state.to_path_buf()];
+    push_sidecar_paths(&mut paths, state);
+    let retained = wg_basic::state::retained_previous_path(state);
+    paths.push(retained.clone());
+    // The retained previous database may carry SQLite sidecars of its own;
+    // they hold committed transactions and secrets just like the main file.
+    push_sidecar_paths(&mut paths, &retained);
     for source_schema in 1..schema_version {
         paths.push(wg_basic::state::recovery_snapshot_path(
             state,
@@ -2978,9 +3016,11 @@ fn purge_paths(state: &std::path::Path, schema_version: i64) -> Result<Vec<PathB
 ///
 /// Recognized structured forms: the legacy PID/UUID backup and restore names,
 /// the pre-migration snapshot partial (`state.db.pre-migration-v<N>.partial.<uuid>`),
-/// and the updater's staged state copies (`.wg-basic-update-<uuid>.db` and
-/// `.wg-basic-restore-<uuid>-<uuid>.db`). Unstructured lookalikes stay
-/// unrecognized so purge refuses them rather than deleting an operator file.
+/// the preserved recovery copy (`.state.db.pre-restore.prior.<uuid>` and its
+/// `-wal`/`-shm` sidecars), and the updater's staged state copies
+/// (`.wg-basic-update-<uuid>.db` and `.wg-basic-restore-<uuid>-<uuid>.db`).
+/// Unstructured lookalikes stay unrecognized so purge refuses them rather than
+/// deleting an operator file.
 fn is_staging_artifact_name(state_file_name: &str, entry_name: &str) -> bool {
     let legacy = [
         format!(".{state_file_name}.backup."),
@@ -2995,8 +3035,27 @@ fn is_staging_artifact_name(state_file_name: &str, entry_name: &str) -> bool {
     });
     legacy
         || is_pre_migration_partial_name(state_file_name, entry_name)
+        || is_preserved_prior_name(state_file_name, entry_name)
         || is_update_staging_name(entry_name)
         || is_restore_staging_name(entry_name)
+}
+
+/// Whether a directory entry is a crash-left preserved recovery copy.
+///
+/// `preserve_retained_previous` moves `<state>.pre-restore` and its sidecars
+/// aside as `.state.db.pre-restore.prior.<uuid>` (plus `-wal`/`-shm`)
+/// before replacing it. A crash between those renames can leave any subset of
+/// those names behind.
+fn is_preserved_prior_name(state_file_name: &str, entry_name: &str) -> bool {
+    let prefix = format!(".{state_file_name}.pre-restore.prior.");
+    let Some(rest) = entry_name.strip_prefix(&prefix) else {
+        return false;
+    };
+    let uuid = rest
+        .strip_suffix("-wal")
+        .or_else(|| rest.strip_suffix("-shm"))
+        .unwrap_or(rest);
+    uuid::Uuid::parse_str(uuid).is_ok()
 }
 
 fn is_pre_migration_partial_name(state_file_name: &str, entry_name: &str) -> bool {
@@ -3294,6 +3353,9 @@ mod tests {
         }
         for accepted in [
             format!("state.db.pre-migration-v1.partial.{uuid}"),
+            format!(".state.db.pre-restore.prior.{uuid}"),
+            format!(".state.db.pre-restore.prior.{uuid}-wal"),
+            format!(".state.db.pre-restore.prior.{uuid}-shm"),
             format!(".wg-basic-update-{uuid}.db"),
             format!(".wg-basic-restore-{uuid}-{second_uuid}.db"),
         ] {
@@ -3312,6 +3374,9 @@ mod tests {
             "state.db.pre-migration-v.partial.uuid".to_owned(),
             "state.db.pre-migration-v1.partial.not-a-uuid".to_owned(),
             format!("state.db.pre-migration-vx.partial.{uuid}"),
+            ".state.db.pre-restore.prior.".to_owned(),
+            format!(".state.db.pre-restore.prior.{uuid}-extra"),
+            ".state.db.pre-restore.prior.not-a-uuid".to_owned(),
             ".wg-basic-update-not-a-uuid.db".to_owned(),
             format!(".wg-basic-update-{uuid}"),
             format!(".wg-basic-restore-{uuid}.db"),
@@ -3322,6 +3387,44 @@ mod tests {
                 "{rejected}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_paths_include_retained_sidecars_and_preserved_prior_artifacts() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("wg-basic-purge-paths-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = root.join("state.db");
+        let retained = wg_basic::state::retained_previous_path(&state);
+        let prior = root.join(format!(
+            ".state.db.pre-restore.prior.{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut expected = Vec::new();
+        for base in [&state, &retained, &prior] {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut name = base.as_os_str().to_os_string();
+                name.push(suffix);
+                let path = PathBuf::from(name);
+                std::fs::write(&path, b"secret state").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                expected.push(path);
+            }
+        }
+
+        let paths = purge_paths(&state, 1).unwrap();
+        for path in &expected {
+            assert!(
+                paths.contains(path),
+                "purge must include {}: {paths:?}",
+                path.display()
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "linux")]

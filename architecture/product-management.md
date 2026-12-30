@@ -127,13 +127,19 @@ rules and states that the product will not write them.
 
 A client `expires_at` is Unix seconds on the management worker's clock, or
 null for never. A value at or before that clock is rejected and nothing is
-written. The worker disables a due client through the existing disable path,
-keeps the row, addresses, and keys, and audits `client_expire`. It sleeps at
-most until the next stored deadline and does not sleep when none is stored.
-The clock is the authority. A step during that sleep is noticed when the
-sleep ends. NTP is not detected. Enabling a client whose stored deadline is
-still past is rejected unless the same request sets a future deadline or
-clears it.
+written. The worker disables every due client through the existing disable
+path, keeps the row, addresses, and keys, and audits `client_expire` per
+client. Each due disable advances the generation; the worker reconciles the
+latest committed generation once inside the bounded background budget,
+publishes the refreshed read snapshot, and schedules a background retry only
+when the enforcement outcome is retryable. The expiry timer sleeps until the
+next upcoming stored deadline, including a disabled client's future deadline,
+and uses a one-second retry wake while an enabled client is overdue; a
+disabled client whose deadline already passed needs no wake, so no timer is
+kept when no stored deadline can still cause work. The clock is the authority.
+A step during that sleep is noticed when the sleep ends. NTP is not detected.
+Enabling a client whose stored deadline is still past is rejected unless the
+same request sets a future deadline or clears it.
 
 Create accepts `preshared_key` only as `"generate"`. Update accepts `"generate"`
 or `"clear"`; omitting the field leaves the stored key. Any other JSON,

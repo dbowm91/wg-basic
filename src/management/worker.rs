@@ -46,7 +46,10 @@ use super::{
     auth::{AdminStatus, AuthError, AuthService, IssuedSession},
     error::ManagementError,
     health::{BackendProbe, ManagementHealth},
-    runtime::{degraded_category, ManagementRuntime, NetworkPrerequisites},
+    runtime::{
+        degraded_receipt, disposition_is_retryable, error_is_retryable, ManagementRuntime,
+        NetworkPrerequisites,
+    },
 };
 use crate::{
     domain::{DesiredGeneration, PrincipalId},
@@ -92,8 +95,16 @@ const WORKER_STOP_POLL: Duration = Duration::from_millis(50);
 /// oneshot reply itself after a bounded post-commit reconciliation.
 const MUTATION_REPLY_MARGIN: Duration = Duration::from_secs(1);
 
-/// How long a background retry may spend on one reconcile attempt.
-const BACKGROUND_RECONCILE_BUDGET: Duration = Duration::from_secs(1);
+/// How long one background reconcile attempt may run.
+///
+/// Deliberately independent of the HTTP reply deadline: a committed mutation
+/// has already been acknowledged, and a legitimate apply is bounded by netd's
+/// ten-second frame deadline, nft's five-second invocation bound, pfctl's
+/// ten-second invocation bound (which a gateway apply may invoke more than
+/// once), and the helper waits of five seconds plus five seconds. Thirty
+/// seconds covers those bounds without letting a stalled backend wedge the
+/// worker forever.
+const BACKGROUND_RECONCILE_BUDGET: Duration = Duration::from_secs(30);
 
 /// Delay between background attempts to converge a committed generation whose
 /// inline reconciliation exhausted its reply budget.
@@ -1171,7 +1182,7 @@ fn run(
     // apply already omits their peers. A state failure here is fatal for the
     // same reason a session purge failure is: the store cannot be trusted.
     // A reconcile that does not converge is not fatal.
-    if let Err(error) = expire_due(&runtime) {
+    if let Err(error) = expire_due_commits(&runtime) {
         let _ = startup.send(StartupOutcome::Fatal(error));
         return;
     }
@@ -1277,7 +1288,7 @@ fn client_telemetry(
     for interface in interfaces {
         devices.push(
             runtime
-                .observe_wireguard_device(interface.name)
+                .observe_wireguard_device(interface.name, interface.dataplane_protocol)
                 .map_err(|_| ProductFailure::StateUnavailable)?,
         );
     }
@@ -1420,22 +1431,23 @@ fn reconcile_receipt(
 ) -> ProductMutationReceipt {
     match runtime.reconcile_after_commit_within(pending.generation, reconcile_budget) {
         Ok(receipt) => receipt,
-        Err(error) => {
-            ProductMutationReceipt::degraded(pending.generation, degraded_category(&error))
-        }
+        Err(error) => degraded_receipt(pending.generation, &error),
     }
 }
 
 /// Schedules the worker loop's next background convergence attempt when a
-/// committed mutation could not be enforced inside its reply budget.
+/// committed mutation has a retryable enforcement outcome.
+///
+/// A converged receipt and a fail-fast refusal both clear any pending retry:
+/// the latest attempt already decided that another apply cannot help.
 fn note_mutation_retry(
     reconcile_retry_at: &mut Option<std::time::Instant>,
     receipt: &ProductMutationReceipt,
 ) {
-    *reconcile_retry_at = if receipt.is_enforced() {
-        None
-    } else {
+    *reconcile_retry_at = if receipt.is_retryable() {
         Some(std::time::Instant::now() + RECONCILE_RETRY_INTERVAL)
+    } else {
+        None
     };
 }
 
@@ -1450,12 +1462,16 @@ fn product_failure(error: ProductCommandError) -> ProductFailure {
 /// The loop is exhaustive over [`WorkerCommand`] on purpose: adding a command
 /// without deciding how it is served is a compile error, so the bounded queue
 /// can never grow a path that quietly does something else.
-/// Disables due clients and reconciles each generation.
+/// Disables every due client and returns the latest committed generation.
 ///
-/// The clock is the worker's wall clock. A step that happens while this
-/// thread is asleep is noticed when that sleep ends, because the sleep is a
-/// monotonic wait for a duration computed up front. There is no poll.
-fn expire_due(runtime: &ManagementRuntime) -> Result<bool, ManagementError> {
+/// Each expired client is its own generation commit; the caller reconciles
+/// only the latest one, because applying it includes every earlier due client.
+/// The clock is the worker's wall clock. A step that happens while this thread
+/// is asleep is noticed when that sleep ends, because the sleep is a monotonic
+/// wait for a duration computed up front. There is no poll.
+fn expire_due_commits(
+    runtime: &ManagementRuntime,
+) -> Result<Option<DesiredGeneration>, ManagementError> {
     let service = ProductService::new(runtime.store());
     let expired = service
         .expire_due_clients(crate::state::now_seconds())
@@ -1465,19 +1481,16 @@ fn expire_due(runtime: &ManagementRuntime) -> Result<bool, ManagementError> {
                 "client expiry could not be committed",
             )),
         })?;
-    let changed = !expired.is_empty();
-    for (_, receipt) in expired {
-        let _ = runtime.reconcile_after_commit(receipt.generation);
-    }
-    Ok(changed)
+    Ok(expired.last().map(|(_, receipt)| receipt.generation))
 }
 
 /// How long to sleep until the next expiry check.
 ///
-/// Any enabled client with a deadline keeps a wake scheduled, including one
-/// that is already due: a failed expiry commit is retried after this bounded
-/// interval instead of waiting for an unrelated command. A future deadline
-/// waits until that second.
+/// An enabled client that is already due keeps a bounded retry wake scheduled,
+/// so a failed expiry commit or enforcement is retried instead of waiting for
+/// an unrelated command. Any upcoming stored deadline — enabled or disabled —
+/// waits until that second; a disabled client whose deadline already passed
+/// needs no wake at all, which keeps the timer from polling forever.
 const EXPIRY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 fn expiry_wait(runtime: &ManagementRuntime) -> Option<Duration> {
@@ -1487,8 +1500,14 @@ fn expiry_wait(runtime: &ManagementRuntime) -> Option<Duration> {
         .state
         .clients
         .values()
-        .filter(|record| record.settings.enabled.is_enabled())
-        .filter_map(|record| record.expires_at)
+        .filter_map(|record| {
+            let deadline = record.expires_at?;
+            if deadline <= now && !record.settings.enabled.is_enabled() {
+                None
+            } else {
+                Some(deadline)
+            }
+        })
         .min()?;
     if soonest <= now {
         Some(EXPIRY_RETRY_INTERVAL)
@@ -1504,7 +1523,7 @@ fn serve(
     read_snapshot: &Mutex<Option<ReadSnapshot>>,
     mutation_reconcile_budget: Duration,
 ) {
-    let background_reconcile_budget = mutation_reconcile_budget.min(BACKGROUND_RECONCILE_BUDGET);
+    let background_reconcile_budget = BACKGROUND_RECONCILE_BUDGET;
     let mut reconcile_retry_at: Option<std::time::Instant> = None;
     // One current-thread timer. It exists so a stored deadline can wake this
     // thread. It does not accept commands and it does not run a fixed loop.
@@ -1523,27 +1542,34 @@ fn serve(
             if stopping.load(Ordering::Acquire) {
                 break;
             }
-            // A committed mutation whose inline reconcile exhausted its reply
-            // budget is retried here, never by delaying the reply that already
-            // told the caller the commit was durable.
-            if reconcile_retry_at.is_some_and(|at| std::time::Instant::now() >= at) {
-                let converged = match runtime.reconcile_current_within(background_reconcile_budget)
+            // Due clients are disabled first so the reconcile below also covers
+            // expiry. After startup an expiry failure must not take the
+            // listener down: the next wake tries the same clients again.
+            let expired_generation = expire_due_commits(&runtime).ok().flatten();
+            if let Some(generation) = expired_generation {
+                let pending = ProductMutationReceipt::pending(generation);
+                let receipt = reconcile_receipt(&runtime, pending, background_reconcile_budget);
+                publish_read_snapshot(&runtime, read_snapshot);
+                note_mutation_retry(&mut reconcile_retry_at, &receipt);
+            } else if reconcile_retry_at.is_some_and(|at| std::time::Instant::now() >= at) {
+                // A committed mutation whose inline reconcile exhausted its
+                // reply budget is retried here, never by delaying the reply
+                // that already told the caller the commit was durable. Applies
+                // run on this one worker loop, so background retries never
+                // overlap each other or an expiry reconcile.
+                let retryable = match runtime.reconcile_current_within(background_reconcile_budget)
                 {
-                    Ok(None) => true,
-                    Ok(Some(outcome)) => outcome.converged,
-                    Err(_) => false,
+                    Ok(None) => false,
+                    Ok(Some(outcome)) if outcome.converged => false,
+                    Ok(Some(outcome)) => disposition_is_retryable(outcome.disposition),
+                    Err(error) => error_is_retryable(&error),
                 };
                 publish_read_snapshot(&runtime, read_snapshot);
-                reconcile_retry_at = if converged {
-                    None
-                } else {
+                reconcile_retry_at = if retryable {
                     Some(std::time::Instant::now() + RECONCILE_RETRY_INTERVAL)
+                } else {
+                    None
                 };
-            }
-            // After startup, an expiry failure must not take the listener down.
-            // The next wake tries the same clients again.
-            if matches!(expire_due(&runtime), Ok(true)) {
-                publish_read_snapshot(&runtime, read_snapshot);
             }
             let retry_wait = reconcile_retry_at
                 .map(|at| at.saturating_duration_since(std::time::Instant::now()));
@@ -2293,6 +2319,7 @@ mod tests {
             &ProductMutationReceipt::degraded(
                 generation,
                 crate::product::DegradedCategory::BackendTimeout,
+                true,
             ),
         );
         assert!(retry.is_some());
@@ -2300,6 +2327,18 @@ mod tests {
         assert!(retry.is_none());
         note_mutation_retry(&mut retry, &ProductMutationReceipt::pending(generation));
         assert!(retry.is_some());
+        note_mutation_retry(
+            &mut retry,
+            &ProductMutationReceipt::degraded(
+                generation,
+                crate::product::DegradedCategory::BackendRefused,
+                false,
+            ),
+        );
+        assert!(
+            retry.is_none(),
+            "a fail-fast non-retryable outcome must clear the background retry"
+        );
     }
 
     #[test]
@@ -2348,9 +2387,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_overdue_expiry_keeps_a_bounded_retry_scheduled() {
-        let temp = TempDir::new();
+    fn runtime_with_expiring_client(
+        temp: &TempDir,
+        enabled: crate::product::ClientEnabled,
+        expires_at: i64,
+    ) -> ManagementRuntime {
         let now = crate::state::now_seconds();
         let mut state = minimal_managed_state();
         let peer_id = crate::domain::PeerId::new();
@@ -2390,7 +2431,8 @@ mod tests {
                     crate::product::ClientLabel::new("expiring").unwrap(),
                     now - 100,
                 );
-                record.expires_at = Some(now - 10);
+                record.settings.enabled = enabled;
+                record.expires_at = Some(expires_at);
                 product.clients.insert(client_id, record);
                 Ok((
                     state,
@@ -2402,8 +2444,17 @@ mod tests {
             })
             .unwrap();
         drop(store);
+        ManagementRuntime::open(&temp.db(), absent_socket(temp)).unwrap()
+    }
 
-        let runtime = ManagementRuntime::open(&temp.db(), absent_socket(&temp)).unwrap();
+    #[test]
+    fn an_overdue_expiry_keeps_a_bounded_retry_scheduled() {
+        let temp = TempDir::new();
+        let runtime = runtime_with_expiring_client(
+            &temp,
+            crate::product::ClientEnabled::Enabled,
+            crate::state::now_seconds() - 10,
+        );
         assert_eq!(
             expiry_wait(&runtime),
             Some(EXPIRY_RETRY_INTERVAL),
@@ -2416,6 +2467,31 @@ mod tests {
             expiry_wait(&empty_runtime),
             None,
             "no stored deadline means no wake timer"
+        );
+    }
+
+    #[test]
+    fn a_disabled_expiry_is_observed_without_a_busy_wake_loop() {
+        let now = crate::state::now_seconds();
+        let past = TempDir::new();
+        let disabled_past =
+            runtime_with_expiring_client(&past, crate::product::ClientEnabled::Disabled, now - 10);
+        assert_eq!(
+            expiry_wait(&disabled_past),
+            None,
+            "a disabled client past its deadline must not keep a one-second wake loop alive"
+        );
+
+        let future = TempDir::new();
+        let disabled_future = runtime_with_expiring_client(
+            &future,
+            crate::product::ClientEnabled::Disabled,
+            now + 120,
+        );
+        let wait = expiry_wait(&disabled_future).expect("a future stored deadline keeps a wake");
+        assert!(
+            wait > Duration::from_secs(60) && wait <= Duration::from_secs(120),
+            "unexpected wait: {wait:?}"
         );
     }
 

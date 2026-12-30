@@ -1,6 +1,6 @@
 use crate::domain::{InterfaceName, NetworkPrefix, PresharedKey, PrivateKey, PublicKey};
 #[cfg(target_os = "linux")]
-pub(crate) mod amnezia_uapi;
+pub(crate) mod amnezia;
 #[cfg(target_os = "linux")]
 pub(crate) mod backend;
 #[cfg(target_os = "macos")]
@@ -10,6 +10,8 @@ pub mod darwin_backend;
 #[cfg(target_os = "windows")]
 pub(crate) mod windows;
 
+#[cfg(target_os = "linux")]
+pub(crate) use backend::amneziawg_family_available;
 #[cfg(target_os = "linux")]
 pub use backend::WireGuardBackend;
 
@@ -70,7 +72,11 @@ impl WireGuardBackend {
     pub fn observe_device(
         &self,
         interface: &InterfaceName,
+        protocol: crate::domain::DataplaneProtocol,
     ) -> Result<ObservedWireGuardDevice, WireGuardValidationError> {
+        if protocol != crate::domain::DataplaneProtocol::WireGuard {
+            return Err(WireGuardValidationError::UnsupportedBackend);
+        }
         self.inner.observe_device(interface)
     }
 
@@ -78,8 +84,12 @@ impl WireGuardBackend {
     pub fn apply_patch(
         &self,
         interface: &InterfaceName,
+        protocol: crate::domain::DataplaneProtocol,
         patch: WireGuardDevicePatch,
     ) -> Result<WireGuardApplyReceipt, WireGuardValidationError> {
+        if protocol != crate::domain::DataplaneProtocol::WireGuard {
+            return Err(WireGuardValidationError::UnsupportedBackend);
+        }
         self.inner.apply_patch(interface, patch)
     }
 }
@@ -102,15 +112,23 @@ impl WireGuardBackend {
     pub fn observe_device(
         &self,
         interface: &InterfaceName,
+        protocol: crate::domain::DataplaneProtocol,
     ) -> Result<ObservedWireGuardDevice, WireGuardValidationError> {
+        if protocol != crate::domain::DataplaneProtocol::WireGuard {
+            return Err(WireGuardValidationError::UnsupportedBackend);
+        }
         windows::observe_device(interface)
     }
 
     pub fn apply_patch(
         &self,
         interface: &InterfaceName,
+        protocol: crate::domain::DataplaneProtocol,
         patch: WireGuardDevicePatch,
     ) -> Result<WireGuardApplyReceipt, WireGuardValidationError> {
+        if protocol != crate::domain::DataplaneProtocol::WireGuard {
+            return Err(WireGuardValidationError::UnsupportedBackend);
+        }
         windows::apply_patch(interface, patch)
     }
 }
@@ -125,6 +143,7 @@ impl WireGuardBackend {
     pub fn observe_device(
         &self,
         _interface: &InterfaceName,
+        _protocol: crate::domain::DataplaneProtocol,
     ) -> Result<ObservedWireGuardDevice, WireGuardValidationError> {
         Err(WireGuardValidationError::UnsupportedBackend)
     }
@@ -132,6 +151,7 @@ impl WireGuardBackend {
     pub fn apply_patch(
         &self,
         _interface: &InterfaceName,
+        _protocol: crate::domain::DataplaneProtocol,
         patch: WireGuardDevicePatch,
     ) -> Result<WireGuardApplyReceipt, WireGuardValidationError> {
         validate_device_patch(&patch)?;

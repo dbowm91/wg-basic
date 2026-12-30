@@ -258,13 +258,15 @@ it claims no packet evidence.
 - **Nothing else.** The product writes neither `/etc/pf.conf` nor any foreign
   anchor, and it never loads the root ruleset.
 
-The administrator's parent invokes the anchor in **both** rule classes: the
-filter table's parent and the NAT table's parent, each by its own rule. A
-filter-only parent does not satisfy a masquerading policy, and the
-verification described under *Darwin PF attachment verification (C007)* above
-says so exactly. The parent's `load anchor` line populates **both** of the
-anchor's rulesets, so the administrator's own reload of `/etc/pf.conf`
-restores both classes without the product re-loading them.
+The administrator's parent invokes the anchor in **every rule class the policy
+requires**: both the filter table's parent and the NAT table's parent for a
+masquerading gateway, and the filter table's parent alone for a forward-only
+gateway. Each is attached by its own rule. A filter-only parent does not
+satisfy a masquerading policy, and the verification described under *Darwin PF
+attachment verification (C007)* above says so exactly. The parent's `load
+anchor` line populates **both** of the anchor's rulesets, so the
+administrator's own reload of `/etc/pf.conf` restores both classes without the
+product re-loading them.
 
 ### The install and the removal
 
@@ -346,10 +348,10 @@ overwritten even if the plan was stale.
 A product-owned file is replaceable stale state. The gateway is already
 converged only when the file bytes and both loaded rule classes match the
 rendered policy; a plan then reports no action and apply returns `NoChange`
-without writing. Loaded rules with no file, or a markerless file, are a
-conflict rather than drift: the product cannot prove it owns them. A fresh
-anchor with an empty or matching loaded ruleset and no file is ready to
-install.
+without writing. A markerless existing file is a conflict rather than drift:
+the product cannot prove it owns it. With no anchor file, an anchor holding
+empty or already-matching loaded rules is ready to install; loaded rules that
+do not match the rendered policy are a conflict.
 
 Teardown releases only what the marker proves is the product's. An owned,
 marker-only file whose anchor holds no rules is already released and reports

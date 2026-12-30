@@ -63,6 +63,9 @@ struct GatewayObserved {
     existing_nats: Vec<ObservedNat>,
     nat_decision: Option<NatDecision>,
     desired_filter: Option<(String, u16)>,
+    /// Whether any rule with the recorded display name exists, even disabled
+    /// or drifted, so removal and rollback follow real presence.
+    recorded_filter_present: bool,
     live_forwarding: bool,
     forwarding: windows::ForwardingPlan,
     changes: windows::GatewayChangeSet,
@@ -117,6 +120,7 @@ impl FirewallService {
             required_filter_rules: Vec::new(),
             routed_lan: None,
             gateway: None,
+            gateway_requires_nat: false,
             observed_ipv4_forwarding: Some(live_ipv4),
             observed_ipv6_forwarding: observed_ipv6,
         })
@@ -206,11 +210,10 @@ impl FirewallService {
                 .map_err(|_| FirewallError::BackendFailure)?,
             None => false,
         };
-        let recorded_filter_installed = match (recorded_filter.as_deref(), recorded_filter_port) {
-            (Some(name), Some(port)) => wg_basic_win32_sys::filter_installed(name, port)
+        let recorded_filter_present = match recorded_filter.as_deref() {
+            Some(name) => wg_basic_win32_sys::filter_present(name)
                 .map_err(|_| FirewallError::BackendFailure)?,
-            (Some(_), None) => true,
-            _ => false,
+            None => false,
         };
         let desired_receipt = desired_filter.as_ref().map(|(name, port)| GatewayReceipt {
             nat_name: masquerade.then(|| owned_nat.clone()),
@@ -236,7 +239,7 @@ impl FirewallService {
             desired_filter_installed,
             recorded_filter,
             recorded_filter_port,
-            recorded_filter_installed,
+            recorded_filter_present,
             forwarding: windows::forwarding_action(live_forwarding, forwarding.set_to),
             receipt_matches,
         };
@@ -250,6 +253,7 @@ impl FirewallService {
             existing_nats,
             nat_decision,
             desired_filter,
+            recorded_filter_present,
             live_forwarding,
             forwarding,
             changes,
@@ -322,13 +326,17 @@ impl FirewallService {
                 wg_basic_win32_sys::install_filter(new_filter, *new_port)
                     .map_err(|_| FirewallError::BackendFailure)?;
                 changes.installed_filter = Some(new_filter.clone());
-                if let Some(old) = observed
-                    .prior_receipt
-                    .as_ref()
-                    .and_then(|receipt| receipt.filter_name.clone())
-                {
-                    let old_port = prior_filter_port(observed.prior_receipt.as_ref(), &old);
-                    changes.removed_filter = Some((old, old_port));
+                // Only restore a prior receipt filter that actually existed:
+                // rollback must not create an old filter out of nothing.
+                if observed.recorded_filter_present {
+                    if let Some(old) = observed
+                        .prior_receipt
+                        .as_ref()
+                        .and_then(|receipt| receipt.filter_name.clone())
+                    {
+                        let old_port = prior_filter_port(observed.prior_receipt.as_ref(), &old);
+                        changes.removed_filter = Some((old, old_port));
+                    }
                 }
             }
             for old in &observed.changes.remove_filters {
@@ -407,13 +415,10 @@ impl FirewallService {
         receipt: &GatewayReceipt,
     ) -> Result<windows::GatewayTeardownPlan, FirewallError> {
         let recorded_filter_present = match receipt.filter_name.as_deref() {
-            Some(name) => match prior_filter_port(Some(receipt), name) {
-                Some(port) => wg_basic_win32_sys::filter_installed(name, port)
-                    .map_err(|_| FirewallError::BackendFailure)?,
-                // A legacy receipt with an unparseable name cannot prove the
-                // rule absent; delete_filter is idempotent.
-                None => true,
-            },
+            // Name-only presence catches disabled or drifted rules too;
+            // delete_filter is idempotent when the rule is already absent.
+            Some(name) => wg_basic_win32_sys::filter_present(name)
+                .map_err(|_| FirewallError::BackendFailure)?,
             None => false,
         };
         let recorded_nat_present = match receipt.nat_name.as_deref() {

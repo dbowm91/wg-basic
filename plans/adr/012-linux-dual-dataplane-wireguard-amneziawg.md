@@ -10,9 +10,9 @@ Operators may need standard WireGuard clients and AmneziaWG clients on the same 
 
 1. Model `DataplaneProtocol` on each managed interface and each client (`wireguard` | `amneziawg`). Assignment is explicit at client creation; exports never cross protocols.
 2. Use **separate managed interfaces**: distinct name, listen port, tunnel pool, and kernel link kind. Do not place obfuscated and vanilla peers on one interface or UDP port.
-3. Linux AmneziaWG control: create `amneziawg` links via RTNETLINK (`InfoKind::Other("amneziawg")`); configure crypto peers via the existing Generic Netlink WireGuard client; apply bounded obfuscation parameters via typed kernel UAPI on `/run/amneziawg/<iface>.sock` (no subprocess).
+3. Linux AmneziaWG control: create `amneziawg` links via RTNETLINK (`InfoKind::Other("amneziawg")`); configure crypto peers and bounded obfuscation parameters through the kernel generic-netlink family `amneziawg` version 3 with a typed in-process client (device attributes JC/JMIN/JMAX and S1–S4 as native-endian `u16`, H1–H4 as native-endian `u64`; no subprocess and no userspace UAPI socket). Stock WireGuard keeps family `wireguard` version 1.
 4. Default install remains a single standard WireGuard interface. AmneziaWG is opt-in via a second setup path when the kernel module is available.
-5. Installation network policy may list multiple tunnel ingress interfaces for gateway forward/NAT rules; when the list is empty, behavior is unchanged from today (single `wireguard_interface` + `source_prefixes`).
+5. Installation network policy may list multiple tunnel ingress interfaces (`tunnel_ingress`) for HostOnly and Gateway forward/NAT rules; each entry binds source prefixes to one managed interface's tunnel pool and every active source prefix must be covered. `RoutedLan` policies do not accept `tunnel_ingress`. When the list is empty, legacy single-interface behavior is preserved: only `wireguard_interface` and `source_prefixes` are used, and every source prefix must belong to the anchor interface's tunnel pool.
 6. macOS and Windows server builds do not implement AmneziaWG in this ADR.
 
 ## Consequences

@@ -701,11 +701,15 @@ impl<'a> ProductService<'a> {
                 }
 
                 policy.source_prefixes.push(tunnel_prefix.clone());
-                // Tunnel ingress drives gateway forward/NAT rules only; a
-                // host-only policy must carry none, and a family whose
-                // forwarding is disabled must not be named as an ingress
-                // source.
-                if policy.mode == NetworkPolicyMode::Gateway {
+                // Tunnel ingress binds per-interface forward (and, for a
+                // gateway, NAT) rules to each managed tunnel. Both host-only
+                // and gateway policies need the binding once a second tunnel
+                // joins; a family whose forwarding is disabled must not be
+                // named as an ingress source.
+                if matches!(
+                    policy.mode,
+                    NetworkPolicyMode::HostOnly | NetworkPolicyMode::Gateway
+                ) {
                     let wg_sources: Vec<_> = wg_interface
                         .tunnel_prefixes
                         .iter()

@@ -124,6 +124,7 @@ impl FirewallService {
                 required_filter_rules: Vec::new(),
                 routed_lan: None,
                 gateway: None,
+                gateway_requires_nat: false,
                 observed_ipv4_forwarding,
                 observed_ipv6_forwarding,
             });
@@ -139,6 +140,7 @@ impl FirewallService {
                     required_filter_rules: Vec::new(),
                     routed_lan: None,
                     gateway: None,
+                    gateway_requires_nat: false,
                     observed_ipv4_forwarding,
                     observed_ipv6_forwarding,
                 })
@@ -148,7 +150,8 @@ impl FirewallService {
             // refuses when the administrator has not attached the parent.
             NetworkPolicyMode::Gateway => {
                 let device = self.tunnel_device(wireguard_interface);
-                let state = self.observe_gateway_state(installation_id, policy, device.as_deref());
+                let state =
+                    self.observe_gateway_state(installation_id, policy, device.as_deref())?;
                 let actions = if state.install_needed {
                     vec![FirewallActionKind::InstallManagedPfAnchor]
                 } else {
@@ -161,6 +164,7 @@ impl FirewallService {
                     required_filter_rules: Vec::new(),
                     routed_lan: None,
                     gateway: Some(state.verdict),
+                    gateway_requires_nat: policy.nat == NatMode::Masquerade,
                     observed_ipv4_forwarding,
                     observed_ipv6_forwarding,
                 })
@@ -180,6 +184,7 @@ impl FirewallService {
                         .unwrap_or_default(),
                     routed_lan: Some(verdict),
                     gateway: None,
+                    gateway_requires_nat: false,
                     observed_ipv4_forwarding,
                     observed_ipv6_forwarding,
                 })
@@ -233,11 +238,9 @@ impl FirewallService {
                 }
                 NetworkPolicyMode::Gateway => {
                     let device = self.tunnel_device(wireguard_interface);
-                    // A PF-operator interface name is refused before observation
-                    // and before any `pfctl` spawn, as InvalidPolicy.
-                    if let Some(device) = device.as_deref() {
-                        let _ = render_gateway_rules(policy, device)?;
-                    }
+                    // The plan already refused a PF-operator interface name as
+                    // InvalidPolicy before observation and before any `pfctl`
+                    // spawn.
                     let Some(verdict) = plan.gateway else {
                         return Err(FirewallError::BackendFailure);
                     };
@@ -377,10 +380,21 @@ impl FirewallService {
         installation_id: InstallationId,
         policy: &DesiredNetworkPolicy,
         device: Option<&str>,
-    ) -> GatewayObservation {
-        let forwarding_ok = require_forwarding(policy).is_ok();
+    ) -> Result<GatewayObservation, FirewallError> {
         let anchor = pf::anchor_name(installation_id);
-        let expected = device.and_then(|device| render_gateway_rules(policy, device).ok());
+        // A PF-operator interface name is invalid configuration, not a missing
+        // tunnel: refuse it before any host observation so plan, doctor, and
+        // apply all report InvalidPolicy for the same policy.
+        let expected = match device {
+            Some(device) => Some(render_gateway_rules(policy, device)?),
+            None => {
+                if !pf::is_pf_interface_token(policy.egress_interface.as_str()) {
+                    return Err(FirewallError::InvalidPolicy);
+                }
+                None
+            }
+        };
+        let forwarding_ok = require_forwarding(policy).is_ok();
         let observation = pfctl::observe(&anchor).ok();
         // A gateway without masquerade is forward-only: the parent only has to
         // attach the filter anchor, and requiring a NAT attachment would report
@@ -398,7 +412,7 @@ impl FirewallService {
             }
             _ => false,
         };
-        gateway_state(
+        Ok(gateway_state(
             forwarding_ok,
             &anchor,
             observation.as_ref(),
@@ -406,7 +420,7 @@ impl FirewallService {
             required,
             file,
             file_matches_expected,
-        )
+        ))
     }
 
     /// Installs the installation's own anchor's rules and proves they took.
@@ -429,7 +443,7 @@ impl FirewallService {
         // Convergence is re-checked immediately before writing: a gateway that
         // became converged since plan is a no-op, and a conflicting anchor is
         // refused before the file is replaced.
-        let state = self.observe_gateway_state(installation_id, policy, Some(device));
+        let state = self.observe_gateway_state(installation_id, policy, Some(device))?;
         if let Some(error) = state.verdict.error() {
             return Err(error);
         }
@@ -1094,6 +1108,26 @@ mod tests {
             render_gateway_rules(&policy, "utun7"),
             Err(FirewallError::InvalidPolicy)
         );
+        let plan_error = service
+            .plan(installation(), &interface(), Some(&policy))
+            .expect_err("the plan must also refuse a PF-operator egress");
+        assert_eq!(plan_error, FirewallError::InvalidPolicy);
+    }
+
+    #[test]
+    fn a_gateway_plan_reports_whether_nat_attachment_is_required() {
+        let service = FirewallService::new();
+        let masquerading = service
+            .plan(installation(), &interface(), Some(&gateway_policy()))
+            .expect("a gateway policy plans");
+        assert!(masquerading.gateway_requires_nat);
+
+        let mut forward_only = gateway_policy();
+        forward_only.nat = super::super::policy::NatMode::Disabled;
+        let forward_only = service
+            .plan(installation(), &interface(), Some(&forward_only))
+            .expect("a forward-only gateway policy plans");
+        assert!(!forward_only.gateway_requires_nat);
     }
 
     #[test]

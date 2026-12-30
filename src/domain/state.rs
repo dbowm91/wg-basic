@@ -372,8 +372,10 @@ pub enum StateValidationError {
     NetworkPolicyIpv4PrefixRequired,
     #[error("IPv4 masquerade requires an IPv4 source prefix")]
     NetworkPolicyMasqueradeRequiresIpv4Source,
-    #[error("IPv6 network policy source prefix is outside its managed tunnel prefix")]
-    NetworkPolicyIpv6PrefixNotManaged,
+    #[error(
+        "network policy source prefix is outside the managed tunnel prefix of the policy interface"
+    )]
+    NetworkPolicySourceNotManaged,
     #[error("network policy requires at least one source prefix")]
     NetworkPolicyEmptySourcePrefixes,
     #[error("a host-only network policy must not require forwarding")]
@@ -404,8 +406,8 @@ pub enum StateValidationError {
     NetworkPolicyRoutedLanDestinationFamilyUnreachable { family: &'static str },
     #[error("a routed-LAN network policy source prefix is outside its managed tunnel prefix")]
     NetworkPolicyRoutedLanSourceNotManaged,
-    #[error("tunnel ingress is only valid for a gateway network policy")]
-    TunnelIngressNotGateway,
+    #[error("tunnel ingress is only valid for a host-only or gateway network policy")]
+    TunnelIngressModeUnsupported,
     #[error("a network policy may name at most {MAX_TUNNEL_INGRESS_INTERFACES} tunnel ingress interfaces")]
     TunnelIngressTooManyInterfaces,
     #[error("tunnel ingress lists interface {0} more than once")]
@@ -426,6 +428,8 @@ pub enum StateValidationError {
     TunnelIngressPrefixNotManaged,
     #[error("tunnel ingress source prefix is not declared in the policy source prefixes")]
     TunnelIngressPrefixNotDeclared,
+    #[error("tunnel ingress does not cover every active network policy source prefix")]
+    TunnelIngressPrefixNotCovered,
     #[error("IPv6 tunnel ingress requires IPv6 forwarding")]
     TunnelIngressIpv6ForwardingRequired,
     #[error("managed interfaces declare overlapping tunnel prefixes")]
@@ -549,36 +553,45 @@ pub fn validate_desired_state(state: &DesiredState) -> Result<(), StateValidatio
         {
             return Err(StateValidationError::NetworkPolicyMasqueradeRequiresIpv4Source);
         }
-        if policy
-            .source_prefixes
-            .iter()
-            .filter(|prefix| prefix.network().addr().is_ipv6())
-            .any(|prefix| !source_prefix_is_managed(state, prefix))
-        {
-            return Err(StateValidationError::NetworkPolicyIpv6PrefixNotManaged);
-        }
         validate_policy_mode(policy, state)?;
         validate_tunnel_ingress(policy, state)?;
     }
     Ok(())
 }
 
-/// Validates the optional multi-interface gateway ingress binding.
+/// Validates the per-interface ingress binding and policy prefix ownership.
 ///
-/// When `tunnel_ingress` is empty the legacy single-interface shape applies and
-/// nothing here is constrained. A non-empty list must be a bounded, deduplicated
-/// set of managed interfaces whose prefixes are individually valid, belong to
-/// the referenced interface's managed tunnel pool, and declare every family
+/// When `tunnel_ingress` is empty the legacy single-interface shape applies:
+/// every policy source prefix must belong to the policy interface's managed
+/// tunnel pool, and firewall rules bind to that interface. A non-empty list is
+/// a bounded, deduplicated set of managed interfaces whose prefixes are
+/// individually valid, belong to the referenced interface's managed tunnel
+/// pool, declare every active policy source prefix, and declare every family
 /// whose forwarding the policy enables.
 fn validate_tunnel_ingress(
     policy: &DesiredNetworkPolicy,
     state: &DesiredState,
 ) -> Result<(), StateValidationError> {
     if policy.tunnel_ingress.is_empty() {
+        let anchor = state
+            .interfaces
+            .iter()
+            .find(|interface| interface.name == policy.wireguard_interface)
+            .expect("wireguard_interface existence is checked before tunnel ingress");
+        if policy
+            .source_prefixes
+            .iter()
+            .any(|prefix| !anchor.tunnel_prefixes.contains(prefix))
+        {
+            return Err(StateValidationError::NetworkPolicySourceNotManaged);
+        }
         return Ok(());
     }
-    if policy.mode != NetworkPolicyMode::Gateway {
-        return Err(StateValidationError::TunnelIngressNotGateway);
+    if !matches!(
+        policy.mode,
+        NetworkPolicyMode::HostOnly | NetworkPolicyMode::Gateway
+    ) {
+        return Err(StateValidationError::TunnelIngressModeUnsupported);
     }
     if policy.tunnel_ingress.len() > MAX_TUNNEL_INGRESS_INTERFACES {
         return Err(StateValidationError::TunnelIngressTooManyInterfaces);
@@ -631,6 +644,25 @@ fn validate_tunnel_ingress(
                 return Err(StateValidationError::TunnelIngressPrefixNotDeclared);
             }
         }
+    }
+    for prefix in &policy.source_prefixes {
+        if prefix.network().addr().is_ipv6() && !policy.ipv6_forwarding_required {
+            continue;
+        }
+        if !policy
+            .tunnel_ingress
+            .iter()
+            .any(|entry| entry.source_prefixes.contains(prefix))
+        {
+            return Err(StateValidationError::TunnelIngressPrefixNotCovered);
+        }
+    }
+    if policy
+        .source_prefixes
+        .iter()
+        .any(|prefix| !source_prefix_is_managed(state, policy, prefix))
+    {
+        return Err(StateValidationError::NetworkPolicySourceNotManaged);
     }
     Ok(())
 }
@@ -727,7 +759,7 @@ fn validate_policy_mode(
             if policy
                 .source_prefixes
                 .iter()
-                .any(|source| !source_prefix_is_managed(state, source))
+                .any(|source| !source_prefix_is_managed(state, policy, source))
             {
                 return Err(StateValidationError::NetworkPolicyRoutedLanSourceNotManaged);
             }
@@ -757,17 +789,31 @@ fn validate_policy_mode(
     Ok(())
 }
 
-/// Whether a policy source prefix sits in any managed interface's tunnel pool.
+/// Whether a policy source prefix sits in the pool its policy binds to.
 ///
-/// One policy can govern several managed tunnels (for example a WireGuard
-/// interface and an AmneziaWG interface), so the source prefixes it names are
-/// checked against the union of the declared managed pools rather than only
-/// against the single interface named by `wireguard_interface`.
-fn source_prefix_is_managed(state: &DesiredState, prefix: &NetworkPrefix) -> bool {
-    state
-        .interfaces
-        .iter()
-        .any(|interface| interface.tunnel_prefixes.contains(prefix))
+/// With an empty `tunnel_ingress` list the legacy single-interface contract
+/// applies and the prefix must belong to the policy interface's own pool. A
+/// non-empty list lets one policy govern several managed tunnels (for example a
+/// WireGuard interface and an AmneziaWG interface), so the prefix is checked
+/// against the union of the declared managed pools and the ingress entries
+/// carry the per-interface binding.
+fn source_prefix_is_managed(
+    state: &DesiredState,
+    policy: &DesiredNetworkPolicy,
+    prefix: &NetworkPrefix,
+) -> bool {
+    if policy.tunnel_ingress.is_empty() {
+        state
+            .interfaces
+            .iter()
+            .find(|interface| interface.name == policy.wireguard_interface)
+            .is_some_and(|interface| interface.tunnel_prefixes.contains(prefix))
+    } else {
+        state
+            .interfaces
+            .iter()
+            .any(|interface| interface.tunnel_prefixes.contains(prefix))
+    }
 }
 
 /// Whether an address is link-local in either family.
@@ -1107,7 +1153,7 @@ mod tests {
     }
 
     #[test]
-    fn a_routed_lan_source_prefix_may_belong_to_another_managed_interface() {
+    fn a_routed_lan_source_prefix_without_ingress_must_belong_to_the_policy_interface() {
         let mut desired = policy_state(NetworkPolicyMode::RoutedLan);
         let policy = desired.network_policy.as_mut().unwrap();
         policy.ipv4_forwarding_required = true;
@@ -1126,11 +1172,14 @@ mod tests {
         desired.interfaces.push(second);
         desired.network_policy.as_mut().unwrap().source_prefixes =
             vec![NetworkPrefix::new("10.9.0.0/24".parse().unwrap())];
-        assert_eq!(validate_desired_state(&desired), Ok(()));
+        assert_eq!(
+            validate_desired_state(&desired),
+            Err(StateValidationError::NetworkPolicyRoutedLanSourceNotManaged)
+        );
     }
 
     #[test]
-    fn an_ipv6_policy_source_prefix_may_belong_to_another_managed_interface() {
+    fn an_ipv6_policy_source_prefix_requires_ingress_to_bind_another_managed_interface() {
         let mut desired = policy_state(NetworkPolicyMode::Gateway);
         let policy = desired.network_policy.as_mut().unwrap();
         policy.ipv6_forwarding_required = true;
@@ -1145,7 +1194,27 @@ mod tests {
         second.routes.clear();
         second.tunnel_prefixes = vec![NetworkPrefix::new("2001:db8::/64".parse().unwrap())];
         desired.interfaces.push(second);
+        assert_eq!(
+            validate_desired_state(&desired),
+            Err(StateValidationError::NetworkPolicySourceNotManaged),
+            "without tunnel_ingress the legacy single-interface contract applies"
+        );
+        desired.network_policy.as_mut().unwrap().tunnel_ingress = vec![TunnelIngressPolicy {
+            interface: "wg1".parse().unwrap(),
+            source_prefixes: vec![NetworkPrefix::new("2001:db8::/64".parse().unwrap())],
+        }];
         assert_eq!(validate_desired_state(&desired), Ok(()));
+    }
+
+    #[test]
+    fn an_empty_tunnel_ingress_list_requires_source_prefixes_in_the_policy_interface() {
+        let mut desired = policy_state(NetworkPolicyMode::Gateway);
+        desired.network_policy.as_mut().unwrap().source_prefixes =
+            vec![NetworkPrefix::new("10.9.0.0/24".parse().unwrap())];
+        assert_eq!(
+            validate_desired_state(&desired),
+            Err(StateValidationError::NetworkPolicySourceNotManaged)
+        );
     }
 
     /// A routed LAN forwards within one address family, so a destination
@@ -1254,11 +1323,33 @@ mod tests {
         }];
         assert_eq!(validate_desired_state(&desired), Ok(()));
 
-        let mut non_gateway = desired.clone();
-        non_gateway.network_policy.as_mut().unwrap().mode = NetworkPolicyMode::HostOnly;
+        let mut host_only = desired.clone();
+        host_only.network_policy.as_mut().unwrap().mode = NetworkPolicyMode::HostOnly;
+        assert_eq!(validate_desired_state(&host_only), Ok(()));
+
+        let mut routed_lan = desired.clone();
+        let policy = routed_lan.network_policy.as_mut().unwrap();
+        policy.mode = NetworkPolicyMode::RoutedLan;
+        policy.ipv4_forwarding_required = true;
+        policy.destination_prefixes = vec![NetworkPrefix::new("192.168.9.0/24".parse().unwrap())];
         assert_eq!(
-            validate_desired_state(&non_gateway),
-            Err(StateValidationError::TunnelIngressNotGateway)
+            validate_desired_state(&routed_lan),
+            Err(StateValidationError::TunnelIngressModeUnsupported)
+        );
+
+        let mut uncovered = desired.clone();
+        uncovered.interfaces[0]
+            .tunnel_prefixes
+            .push(NetworkPrefix::new("10.9.0.0/24".parse().unwrap()));
+        uncovered
+            .network_policy
+            .as_mut()
+            .unwrap()
+            .source_prefixes
+            .push(NetworkPrefix::new("10.9.0.0/24".parse().unwrap()));
+        assert_eq!(
+            validate_desired_state(&uncovered),
+            Err(StateValidationError::TunnelIngressPrefixNotCovered)
         );
 
         let mut duplicate_interface = desired.clone();

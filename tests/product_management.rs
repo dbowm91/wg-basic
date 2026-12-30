@@ -477,7 +477,7 @@ fn amnezia_setup_refuses_the_egress_interface_name() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn amnezia_setup_after_host_only_keeps_ingress_empty() {
+fn amnezia_setup_after_host_only_populates_ingress_for_both_tunnels() {
     let Setup { store, .. } = setup(|command| {
         command.ipv4_forwarding_required = false;
         command.ipv6_forwarding_required = false;
@@ -493,9 +493,28 @@ fn amnezia_setup_after_host_only_keeps_ingress_empty() {
     assert_eq!(state.interfaces.len(), 2);
     let policy = state.network_policy.as_ref().unwrap();
     assert_eq!(policy.mode, NetworkPolicyMode::HostOnly);
-    assert!(
-        policy.tunnel_ingress.is_empty(),
-        "host-only policies carry no gateway ingress"
+    assert_eq!(
+        policy.tunnel_ingress.len(),
+        2,
+        "both managed tunnels must be bound to the host-only forward rules"
+    );
+    let wireguard = policy
+        .tunnel_ingress
+        .iter()
+        .find(|entry| entry.interface.as_str() == "wg0")
+        .expect("wireguard ingress entry");
+    assert_eq!(
+        wireguard.source_prefixes,
+        vec![NetworkPrefix::new("10.8.0.0/24".parse().unwrap())]
+    );
+    let amnezia = policy
+        .tunnel_ingress
+        .iter()
+        .find(|entry| entry.interface.as_str() == "awg0")
+        .expect("amnezia ingress entry");
+    assert_eq!(
+        amnezia.source_prefixes,
+        vec![NetworkPrefix::new("10.9.0.0/24".parse().unwrap())]
     );
 }
 

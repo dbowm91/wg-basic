@@ -155,6 +155,7 @@ impl ManagementRuntime {
         let generation = first.generation;
         self.store.record_attempt_start(generation)?;
         let mut aggregate_disposition: Option<AttemptDisposition> = None;
+        let mut first_error: Option<(ManagementError, AttemptDisposition)> = None;
         for intent in &intents {
             let generation = intent.generation;
             crate::operational::emit(
@@ -174,14 +175,16 @@ impl ManagementRuntime {
                 }
             }
             if let Some(error) = attempt.error {
-                // The terminal attempt's own category explains this failure;
-                // an earlier non-converged aggregate status must not overwrite
-                // a later conflict or authorization refusal.
+                // Every managed interface is attempted even after an earlier
+                // failure, so one interface's conflict cannot starve the rest.
+                // The first terminal failure decides the returned error, and
+                // its own category decides the recorded outcome.
                 let disposition = attempt
                     .disposition
-                    .or(aggregate_disposition)
                     .unwrap_or(AttemptDisposition::FailedBeforeMutation);
-                self.store.record_attempt_result(generation, &disposition)?;
+                if first_error.is_none() {
+                    first_error = Some((error, disposition));
+                }
                 crate::operational::emit(
                     "reconcile.degraded",
                     crate::operational::Severity::Warn,
@@ -192,7 +195,7 @@ impl ManagementRuntime {
                     Some(generation.to_storage() as u64),
                     Some("aggregate_apply"),
                 );
-                return Err(error);
+                continue;
             }
             let converged = attempt.disposition == Some(AttemptDisposition::Converged);
             crate::operational::emit(
@@ -217,6 +220,10 @@ impl ManagementRuntime {
                 Some(generation.to_storage() as u64),
                 Some("aggregate_apply"),
             );
+        }
+        if let Some((error, disposition)) = first_error {
+            self.store.record_attempt_result(generation, &disposition)?;
+            return Err(error);
         }
         let (converged, disposition, still_current) = match aggregate_disposition {
             None => (
@@ -311,10 +318,7 @@ impl ManagementRuntime {
             // did not happen when it did. Only a failure to even attempt the
             // reconcile -- a state or projection problem -- is still an error,
             // and it is an error about the reconcile, not about the commit.
-            Err(error) if is_backend_outcome(&error) => Ok(ProductMutationReceipt::degraded(
-                generation,
-                degraded_category(&error),
-            )),
+            Err(error) if is_backend_outcome(&error) => Ok(degraded_receipt(generation, &error)),
             Err(error) => Err(error),
         }
     }
@@ -598,10 +602,14 @@ impl ManagementRuntime {
     pub fn observe_wireguard_device(
         &self,
         interface: crate::domain::InterfaceName,
+        dataplane_protocol: crate::domain::DataplaneProtocol,
     ) -> Result<crate::wireguard::ObservedWireGuardDevice, ManagementError> {
         let response = crate::protocol::request(
             &self.socket,
-            RequestOperation::ObserveWireGuardDevice { interface },
+            RequestOperation::ObserveWireGuardDevice {
+                interface,
+                dataplane_protocol,
+            },
             u64::MAX - 1,
         )
         .map_err(classify_io)?;
@@ -833,7 +841,25 @@ fn receipt_for(
         | AttemptDisposition::StateConflict
         | AttemptDisposition::Rejected => DegradedCategory::BackendRefused,
     };
-    ProductMutationReceipt::degraded(generation, category)
+    ProductMutationReceipt::degraded(
+        generation,
+        category,
+        disposition_is_retryable(outcome.disposition),
+    )
+}
+
+/// Whether a non-converged disposition can improve on a fresh attempt.
+///
+/// Conflicts, authorization refusals, rejections, and superseded attempts need
+/// an operator or a newer state change; retrying them only burns reconciles.
+pub(crate) fn disposition_is_retryable(disposition: AttemptDisposition) -> bool {
+    matches!(
+        disposition,
+        AttemptDisposition::BackendUnavailable
+            | AttemptDisposition::PartialFailure
+            | AttemptDisposition::VerificationFailed
+            | AttemptDisposition::FailedBeforeMutation
+    )
 }
 
 /// Whether a reconcile failure is the kernel's answer rather than a fault in
@@ -870,6 +896,33 @@ pub(crate) fn degraded_category(error: &ManagementError) -> DegradedCategory {
         | ManagementError::Rejected
         | ManagementError::UnexpectedResponse => DegradedCategory::BackendRefused,
     }
+}
+
+/// Whether an enforcement error can improve on a fresh attempt.
+///
+/// Only backend transport and partial-apply faults are expected to clear
+/// without an operator or state change. Conflicts, authorization refusals,
+/// malformed replies, and state or projection faults are fail-fast.
+pub(crate) fn error_is_retryable(error: &ManagementError) -> bool {
+    matches!(
+        error,
+        ManagementError::BackendUnavailable
+            | ManagementError::BackendTimeout
+            | ManagementError::PartialFailure
+    )
+}
+
+/// Builds the degraded receipt for an enforcement error without losing the
+/// distinction between a retryable backend fault and a fail-fast refusal.
+pub(crate) fn degraded_receipt(
+    generation: DesiredGeneration,
+    error: &ManagementError,
+) -> ProductMutationReceipt {
+    ProductMutationReceipt::degraded(
+        generation,
+        degraded_category(error),
+        error_is_retryable(error),
+    )
 }
 
 fn disposition_for(body: &InstallationNetworkApplyBody) -> AttemptDisposition {
@@ -927,9 +980,7 @@ fn build_intents(
             policy_anchor
                 .as_ref()
                 .is_some_and(|anchor| *anchor == desired.interface)
-                || policy_anchor.is_none()
-                    && desired.dataplane_protocol == crate::domain::DataplaneProtocol::WireGuard
-                    && state.network_policy.is_none()
+                || state.network_policy.is_none()
         };
         intents.push(InstallationNetworkIntent::new(
             installation_id,
@@ -1083,6 +1134,40 @@ mod tests {
     }
 
     #[test]
+    fn retryability_is_carried_separately_from_the_degraded_category() {
+        let generation = DesiredGeneration::new(9).unwrap();
+        let outcome = |disposition| ReconcileOutcome {
+            applied_generation: generation,
+            still_current: true,
+            converged: false,
+            disposition,
+        };
+        let partial = receipt_for(
+            generation,
+            Some(outcome(AttemptDisposition::PartialFailure)),
+        );
+        assert_eq!(
+            partial.enforcement.degraded_category(),
+            Some(DegradedCategory::BackendRefused)
+        );
+        assert!(partial.is_retryable());
+        let conflict = receipt_for(generation, Some(outcome(AttemptDisposition::StateConflict)));
+        assert_eq!(
+            conflict.enforcement.degraded_category(),
+            Some(DegradedCategory::BackendRefused)
+        );
+        assert!(!conflict.is_retryable(), "same category, fail-fast cause");
+        assert!(error_is_retryable(&ManagementError::BackendTimeout));
+        assert!(disposition_is_retryable(
+            AttemptDisposition::VerificationFailed
+        ));
+        assert!(!error_is_retryable(&ManagementError::Conflict));
+        assert!(!error_is_retryable(&ManagementError::State(
+            StateError::Corrupt("x")
+        )));
+    }
+
+    #[test]
     fn a_backend_timeout_keeps_its_degraded_category_and_retry_evidence() {
         assert!(is_backend_outcome(&ManagementError::BackendTimeout));
         assert_eq!(
@@ -1184,6 +1269,39 @@ mod tests {
         assert!(intent.network_policy.is_none());
     }
 
+    #[test]
+    fn disabling_an_amneziawg_interface_still_tears_down_firewall_when_policy_is_cleared() {
+        let installation = InstallationId::new();
+        let interface_id = InterfaceId::new();
+        let mut snapshot = sample_state(interface_id);
+        let iface = &mut snapshot.interfaces[0];
+        iface.name = "awg0".parse().unwrap();
+        iface.dataplane_protocol = crate::domain::DataplaneProtocol::AmneziaWireGuard;
+        iface.amnezia_profile = Some(crate::domain::AmneziaInterfaceProfile::recommended());
+        iface.lifecycle = crate::domain::LinkLifecycle::Absent;
+        iface.admin_up = None;
+        iface.clients[0].dataplane_protocol = crate::domain::DataplaneProtocol::AmneziaWireGuard;
+        snapshot.network_policy = None;
+
+        let intent = build_intents(
+            installation,
+            DesiredGeneration::new(2).unwrap(),
+            &snapshot,
+            &ClientVisibility::all_enabled(),
+        )
+        .expect("valid snapshot projects")
+        .into_iter()
+        .next()
+        .expect("one interface yields one intent");
+
+        assert!(
+            intent.manage_firewall,
+            "cleared-policy teardown must not be restricted to WireGuard interfaces"
+        );
+        assert!(!intent.is_present());
+        assert!(intent.network_policy.is_none());
+    }
+
     fn sample_state(interface_id: InterfaceId) -> DesiredState {
         let peer_id = crate::domain::PeerId::new();
         let address: ipnet::IpNet = "10.8.0.2/32".parse().unwrap();
@@ -1249,6 +1367,7 @@ mod tests {
             required_filter_rules: rules,
             routed_lan,
             gateway,
+            gateway_requires_nat: false,
             observed_ipv4_forwarding: ipv4,
             observed_ipv6_forwarding: None,
         }

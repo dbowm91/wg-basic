@@ -68,8 +68,8 @@ pub(crate) struct MutationBatchError {
 /// Whether a plan has reached the desired state.
 ///
 /// An empty plan has. A plan whose only leftovers are writes that observation
-/// cannot confirm has too: observation never returns preshared-key bytes, and
-/// the AmneziaWG profile has no UAPI readback. A leftover preshared-key clear
+/// cannot confirm has too: observation never returns preshared-key bytes and
+/// does not return the AmneziaWG profile fields. A leftover preshared-key clear
 /// is not accepted, because presence of a key is observable and a clear that
 /// is still planned did not stick; nor is any observable kernel resource.
 ///

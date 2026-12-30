@@ -11,7 +11,7 @@ Repository baseline: `main` at handoff.
 - Domain types: `DataplaneProtocol`, `AmneziaInterfaceProfile`, client protocol binding.
 - Migration 011: interface/client protocol; Amnezia profile table; optional `network_policy_tunnel_ingress`.
 - Product: second server setup (`POST /api/v1/setup/amnezia`), protocol on client create, separate Amnezia export renderer.
-- Linux netd: amnezia link lifecycle, UAPI obfuscation apply, capability probe, multi-interface reconcile loop.
+- Linux netd: amnezia link lifecycle, typed generic-netlink family `amneziawg` version 3 device/profile apply, generic-netlink family capability probe, multi-interface reconcile loop.
 - Firewall: `tunnel_ingress` on `DesiredNetworkPolicy` when multiple tunnels share gateway policy.
 - Tests: unprivileged export separation, migration, product setup; ignored rootful Amnezia fixture when module absent.
 

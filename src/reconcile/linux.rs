@@ -2,15 +2,14 @@ use super::apply::{failure_category, plan_reached, MutationBatchError, Reconcile
 use super::model::DesiredManagedInterface;
 use super::psk_cache::PresharedKeyApplyCache;
 use super::{Mutation, ObservedLinkKind, ObservedManagedInterface, ObservedRoute, ReconcileError};
-use crate::domain::InterfaceName;
-use crate::domain::OwnerTag;
+use crate::domain::{DataplaneProtocol, InterfaceName, OwnerTag};
 use crate::wireguard::backend::{
-    apply_patches_with_handle, apply_patches_with_handle_indexed, observe_device_with_handle,
+    apply_amnezia_profile_with_handle, apply_patches_with_handle,
+    apply_patches_with_handle_indexed, observe_device_with_handle, KernelWireguardHandle,
 };
 use crate::wireguard::WireGuardDevicePatch;
 use futures_util::TryStreamExt;
 use ipnet::IpNet;
-use nl_wireguard::{new_connection, WireguardHandle};
 use rtnetlink::{
     new_connection as rtnl_new_connection,
     packet_route::{
@@ -28,7 +27,10 @@ struct LinkAmnezia;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const MAX_OBSERVED_ADDRESSES: usize = 4096;
+/// Maximum supported routes observed on one managed interface.
 const MAX_OBSERVED_ROUTES: usize = 65_536;
+/// Maximum supported routes on other interfaces observed for conflict detection.
+const MAX_OBSERVED_FOREIGN_ROUTES: usize = 65_536;
 /// Bound on the link enumeration used to prove owner-tag uniqueness.
 const MAX_OBSERVED_LINKS: usize = 4_096;
 
@@ -68,7 +70,16 @@ impl ReconcileBackend for LinuxNetworkBackend {
         let runtime = backend_runtime()?;
         runtime.block_on(async {
             let mut session = LinuxNetlinkSession::connect().await?;
-            session.apply_mutation(self, interface, mutation).await
+            let protocol = if mutations_use_amnezia(std::slice::from_ref(&mutation)) {
+                DataplaneProtocol::AmneziaWireGuard
+            } else if matches!(mutation, Mutation::ConfigureWireGuard(_)) {
+                session.interface_protocol(interface).await?
+            } else {
+                DataplaneProtocol::WireGuard
+            };
+            session
+                .apply_mutation(self, interface, protocol, mutation)
+                .await
         })
     }
 
@@ -82,8 +93,21 @@ impl ReconcileBackend for LinuxNetworkBackend {
             let mut session = LinuxNetlinkSession::connect()
                 .await
                 .map_err(|error| MutationBatchError { index: 0, error })?;
+            let protocol = if mutations_use_amnezia(&mutations) {
+                DataplaneProtocol::AmneziaWireGuard
+            } else if mutations
+                .iter()
+                .any(|mutation| matches!(mutation, Mutation::ConfigureWireGuard(_)))
+            {
+                session
+                    .interface_protocol(interface)
+                    .await
+                    .map_err(|error| MutationBatchError { index: 0, error })?
+            } else {
+                DataplaneProtocol::WireGuard
+            };
             session
-                .apply_mutations_coalesced(self, interface, mutations)
+                .apply_mutations_coalesced(self, interface, protocol, mutations)
                 .await
         })
     }
@@ -97,7 +121,8 @@ struct LinuxNetlinkSession {
 
 struct WireguardNetlink {
     _join: tokio::task::JoinHandle<()>,
-    handle: WireguardHandle,
+    protocol: DataplaneProtocol,
+    handle: KernelWireguardHandle,
 }
 
 impl LinuxNetlinkSession {
@@ -112,17 +137,50 @@ impl LinuxNetlinkSession {
         })
     }
 
-    fn wireguard(&mut self) -> Result<&mut WireguardHandle, ReconcileError> {
+    async fn wireguard(
+        &mut self,
+        protocol: DataplaneProtocol,
+    ) -> Result<&mut KernelWireguardHandle, ReconcileError> {
+        if self
+            .wg
+            .as_ref()
+            .is_some_and(|wireguard| wireguard.protocol != protocol)
+        {
+            self.wg = None;
+        }
         if self.wg.is_none() {
-            let (connection, handle, _) =
-                new_connection().map_err(|_| ReconcileError::BackendFailure)?;
-            let join = tokio::spawn(connection);
+            let (join, handle) = KernelWireguardHandle::connect(protocol)
+                .await
+                .map_err(ReconcileError::WireGuard)?;
             self.wg = Some(WireguardNetlink {
                 _join: join,
+                protocol,
                 handle,
             });
         }
         Ok(&mut self.wg.as_mut().expect("initialized above").handle)
+    }
+
+    async fn interface_protocol(
+        &self,
+        interface: &InterfaceName,
+    ) -> Result<DataplaneProtocol, ReconcileError> {
+        let mut links = self
+            .rtnl
+            .link()
+            .get()
+            .match_name(interface.as_str())
+            .execute();
+        let link = match links.try_next().await {
+            Ok(link) => link,
+            Err(error) if is_no_such_device(&error) => None,
+            Err(_) => return Err(ReconcileError::BackendFailure),
+        };
+        let kind = link
+            .as_ref()
+            .map(|link| link_kind_from_attributes(&link.attributes))
+            .unwrap_or(ObservedLinkKind::Other);
+        Ok(protocol_for_link_kind(kind).unwrap_or(DataplaneProtocol::WireGuard))
     }
 
     async fn run_apply_cycle(
@@ -153,7 +211,12 @@ impl LinuxNetlinkSession {
         let mutation_count = planned_actions.len();
         let planned_mutations = plan.mutations.clone();
         if let Err(error) = self
-            .apply_mutations_coalesced(backend, &desired.interface, plan.mutations)
+            .apply_mutations_coalesced(
+                backend,
+                &desired.interface,
+                desired.dataplane_protocol,
+                plan.mutations,
+            )
             .await
         {
             let completed_actions = error.index;
@@ -240,6 +303,13 @@ impl LinuxNetlinkSession {
         let Some(link) = link else {
             let duplicate_owner_tag =
                 duplicate_owner_tag_elsewhere(handle, owner_tag, None).await?;
+            // The managed interface does not exist yet, but a same-destination
+            // route on another interface still conflicts with a route the
+            // planner would add while creating it. No route can select this
+            // absent interface, so no unsupported shape blocks deletion.
+            let collected = collect_routes(handle, None).await?;
+            let mut routes = collected.routes;
+            sort_routes(&mut routes);
             return Ok(ObservedManagedInterface {
                 interface: interface.clone(),
                 ifindex: None,
@@ -247,7 +317,7 @@ impl LinuxNetlinkSession {
                 admin_up: None,
                 link_mtu: None,
                 addresses: Vec::new(),
-                routes: Vec::new(),
+                routes,
                 unsupported_route_count: 0,
                 interface_alias: None,
                 duplicate_owner_tag,
@@ -272,24 +342,8 @@ impl LinuxNetlinkSession {
                 LinkAttribute::Mtu(mtu) => u16::try_from(*mtu).ok(),
                 _ => None,
             });
-        let mut link_kind = ObservedLinkKind::Other;
-        for attribute in &link.attributes {
-            if let LinkAttribute::LinkInfo(infos) = attribute {
-                for info in infos {
-                    link_kind = match info {
-                        LinkInfo::Kind(InfoKind::Wireguard) => ObservedLinkKind::WireGuard,
-                        LinkInfo::Kind(InfoKind::Other(kind)) if kind == "amneziawg" => {
-                            ObservedLinkKind::AmneziaWireGuard
-                        }
-                        _ => link_kind,
-                    };
-                }
-            }
-        }
-        let is_dataplane_tunnel = matches!(
-            link_kind,
-            ObservedLinkKind::WireGuard | ObservedLinkKind::AmneziaWireGuard
-        );
+        let link_kind = link_kind_from_attributes(&link.attributes);
+        let protocol = protocol_for_link_kind(link_kind);
         let mut addresses = Vec::new();
         let mut address_stream = handle
             .address()
@@ -312,16 +366,10 @@ impl LinuxNetlinkSession {
         }
         addresses.sort_by_key(ToString::to_string);
 
-        let collected = collect_routes_for_ifindex(handle, ifindex).await?;
+        let collected = collect_routes(handle, Some(ifindex)).await?;
         let mut routes = collected.routes;
         let unsupported_route_count = collected.unsupported_route_count;
-        routes.sort_by_key(|route| {
-            (
-                route.destination.to_string(),
-                route.output_interface,
-                route.gateway,
-            )
-        });
+        sort_routes(&mut routes);
         routes.retain(|route| {
             !(route.output_interface == Some(ifindex)
                 && route.gateway.is_none()
@@ -343,8 +391,8 @@ impl LinuxNetlinkSession {
             duplicate_owner_tag,
             wireguard: None,
         };
-        if is_dataplane_tunnel {
-            let wg_handle = self.wireguard()?;
+        if let Some(protocol) = protocol {
+            let wg_handle = self.wireguard(protocol).await?;
             observed.wireguard = Some(
                 observe_device_with_handle(interface, wg_handle)
                     .await
@@ -358,6 +406,7 @@ impl LinuxNetlinkSession {
         &mut self,
         backend: &LinuxNetworkBackend,
         interface: &InterfaceName,
+        protocol: DataplaneProtocol,
         mutations: Vec<Mutation>,
     ) -> Result<(), MutationBatchError> {
         let mut index = 0usize;
@@ -376,15 +425,19 @@ impl LinuxNetlinkSession {
                         _ => None,
                     })
                     .collect::<Vec<_>>();
-                if let Err((offset, error)) =
-                    self.apply_wireguard_batch(backend, interface, &batch).await
+                if let Err((offset, error)) = self
+                    .apply_wireguard_batch(backend, interface, protocol, &batch)
+                    .await
                 {
                     return Err(batch_error(start, offset, error));
                 }
                 continue;
             }
             let mutation = mutations[index].clone();
-            if let Err(error) = self.apply_mutation(backend, interface, mutation).await {
+            if let Err(error) = self
+                .apply_mutation(backend, interface, protocol, mutation)
+                .await
+            {
                 return Err(MutationBatchError { index, error });
             }
             index += 1;
@@ -396,9 +449,10 @@ impl LinuxNetlinkSession {
         &mut self,
         backend: &LinuxNetworkBackend,
         interface: &InterfaceName,
+        protocol: DataplaneProtocol,
         patches: &[WireGuardDevicePatch],
     ) -> Result<(), (usize, ReconcileError)> {
-        let handle = self.wireguard().map_err(|error| (0, error))?;
+        let handle = self.wireguard(protocol).await.map_err(|error| (0, error))?;
         apply_patches_with_handle_indexed(interface, patches, handle)
             .await
             .map_err(|(offset, error)| (offset, ReconcileError::WireGuard(error)))?;
@@ -410,13 +464,14 @@ impl LinuxNetlinkSession {
         &mut self,
         backend: &LinuxNetworkBackend,
         interface: &InterfaceName,
+        protocol: DataplaneProtocol,
         mutation: Mutation,
     ) -> Result<(), ReconcileError> {
         let _ = backend;
         let handle = &self.rtnl;
         match mutation {
             Mutation::ConfigureWireGuard(patch) => {
-                let wg = self.wireguard()?;
+                let wg = self.wireguard(protocol).await?;
                 apply_patches_with_handle(interface, std::slice::from_ref(&patch), wg)
                     .await
                     .map_err(ReconcileError::WireGuard)?;
@@ -447,11 +502,10 @@ impl LinuxNetlinkSession {
                 tag_created_link(handle, interface, &owner_tag).await?;
             }
             Mutation::ConfigureAmneziaProfile(profile) => {
-                crate::wireguard::amnezia_uapi::apply_interface_profile(
-                    interface.as_str(),
-                    &profile,
-                )
-                .map_err(amnezia_uapi_error)?;
+                let wg = self.wireguard(DataplaneProtocol::AmneziaWireGuard).await?;
+                apply_amnezia_profile_with_handle(interface, &profile, wg)
+                    .await
+                    .map_err(ReconcileError::WireGuard)?;
             }
             Mutation::DeleteLink => {
                 let index = lookup_link_index(handle, interface).await?;
@@ -551,12 +605,13 @@ enum RouteShape {
 /// unrelated. Local-table routes are kernel-generated and excluded. A route
 /// can select the managed interface either through a top-level output
 /// interface or through a multipath next hop.
-fn classify_route(message: &RouteMessage, ifindex: u32) -> RouteShape {
+fn classify_route(message: &RouteMessage, ifindex: Option<u32>) -> RouteShape {
     let table = route_table(message);
     if table == 255 {
         return RouteShape::Unrelated;
     }
-    let uses_managed_interface = route_uses_interface(message, ifindex);
+    let uses_managed_interface =
+        ifindex.is_some_and(|ifindex| route_uses_interface(message, ifindex));
     let unsupported_shape = table != 254
         || message.header.kind != RouteType::Unicast
         || message.attributes.iter().any(|attribute| {
@@ -587,12 +642,33 @@ fn route_uses_interface(message: &RouteMessage, ifindex: u32) -> bool {
     })
 }
 
-async fn collect_routes_for_ifindex(
+/// Counts one route against an explicit cap, refusing truncation.
+fn check_route_cap(count: &mut usize, limit: usize) -> Result<(), ReconcileError> {
+    *count = count.saturating_add(1);
+    if *count > limit {
+        return Err(ReconcileError::ResourceLimitExceeded);
+    }
+    Ok(())
+}
+
+fn sort_routes(routes: &mut [ObservedRoute]) {
+    routes.sort_by_key(|route| {
+        (
+            route.destination.to_string(),
+            route.output_interface,
+            route.gateway,
+        )
+    });
+}
+
+async fn collect_routes(
     handle: &Handle,
-    ifindex: u32,
+    managed_ifindex: Option<u32>,
 ) -> Result<CollectedRoutes, ReconcileError> {
     let mut routes = Vec::new();
     let mut unsupported_route_count = 0;
+    let mut managed_route_count = 0usize;
+    let mut foreign_route_count = 0usize;
     // A full dump is required: a scoped RTM_GETROUTE query reports only the
     // main table's best routes and hides policy-table, multipath, and
     // metric-bearing routes that must still be observed as unsupported shapes.
@@ -602,7 +678,7 @@ async fn collect_routes_for_ifindex(
         .await
         .map_err(|_| ReconcileError::BackendFailure)?
     {
-        match classify_route(&message, ifindex) {
+        match classify_route(&message, managed_ifindex) {
             RouteShape::Unrelated => continue,
             RouteShape::Unsupported => {
                 unsupported_route_count += 1;
@@ -610,14 +686,18 @@ async fn collect_routes_for_ifindex(
             }
             RouteShape::Supported => {}
         }
-        if let Some(route) = route_from_message(&message) {
-            routes.push(route);
-            if routes.len() > MAX_OBSERVED_ROUTES {
-                return Err(ReconcileError::ResourceLimitExceeded);
+        let Some(route) = route_from_message(&message) else {
+            if managed_ifindex.is_some_and(|ifindex| route_uses_interface(&message, ifindex)) {
+                unsupported_route_count += 1;
             }
+            continue;
+        };
+        if managed_ifindex.is_some() && route.output_interface == managed_ifindex {
+            check_route_cap(&mut managed_route_count, MAX_OBSERVED_ROUTES)?;
         } else {
-            unsupported_route_count += 1;
+            check_route_cap(&mut foreign_route_count, MAX_OBSERVED_FOREIGN_ROUTES)?;
         }
+        routes.push(route);
     }
     Ok(CollectedRoutes {
         routes,
@@ -786,16 +866,38 @@ async fn tag_created_link(
     Ok(())
 }
 
-/// Maps an Amnezia UAPI failure onto the backend error vocabulary without
-/// collapsing transport and response failures into kernel rejection.
-fn amnezia_uapi_error(error: crate::wireguard::amnezia_uapi::AmneziaUapiError) -> ReconcileError {
-    use crate::wireguard::amnezia_uapi::AmneziaUapiError;
-    use crate::wireguard::WireGuardValidationError;
-    ReconcileError::WireGuard(match error {
-        AmneziaUapiError::Rejected => WireGuardValidationError::KernelRejected,
-        AmneziaUapiError::Unavailable | AmneziaUapiError::InvalidResponse => {
-            WireGuardValidationError::BackendFailure
+fn link_kind_from_attributes(attributes: &[LinkAttribute]) -> ObservedLinkKind {
+    let mut link_kind = ObservedLinkKind::Other;
+    for attribute in attributes {
+        if let LinkAttribute::LinkInfo(infos) = attribute {
+            for info in infos {
+                link_kind = match info {
+                    LinkInfo::Kind(InfoKind::Wireguard) => ObservedLinkKind::WireGuard,
+                    LinkInfo::Kind(InfoKind::Other(kind)) if kind == "amneziawg" => {
+                        ObservedLinkKind::AmneziaWireGuard
+                    }
+                    _ => link_kind,
+                };
+            }
         }
+    }
+    link_kind
+}
+
+fn protocol_for_link_kind(kind: ObservedLinkKind) -> Option<DataplaneProtocol> {
+    match kind {
+        ObservedLinkKind::WireGuard => Some(DataplaneProtocol::WireGuard),
+        ObservedLinkKind::AmneziaWireGuard => Some(DataplaneProtocol::AmneziaWireGuard),
+        ObservedLinkKind::Other => None,
+    }
+}
+
+fn mutations_use_amnezia(mutations: &[Mutation]) -> bool {
+    mutations.iter().any(|mutation| {
+        matches!(
+            mutation,
+            Mutation::CreateAmneziaWireGuardLink { .. } | Mutation::ConfigureAmneziaProfile(_)
+        )
     })
 }
 
@@ -846,25 +948,19 @@ fn route_message(route: &ObservedRoute, ifindex: u32) -> Result<RouteMessage, Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wireguard::amnezia_uapi::AmneziaUapiError;
-    use crate::wireguard::WireGuardValidationError;
     use rtnetlink::RouteNextHopBuilder;
 
     #[test]
-    fn amnezia_uapi_failures_keep_their_category() {
+    fn link_kinds_select_their_generic_netlink_protocol_family() {
         assert_eq!(
-            amnezia_uapi_error(AmneziaUapiError::Rejected),
-            ReconcileError::WireGuard(WireGuardValidationError::KernelRejected)
+            protocol_for_link_kind(ObservedLinkKind::WireGuard),
+            Some(DataplaneProtocol::WireGuard)
         );
-        for error in [
-            AmneziaUapiError::Unavailable,
-            AmneziaUapiError::InvalidResponse,
-        ] {
-            assert_eq!(
-                amnezia_uapi_error(error),
-                ReconcileError::WireGuard(WireGuardValidationError::BackendFailure)
-            );
-        }
+        assert_eq!(
+            protocol_for_link_kind(ObservedLinkKind::AmneziaWireGuard),
+            Some(DataplaneProtocol::AmneziaWireGuard)
+        );
+        assert_eq!(protocol_for_link_kind(ObservedLinkKind::Other), None);
     }
 
     #[test]
@@ -885,13 +981,21 @@ mod tests {
     fn route_shape_classification_excludes_local_and_flags_unsupported_shapes() {
         let managed = 7;
         let supported = route_with_interface(managed);
-        assert_eq!(classify_route(&supported, managed), RouteShape::Supported);
+        assert_eq!(
+            classify_route(&supported, Some(managed)),
+            RouteShape::Supported
+        );
 
         let other_interface = route_with_interface(8);
         assert_eq!(
-            classify_route(&other_interface, managed),
+            classify_route(&other_interface, Some(managed)),
             RouteShape::Supported,
             "a supported route on another interface is observed for conflict detection"
+        );
+        assert_eq!(
+            classify_route(&other_interface, None),
+            RouteShape::Supported,
+            "an absent managed interface still observes host routes for conflicts"
         );
         let foreign_policy_table = RouteMessageBuilder::<IpAddr>::new()
             .destination_prefix(IpAddr::V4(Ipv4Addr::new(10, 12, 0, 0)), 24)
@@ -900,9 +1004,14 @@ mod tests {
             .table_id(100)
             .build();
         assert_eq!(
-            classify_route(&foreign_policy_table, managed),
+            classify_route(&foreign_policy_table, Some(managed)),
             RouteShape::Unrelated,
             "an unsupported shape on another interface does not block managed deletion"
+        );
+        assert_eq!(
+            classify_route(&foreign_policy_table, None),
+            RouteShape::Unrelated,
+            "no unsupported route can select an absent managed interface"
         );
 
         let local_table = RouteMessageBuilder::<IpAddr>::new()
@@ -912,7 +1021,7 @@ mod tests {
             .table_id(255)
             .build();
         assert_eq!(
-            classify_route(&local_table, managed),
+            classify_route(&local_table, Some(managed)),
             RouteShape::Unrelated,
             "local-table routes are excluded, not counted as unsupported"
         );
@@ -924,7 +1033,7 @@ mod tests {
             .table_id(100)
             .build();
         assert_eq!(
-            classify_route(&policy_table, managed),
+            classify_route(&policy_table, Some(managed)),
             RouteShape::Unsupported
         );
 
@@ -937,7 +1046,7 @@ mod tests {
             ])
             .build();
         assert_eq!(
-            classify_route(&multipath, managed),
+            classify_route(&multipath, Some(managed)),
             RouteShape::Unsupported,
             "multipath next hops select the interface and are still unsupported"
         );
@@ -947,7 +1056,7 @@ mod tests {
             .multipath(vec![RouteNextHopBuilder::new_ipv4().interface(9).build()])
             .build();
         assert_eq!(
-            classify_route(&multipath_other, managed),
+            classify_route(&multipath_other, Some(managed)),
             RouteShape::Unrelated
         );
 
@@ -956,7 +1065,7 @@ mod tests {
             .attributes
             .push(RouteAttribute::Metrics(Vec::new()));
         assert_eq!(
-            classify_route(&with_metrics, managed),
+            classify_route(&with_metrics, Some(managed)),
             RouteShape::Unsupported
         );
 
@@ -967,15 +1076,26 @@ mod tests {
             .priority(100)
             .build();
         assert_eq!(
-            classify_route(&with_priority, managed),
+            classify_route(&with_priority, Some(managed)),
             RouteShape::Unsupported
         );
 
         let mut non_unicast = route_with_interface(managed);
         non_unicast.header.kind = RouteType::Local;
         assert_eq!(
-            classify_route(&non_unicast, managed),
+            classify_route(&non_unicast, Some(managed)),
             RouteShape::Unsupported
+        );
+    }
+
+    #[test]
+    fn route_caps_report_overflow_instead_of_truncating() {
+        let mut count = 0;
+        assert!(check_route_cap(&mut count, 2).is_ok());
+        assert!(check_route_cap(&mut count, 2).is_ok());
+        assert_eq!(
+            check_route_cap(&mut count, 2),
+            Err(ReconcileError::ResourceLimitExceeded)
         );
     }
 }

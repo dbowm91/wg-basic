@@ -801,8 +801,9 @@ maintainer decision; there is no production key to custody.
 ### M004 updater qualification
 
 The installed CLI is `wg-basic update check`, `wg-basic update run`, and
-`wg-basic update recover`. `check` is read-only; `run` and `recover` require
-effective root and never invoke sudo. Production check/run authenticate
+`wg-basic update recover`. `check` is read-only but requires effective root on
+Linux because it validates the root-only installed receipt; `run` and
+`recover` require effective root and never invoke sudo. Production check/run authenticate
 releases with HTTPS plus manifest-bound SHA-256 integrity (checksums-only;
 `PRODUCTION_PUBLIC_KEY` remains unset). M004 transaction, enabled/disabled traffic, target, and
 operator-contract qualification is closed. Phase 10 lifecycle qualification

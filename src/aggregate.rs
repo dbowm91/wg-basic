@@ -59,6 +59,9 @@ pub enum IntentError {
 
     #[error("desired interface is invalid: {0}")]
     InvalidInterface(#[from] ReconcileError),
+
+    #[error("desired network policy is invalid: {0}")]
+    InvalidNetworkPolicy(#[from] crate::firewall::FirewallError),
 }
 
 /// One installation's network intent at one desired generation.
@@ -126,7 +129,13 @@ impl InstallationNetworkIntent {
         }
         self.desired_interface
             .validate()
-            .map_err(IntentError::InvalidInterface)
+            .map_err(IntentError::InvalidInterface)?;
+        if let Some(policy) = &self.network_policy {
+            policy
+                .validate(&self.desired_interface.interface)
+                .map_err(IntentError::InvalidNetworkPolicy)?;
+        }
+        Ok(())
     }
 }
 
@@ -293,6 +302,7 @@ impl AggregateCoordinator {
                 required_filter_rules: Vec::new(),
                 routed_lan: None,
                 gateway: None,
+                gateway_requires_nat: false,
                 observed_ipv4_forwarding: None,
                 observed_ipv6_forwarding: None,
             }
@@ -352,6 +362,17 @@ impl AggregateCoordinator {
         &self,
         intent: &InstallationNetworkIntent,
     ) -> Result<(ApplyReceipt, FirewallApplyReceipt, Option<AggregateLayer>), ApplyRejection> {
+        // Preflight the firewall layer before mutating the interface so a
+        // policy or backend refusal cannot leave a half-applied generation.
+        if intent.manage_firewall {
+            self.firewall
+                .plan(
+                    intent.installation_id,
+                    &intent.desired_interface.interface,
+                    intent.network_policy.as_ref(),
+                )
+                .map_err(ApplyRejection::Firewall)?;
+        }
         let interface = self
             .reconciliation
             .apply(&intent.desired_interface)
@@ -722,6 +743,70 @@ mod tests {
                 ReconcileError::InvalidDesiredState
             ))
         ));
+    }
+
+    #[test]
+    fn invalid_network_policies_are_refused_before_any_privileged_call() {
+        fn check(name: &str, mutate: impl FnOnce(&mut DesiredNetworkPolicy)) {
+            let mut intent = present_intent();
+            mutate(intent.network_policy.as_mut().unwrap());
+            assert!(
+                matches!(
+                    intent.validate(),
+                    Err(IntentError::InvalidNetworkPolicy(
+                        crate::firewall::FirewallError::InvalidPolicy
+                    ))
+                ),
+                "{name}"
+            );
+            let coordinator = AggregateCoordinator::new();
+            assert!(
+                matches!(
+                    coordinator.apply(&intent),
+                    Err(ApplyRejection::InvalidIntent(
+                        IntentError::InvalidNetworkPolicy(
+                            crate::firewall::FirewallError::InvalidPolicy
+                        )
+                    ))
+                ),
+                "{name}"
+            );
+            assert!(
+                coordinator.accepted.lock().unwrap().generation.is_none(),
+                "{name}: a refused intent must not record an accepted generation"
+            );
+        }
+
+        check("empty source prefixes", |policy| {
+            policy.source_prefixes.clear()
+        });
+        check("duplicate source prefixes", |policy| {
+            policy
+                .source_prefixes
+                .push(policy.source_prefixes[0].clone())
+        });
+        check("egress equals policy interface", |policy| {
+            policy.egress_interface = "wg0".parse().unwrap()
+        });
+        check("host-only with forwarding", |policy| {
+            policy.mode = crate::domain::NetworkPolicyMode::HostOnly
+        });
+        check("gateway with destinations", |policy| {
+            policy.destination_prefixes =
+                vec![NetworkPrefix::new("192.168.9.0/24".parse().unwrap())]
+        });
+        check("tunnel ingress without matching source", |policy| {
+            policy.tunnel_ingress = vec![crate::domain::TunnelIngressPolicy {
+                interface: "wg0".parse().unwrap(),
+                source_prefixes: vec![NetworkPrefix::new("10.9.0.0/24".parse().unwrap())],
+            }]
+        });
+        check("host-only with masquerade", |policy| {
+            policy.mode = crate::domain::NetworkPolicyMode::HostOnly;
+            policy.ipv4_forwarding = Ipv4Forwarding::NotRequired;
+            policy.ipv6_forwarding = Ipv6Forwarding::NotRequired;
+            policy.nat = NatMode::Masquerade;
+        });
     }
 
     #[test]

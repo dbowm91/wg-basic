@@ -1,4 +1,6 @@
 use super::*;
+use crate::domain::{AmneziaInterfaceProfile, DataplaneProtocol};
+use crate::wireguard::amnezia::AmneziaWireguardHandle;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use nl_wireguard::{
     new_connection, WireguardHandle, WireguardParsed, WireguardParsedPeerFlags, WireguardPeerParsed,
@@ -7,36 +9,90 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     str::FromStr,
 };
+use tokio::task::JoinHandle;
 use zeroize::Zeroize;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WireGuardBackend;
 
+/// Protocol-selected generic-netlink handle. Stock WireGuard uses family
+/// `wireguard` version 1; AmneziaWG uses family `amneziawg` version 3.
+pub(crate) enum KernelWireguardHandle {
+    WireGuard(WireguardHandle),
+    AmneziaWireGuard(AmneziaWireguardHandle),
+}
+
+impl KernelWireguardHandle {
+    pub(crate) async fn connect(
+        protocol: DataplaneProtocol,
+    ) -> Result<(JoinHandle<()>, Self), WireGuardValidationError> {
+        match protocol {
+            DataplaneProtocol::WireGuard => {
+                let (connection, handle, _) = new_connection().map_err(classify_io_error)?;
+                let join = tokio::spawn(connection);
+                Ok((join, Self::WireGuard(handle)))
+            }
+            DataplaneProtocol::AmneziaWireGuard => {
+                let (join, handle) = AmneziaWireguardHandle::connect().await?;
+                Ok((join, Self::AmneziaWireGuard(handle)))
+            }
+        }
+    }
+
+    async fn get_by_name(
+        &mut self,
+        interface: &str,
+    ) -> Result<WireguardParsed, WireGuardValidationError> {
+        match self {
+            Self::WireGuard(handle) => handle
+                .get_by_name(interface)
+                .await
+                .map_err(classify_netlink_error),
+            Self::AmneziaWireGuard(handle) => handle.get_by_name(interface).await,
+        }
+    }
+
+    async fn set(&mut self, parsed: WireguardParsed) -> Result<(), WireGuardValidationError> {
+        match self {
+            Self::WireGuard(handle) => handle.set(parsed).await.map_err(classify_netlink_error),
+            Self::AmneziaWireGuard(handle) => handle.set(parsed).await,
+        }
+    }
+
+    async fn set_amnezia_profile(
+        &mut self,
+        interface: &InterfaceName,
+        profile: &AmneziaInterfaceProfile,
+    ) -> Result<(), WireGuardValidationError> {
+        match self {
+            Self::AmneziaWireGuard(handle) => handle.set_profile(interface.as_str(), profile).await,
+            Self::WireGuard(_) => Err(WireGuardValidationError::UnsupportedBackend),
+        }
+    }
+}
+
 impl WireGuardBackend {
     pub fn observe_device(
         &self,
         interface: &InterfaceName,
+        protocol: DataplaneProtocol,
     ) -> Result<ObservedWireGuardDevice, WireGuardValidationError> {
         let runtime = backend_runtime()?;
         runtime.block_on(async {
-            let (connection, mut handle, _) = new_connection().map_err(classify_io_error)?;
-            let _connection = tokio::spawn(connection);
-            let mut parsed = get_device(&mut handle, interface).await?;
-            let observed = convert_observed(interface.clone(), &parsed);
-            zeroize_kernel_secrets(&mut parsed);
-            observed
+            let (_connection, mut handle) = KernelWireguardHandle::connect(protocol).await?;
+            observe_device_with_handle(interface, &mut handle).await
         })
     }
 
     pub fn apply_patch(
         &self,
         interface: &InterfaceName,
+        protocol: DataplaneProtocol,
         patch: WireGuardDevicePatch,
     ) -> Result<WireGuardApplyReceipt, WireGuardValidationError> {
         let runtime = backend_runtime()?;
         runtime.block_on(async {
-            let (connection, mut handle, _) = new_connection().map_err(classify_io_error)?;
-            let _connection = tokio::spawn(connection);
+            let (_connection, mut handle) = KernelWireguardHandle::connect(protocol).await?;
             let disposition =
                 apply_patches_with_handle(interface, std::slice::from_ref(&patch), &mut handle)
                     .await?;
@@ -71,7 +127,7 @@ fn validate_patches(
 pub(crate) async fn apply_patches_with_handle_indexed(
     interface: &InterfaceName,
     patches: &[WireGuardDevicePatch],
-    handle: &mut WireguardHandle,
+    handle: &mut KernelWireguardHandle,
 ) -> Result<ApplyDisposition, (usize, WireGuardValidationError)> {
     if patches.is_empty() {
         return Ok(ApplyDisposition::NoChange);
@@ -107,7 +163,7 @@ pub(crate) async fn apply_patches_with_handle_indexed(
         if let Err(error) = handle.set(partial).await {
             zeroize_kernel_secrets(&mut observed);
             zeroize_kernel_secrets(&mut simulated);
-            return Err((index, classify_netlink_error(error)));
+            return Err((index, error));
         }
         applied_any = true;
     }
@@ -124,7 +180,7 @@ pub(crate) async fn apply_patches_with_handle_indexed(
 pub(crate) async fn apply_patches_with_handle(
     interface: &InterfaceName,
     patches: &[WireGuardDevicePatch],
-    handle: &mut WireguardHandle,
+    handle: &mut KernelWireguardHandle,
 ) -> Result<ApplyDisposition, WireGuardValidationError> {
     apply_patches_with_handle_indexed(interface, patches, handle)
         .await
@@ -140,7 +196,7 @@ fn backend_runtime() -> Result<tokio::runtime::Runtime, WireGuardValidationError
 
 pub(crate) async fn observe_device_with_handle(
     interface: &InterfaceName,
-    handle: &mut WireguardHandle,
+    handle: &mut KernelWireguardHandle,
 ) -> Result<ObservedWireGuardDevice, WireGuardValidationError> {
     let mut parsed = get_device(handle, interface).await?;
     let observed = convert_observed(interface.clone(), &parsed);
@@ -148,14 +204,25 @@ pub(crate) async fn observe_device_with_handle(
     observed
 }
 
+/// Applies the bounded AmneziaWG profile through the AmneziaWG family.
+pub(crate) async fn apply_amnezia_profile_with_handle(
+    interface: &InterfaceName,
+    profile: &AmneziaInterfaceProfile,
+    handle: &mut KernelWireguardHandle,
+) -> Result<(), WireGuardValidationError> {
+    handle.set_amnezia_profile(interface, profile).await
+}
+
+pub(crate) fn amneziawg_family_available() -> Result<bool, WireGuardValidationError> {
+    let runtime = backend_runtime()?;
+    runtime.block_on(crate::wireguard::amnezia::family_available())
+}
+
 async fn get_device(
-    handle: &mut WireguardHandle,
+    handle: &mut KernelWireguardHandle,
     interface: &InterfaceName,
 ) -> Result<WireguardParsed, WireGuardValidationError> {
-    handle
-        .get_by_name(interface.as_str())
-        .await
-        .map_err(classify_netlink_error)
+    handle.get_by_name(interface.as_str()).await
 }
 
 fn classify_io_error(error: std::io::Error) -> WireGuardValidationError {

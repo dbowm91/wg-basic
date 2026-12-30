@@ -1,6 +1,6 @@
 use crate::{
     aggregate::{AggregateLayer, AggregateStatus, InstallationNetworkIntent},
-    domain::{DesiredGeneration, InstallationId, InterfaceName},
+    domain::{DataplaneProtocol, DesiredGeneration, InstallationId, InterfaceName},
     firewall::{DesiredNetworkPolicy, FirewallApplyReceipt, FirewallPlanSummary},
     reconcile::{ApplyReceipt, DesiredManagedInterface, ReconcilePlanSummary},
     wireguard::{ObservedWireGuardDevice, WireGuardApplyReceipt, WireGuardDevicePatch},
@@ -29,9 +29,13 @@ pub enum RequestOperation {
     InspectCapabilities,
     ObserveWireGuardDevice {
         interface: InterfaceName,
+        #[serde(default)]
+        dataplane_protocol: DataplaneProtocol,
     },
     ApplyWireGuardDevice {
         interface: InterfaceName,
+        #[serde(default)]
+        dataplane_protocol: DataplaneProtocol,
         patch: WireGuardDevicePatch,
     },
     PlanManagedInterface {
@@ -237,6 +241,7 @@ mod tests {
             request_id: 8,
             operation: RequestOperation::ApplyWireGuardDevice {
                 interface: "wg0".parse().unwrap(),
+                dataplane_protocol: DataplaneProtocol::WireGuard,
                 patch: WireGuardDevicePatch {
                     private_key: crate::wireguard::FieldUpdate::Set(
                         crate::domain::PrivateKey::new(private_key.clone()).unwrap(),

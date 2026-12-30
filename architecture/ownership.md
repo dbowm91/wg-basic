@@ -206,17 +206,18 @@ rather than only that something converged.
 The `anchor`, `nat-anchor`, and `load anchor` lines in the administrator's
 `/etc/pf.conf` are the **administrator's**. The product never writes them,
 never edits them, and never reorders them; they are the attachment the
-product reads to decide whether its own anchor is in effect, in both rule
-classes.
+product reads to decide whether its own anchor is in effect, in every rule
+class the policy requires (both classes for a masquerading gateway; the filter
+class alone for a forward-only gateway).
 
 A missing or incomplete attachment is therefore a **degraded state with an
 actionable error**, not something the product writes itself. The plan's
 verdict is `GatewayVerdict::AttachmentMissing` (`attachment_missing`), the
 failure it reports is `FirewallFailure::GatewayAttachmentMissing`, and the
 refusal it returns is `FirewallError::GatewayAttachmentMissing`; the doctor
-names the three lines the administrator has to add and the file that has to
-exist before the parent is loaded. The product repairs the administrator's
-configuration for nobody.
+names the lines the administrator has to add for the policy's required rule
+classes and the file that has to exist before the parent is loaded. The
+product repairs the administrator's configuration for nobody.
 
 ## Windows gateway ownership (M005)
 

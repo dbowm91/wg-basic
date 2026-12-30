@@ -721,6 +721,11 @@ impl EnforcementState {
 pub struct ProductMutationReceipt {
     pub generation: DesiredGeneration,
     pub enforcement: EnforcementState,
+    /// Whether a fresh attempt could plausibly converge this enforcement.
+    ///
+    /// Carried separately from the operator-facing category because the same
+    /// category covers both retryable and fail-fast causes.
+    retryable: bool,
 }
 
 impl ProductMutationReceipt {
@@ -728,6 +733,7 @@ impl ProductMutationReceipt {
         Self {
             generation,
             enforcement: EnforcementState::Converged,
+            retryable: false,
         }
     }
 
@@ -735,19 +741,30 @@ impl ProductMutationReceipt {
         Self {
             generation,
             enforcement: EnforcementState::Pending,
+            retryable: true,
         }
     }
 
-    pub fn degraded(generation: DesiredGeneration, category: DegradedCategory) -> Self {
+    pub fn degraded(
+        generation: DesiredGeneration,
+        category: DegradedCategory,
+        retryable: bool,
+    ) -> Self {
         Self {
             generation,
             enforcement: EnforcementState::Degraded(category),
+            retryable,
         }
     }
 
     /// Whether the kernel is confirmed to match the committed generation.
     pub fn is_enforced(self) -> bool {
         self.enforcement.is_converged()
+    }
+
+    /// Whether a later background attempt may still converge this receipt.
+    pub fn is_retryable(self) -> bool {
+        self.retryable
     }
 }
 
@@ -861,14 +878,23 @@ mod tests {
         let receipt = ProductMutationReceipt::degraded(
             DesiredGeneration::new(7).unwrap(),
             DegradedCategory::BackendUnreachable,
+            true,
         );
         assert_eq!(receipt.generation, DesiredGeneration::new(7).unwrap());
         assert!(!receipt.is_enforced());
+        assert!(receipt.is_retryable());
         assert_eq!(
             receipt.enforcement.degraded_category(),
             Some(DegradedCategory::BackendUnreachable)
         );
         assert!(ProductMutationReceipt::converged(receipt.generation).is_enforced());
+        assert!(!ProductMutationReceipt::converged(receipt.generation).is_retryable());
+        let refused = ProductMutationReceipt::degraded(
+            receipt.generation,
+            DegradedCategory::BackendRefused,
+            false,
+        );
+        assert!(!refused.is_retryable(), "same category, fail-fast cause");
     }
 
     #[test]
@@ -880,10 +906,11 @@ mod tests {
             "\"reconcile_unavailable\""
         );
         let receipt =
-            ProductMutationReceipt::degraded(DesiredGeneration::new(3).unwrap(), category);
+            ProductMutationReceipt::degraded(DesiredGeneration::new(3).unwrap(), category, false);
         assert_eq!(
             receipt.enforcement.degraded_category(),
             Some(DegradedCategory::ReconcileUnavailable)
         );
+        assert!(!receipt.is_retryable());
     }
 }

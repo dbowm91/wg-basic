@@ -46,7 +46,7 @@ The same coordinator serves startup and any in-process mutation, so there is exa
 - once an apply has been claimed, a newer generation **waits**;
 - when the apply finishes, the latest state is reconciled immediately.
 
-There is no unbounded per-write task and no background timer. Shutdown or cancellation at any point leaves the database holding a complete, recoverable desired generation.
+There is no unbounded per-write task. The management worker has one bounded timer for client-expiry deadlines and one bounded background retry for a committed generation whose enforcement outcome is retryable (see below); both run on the single worker thread, so applies never overlap. Shutdown or cancellation at any point leaves the database holding a complete, recoverable desired generation.
 
 ## Reconcile-on-write and two distinct statuses
 
@@ -72,7 +72,9 @@ Retryable failures get at most `MAX_TRANSIENT_RETRIES` attempts with a short fix
 
 The `netd` reply is preserved across the transport boundary. The protocol client stores the wire `ProtocolError` as the payload of the returned `io::Error` and keeps the historical `io::ErrorKind` mapping, so management classifies on what `netd` actually said instead of guessing from a lossy transport kind. This is why a foreign owner tag is diagnosed as a conflict rather than being retried as if `netd` were merely absent.
 
-There is deliberately **no** permanent high-frequency reconciliation loop in the management role. A future service manager may restart the process; that is the recovery mechanism, and it must not be built here.
+After a committed mutation or an expiry commit, the worker reconciles inline within the reply budget or the expiry path's bounded background budget. If enforcement is not converged, the receipt carries the bounded degraded category and an explicit retryability fact: `BackendUnavailable`, `PartialFailure`, `VerificationFailed`, and `FailedBeforeMutation` are retryable, while `StateConflict`, `Unauthorized`, `Rejected`, `Superseded`, and non-backend reconcile faults (`ReconcileUnavailable`) are fail-fast. A retryable outcome schedules one background attempt two seconds later; a converged or non-retryable outcome clears the pending retry, so a permanent conflict cannot drive an endless loop. Each background attempt is bounded by a 30-second wall-clock budget and runs on the single worker thread, so background retries and expiry reconciles never overlap.
+
+There is deliberately **no** permanent high-frequency reconciliation loop in the management role; the retry wake is a bounded response to a retryable committed outcome, not a poll. A future service manager may restart the process; that is the recovery mechanism, and it must not be built here.
 
 The privileged authority has one narrower exception, described below: it supervises the helper process it spawned. That is supervision of a child it owns, not a loop that decides whether the desired state changed.
 

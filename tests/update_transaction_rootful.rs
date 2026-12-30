@@ -626,6 +626,7 @@ impl TrafficClient {
             &socket,
             RequestOperation::ApplyWireGuardDevice {
                 interface,
+                dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
                 patch: WireGuardDevicePatch {
                     private_key: FieldUpdate::Set(private_key),
                     listen_port: FieldUpdate::Set(51821),
@@ -664,6 +665,7 @@ impl TrafficClient {
             &socket,
             RequestOperation::ObserveWireGuardDevice {
                 interface: interface.clone(),
+                dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
             },
             9802,
         )
@@ -696,6 +698,7 @@ impl TrafficClient {
                 &socket,
                 RequestOperation::ObserveWireGuardDevice {
                     interface: interface.clone(),
+                    dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
                 },
                 9802,
             )

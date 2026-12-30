@@ -316,6 +316,7 @@ fn install_client(
         socket,
         RequestOperation::ApplyWireGuardDevice {
             interface: interface.clone(),
+            dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
             patch: WireGuardDevicePatch {
                 private_key: FieldUpdate::Set(private_key),
                 listen_port: FieldUpdate::Set(51821),
@@ -349,6 +350,7 @@ fn require_handshake(namespace: &Namespace, socket: &Path) {
         socket,
         RequestOperation::ObserveWireGuardDevice {
             interface: "wg-client".parse().unwrap(),
+            dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
         },
         9702,
     )
@@ -368,6 +370,7 @@ fn require_handshake(namespace: &Namespace, socket: &Path) {
             socket,
             RequestOperation::ObserveWireGuardDevice {
                 interface: "wg-client".parse().unwrap(),
+                dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
             },
             9702,
         )

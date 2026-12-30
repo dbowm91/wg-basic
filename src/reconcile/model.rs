@@ -216,9 +216,12 @@ pub struct ObservedManagedInterface {
     pub admin_up: Option<bool>,
     pub link_mtu: Option<u16>,
     pub addresses: Vec<IpNet>,
-    /// Main-table unicast routes that use this interface.
+    /// Supported main-table unicast routes observed on the host, including
+    /// routes on other interfaces so that a same-destination conflict is
+    /// visible to the planner.
     pub routes: Vec<ObservedRoute>,
-    /// Routes using this interface that are outside the supported ownership shape.
+    /// Routes selecting this managed interface that are outside the supported
+    /// ownership shape.
     pub unsupported_route_count: usize,
     /// The kernel interface alias (`IFLA_IFALIAS`), which carries the durable
     /// owner tag when this link is owned by wg-basic.

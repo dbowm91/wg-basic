@@ -186,7 +186,10 @@ impl Namespace {
         let name: wg_basic::domain::InterfaceName = interface.parse().expect("interface name");
         match wg_basic::protocol::request(
             socket,
-            RequestOperation::ObserveWireGuardDevice { interface: name },
+            RequestOperation::ObserveWireGuardDevice {
+                interface: name,
+                dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
+            },
             9001,
         ) {
             Ok(ResponseBody::WireGuardDevice(device)) => device
@@ -207,6 +210,7 @@ impl Namespace {
             socket,
             RequestOperation::ObserveWireGuardDevice {
                 interface: interface.parse().unwrap(),
+                dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
             },
             9002,
         ) {
@@ -867,6 +871,7 @@ async fn exported_client_config_establishes_a_real_kernel_handshake() {
         client_scratch.netd_socket(),
         RequestOperation::ApplyWireGuardDevice {
             interface: interface.clone(),
+            dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
             patch: WireGuardDevicePatch {
                 private_key: FieldUpdate::Set(private_key),
                 listen_port: FieldUpdate::Set(51821),
@@ -1052,6 +1057,7 @@ async fn exported_client_config_establishes_a_real_kernel_handshake() {
             client_scratch.netd_socket(),
             RequestOperation::ApplyWireGuardDevice {
                 interface: "wg-client".parse().unwrap(),
+                dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
                 patch: WireGuardDevicePatch {
                     private_key: FieldUpdate::Keep,
                     listen_port: FieldUpdate::Keep,
@@ -1208,6 +1214,7 @@ async fn exported_client_config_establishes_a_real_kernel_handshake() {
             client_scratch.netd_socket(),
             RequestOperation::ApplyWireGuardDevice {
                 interface: "wg-client".parse().unwrap(),
+                dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
                 patch: WireGuardDevicePatch {
                     private_key: FieldUpdate::Keep,
                     listen_port: FieldUpdate::Keep,
@@ -1378,6 +1385,7 @@ async fn exported_client_config_establishes_a_real_kernel_handshake() {
         installation.scratch.netd_socket(),
         RequestOperation::ApplyWireGuardDevice {
             interface: "wg0".parse().unwrap(),
+            dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
             patch: WireGuardDevicePatch {
                 private_key: FieldUpdate::Keep,
                 listen_port: FieldUpdate::Keep,
@@ -1471,6 +1479,7 @@ async fn exported_client_config_establishes_a_real_kernel_handshake() {
         installation.scratch.netd_socket(),
         RequestOperation::ApplyWireGuardDevice {
             interface: "wg0".parse().unwrap(),
+            dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
             patch: WireGuardDevicePatch {
                 private_key: FieldUpdate::Keep,
                 listen_port: FieldUpdate::Keep,
@@ -1492,6 +1501,7 @@ async fn exported_client_config_establishes_a_real_kernel_handshake() {
         installation.scratch.netd_socket(),
         RequestOperation::ApplyWireGuardDevice {
             interface: "wg0".parse().unwrap(),
+            dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
             patch: WireGuardDevicePatch {
                 private_key: FieldUpdate::Keep,
                 listen_port: FieldUpdate::Keep,

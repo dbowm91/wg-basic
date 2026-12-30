@@ -166,6 +166,7 @@ fn apply(
         netd.socket(),
         RequestOperation::ApplyWireGuardDevice {
             interface: interface.clone(),
+            dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
             patch,
         },
         300,
@@ -182,6 +183,7 @@ fn observe(netd: &Netd, interface: &InterfaceName) -> wg_basic::wireguard::Obser
         netd.socket(),
         RequestOperation::ObserveWireGuardDevice {
             interface: interface.clone(),
+            dataplane_protocol: wg_basic::domain::DataplaneProtocol::WireGuard,
         },
         301,
     )

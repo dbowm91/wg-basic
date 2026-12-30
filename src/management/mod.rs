@@ -41,9 +41,12 @@
 //! are not retryable without an operator or state change, so they fail fast and
 //! preserve the desired state. The same is true for refusals: an unauthorized
 //! caller or an unsupported backend is diagnosed, not retried. There is
-//! deliberately no permanent high-frequency reconciliation loop. Client expiry
-//! waits, at most, until the next stored deadline and does not wait at all
-//! when no deadline is stored.
+//! deliberately no permanent high-frequency reconciliation loop: transient
+//! backend and partial-apply outcomes may schedule one bounded background
+//! retry on the worker thread, and fail-fast conflicts and refusals clear it.
+//! Client expiry waits at most until the next upcoming stored deadline (or one
+//! second while an enabled client is overdue) and does not wait when no stored
+//! deadline can still cause work.
 //!
 //! # Privilege
 //!

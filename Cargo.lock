@@ -738,6 +738,7 @@ dependencies = [
  "netlink-packet-generic",
  "netlink-proto",
  "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]
@@ -1791,10 +1792,14 @@ dependencies = [
  "eggup-eggpack",
  "eggup-service",
  "futures-util",
+ "genetlink",
  "getrandom 0.3.4",
  "ipnet",
  "minisign",
  "minisign-verify",
+ "netlink-packet-core",
+ "netlink-packet-generic",
+ "netlink-packet-wireguard",
  "nix 0.30.1",
  "nl-wireguard",
  "qrcodegen",

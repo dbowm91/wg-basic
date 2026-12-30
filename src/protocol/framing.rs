@@ -14,10 +14,10 @@ pub const FRAME_READ_DEADLINE: Duration = Duration::from_secs(10);
 ///
 /// This is a client-side liveness bound, not the server's slow-peer bound. An
 /// apply can legitimately run for several seconds per operation (nft is bounded
-/// at 5s per invocation, pfctl at 10s per invocation across several calls,
-/// Amnezia UAPI at 5s, helper waits at 5s + 5s), and a cycle may touch multiple
-/// interfaces. Timing out before the server's own bounds would turn a healthy
-/// but slow apply into an unknown outcome.
+/// at 5s per invocation, pfctl at 10s per invocation across several calls, and
+/// helper waits are 5s + 5s), and a cycle may touch multiple interfaces.
+/// Timing out before the server's own bounds would turn a healthy but slow
+/// apply into an unknown outcome.
 pub const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
@@ -29,7 +29,19 @@ pub fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
 /// Client response reads keep [`read_frame`]: an apply can legitimately run
 /// longer than this budget, so only the server bounds request framing this way.
 pub fn read_frame_within(reader: &mut impl Read, budget: Duration) -> io::Result<Vec<u8>> {
-    read_frame_by(reader, Some(Instant::now() + budget))
+    read_frame_before(reader, Instant::now().checked_add(budget))
+}
+
+/// Reads one frame under an absolute deadline already computed by the caller.
+///
+/// A protocol client passes the same deadline it used for connect and write, so
+/// the whole request shares one wall-clock budget instead of restarting it per
+/// transport operation.
+pub(crate) fn read_frame_before(
+    reader: &mut impl Read,
+    deadline: Option<Instant>,
+) -> io::Result<Vec<u8>> {
+    read_frame_by(reader, deadline)
 }
 
 fn read_frame_by(reader: &mut impl Read, deadline: Option<Instant>) -> io::Result<Vec<u8>> {
@@ -101,6 +113,19 @@ fn frame_deadline_exceeded() -> io::Error {
 }
 
 pub fn write_frame(writer: &mut impl Write, payload: &[u8]) -> io::Result<()> {
+    write_frame_before(writer, payload, None)
+}
+
+/// Writes one frame under an absolute deadline.
+///
+/// A partial write can consume the whole budget; every later write then sees
+/// no remaining time and fails with `TimedOut` instead of restarting the
+/// transport timeout.
+pub(crate) fn write_frame_before(
+    writer: &mut impl Write,
+    payload: &[u8],
+    deadline: Option<Instant>,
+) -> io::Result<()> {
     if payload.is_empty() || payload.len() > MAX_FRAME_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -109,8 +134,54 @@ pub fn write_frame(writer: &mut impl Write, payload: &[u8]) -> io::Result<()> {
     }
     let size = u32::try_from(payload.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid protocol frame size"))?;
-    writer.write_all(&size.to_be_bytes())?;
-    writer.write_all(payload)
+    write_all_before(writer, &size.to_be_bytes(), deadline)?;
+    write_all_before(writer, payload, deadline)
+}
+
+fn write_all_before(
+    writer: &mut impl Write,
+    mut buffer: &[u8],
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    while !buffer.is_empty() {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(frame_write_deadline_exceeded());
+        }
+        match writer.write(buffer) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ))
+            }
+            Ok(written) => {
+                buffer = &buffer[written..];
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) && !buffer.is_empty()
+                {
+                    return Err(frame_write_deadline_exceeded());
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if deadline.is_some()
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                return Err(frame_write_deadline_exceeded());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn frame_write_deadline_exceeded() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "protocol frame write deadline exceeded",
+    )
 }
 
 #[cfg(test)]
@@ -175,6 +246,32 @@ mod tests {
         let error = read_frame_within(&mut reader, Duration::from_millis(40)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(reader.delivered < 4, "the deadline must fire mid-frame");
+    }
+
+    #[test]
+    fn a_trickling_writer_is_bounded_by_the_total_deadline() {
+        struct Trickle {
+            written: usize,
+        }
+        impl Write for Trickle {
+            fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(15));
+                let take = buffer.len().min(1);
+                self.written += take;
+                Ok(take)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = Trickle { written: 0 };
+        let deadline = Instant::now().checked_add(Duration::from_millis(100));
+        let error = write_frame_before(&mut writer, &[0u8; 32], deadline).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            writer.written < 36,
+            "the deadline must fire before the whole frame is written"
+        );
     }
 
     #[test]

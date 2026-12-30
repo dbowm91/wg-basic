@@ -14,6 +14,22 @@ M003 selects [`nl-wireguard`](https://crates.io/crates/nl-wireguard) 0.3.0, an M
 
 References: [nl-wireguard API](https://docs.rs/nl-wireguard/latest/nl_wireguard/), [DefGuard crate metadata](https://crates.io/crates/defguard_wireguard_rs), [`wireguard-control` crate metadata](https://crates.io/crates/wireguard-control), [netlink-packet-wireguard](https://docs.rs/netlink-packet-wireguard/latest/netlink_packet_wireguard/), and [nlink crate metadata](https://crates.io/crates/nlink).
 
+## Linux AmneziaWG family
+
+AmneziaWG interfaces use a separate generic-netlink family: the kernel module
+registers `amneziawg` version 3, not the stock `wireguard` version 1 family.
+`src/wireguard/amnezia.rs` is a typed client over that family built on
+`genetlink` and `netlink-packet-wireguard`: it carries the stock WireGuard
+device/peer message under the AmneziaWG family header and adds the bounded
+profile attributes JC/JMIN/JMAX and S1–S4 (native-endian `u16`) and H1–H4
+(native-endian `u64`). Linux reconciliation and management telemetry select the
+family from the interface's dataplane protocol; the capability snapshot reports
+`amneziawg_kernel` available only when the family resolves. No `awg` subprocess
+and no userspace UAPI socket are involved. Profile fields are applied through
+the family; the current observation shape does not return them, so the
+process-local write cache records an applied profile until the interface is
+recreated or netd restarts.
+
 ## M003 contract
 
 `WireGuardBackend` operates on an existing named WireGuard device. It does not create/delete links, set link addresses, install routes, configure firewall policy, or call `wg`, `wg-quick`, or `ip`. Because the selected WireGuard-only API cannot report link kind, a missing device and a non-WireGuard device map to the same safe `not_found` category *at this layer*; the reconciliation engine above it resolves the distinction authoritatively from RTNETLINK and reports a same-name untagged link as a conflict.

@@ -145,8 +145,10 @@ impl DesiredNetworkPolicy {
         if self.tunnel_ingress.is_empty() {
             return Ok(());
         }
-        if self.mode != NetworkPolicyMode::Gateway
-            || self.tunnel_ingress.len() > MAX_TUNNEL_INGRESS_INTERFACES
+        if !matches!(
+            self.mode,
+            NetworkPolicyMode::HostOnly | NetworkPolicyMode::Gateway
+        ) || self.tunnel_ingress.len() > MAX_TUNNEL_INGRESS_INTERFACES
         {
             return Err(FirewallError::InvalidPolicy);
         }
@@ -180,6 +182,15 @@ impl DesiredNetworkPolicy {
                 {
                     return Err(FirewallError::InvalidPolicy);
                 }
+            }
+        }
+        for prefix in self.sorted_allowed_prefixes() {
+            if !self
+                .tunnel_ingress
+                .iter()
+                .any(|entry| entry.source_prefixes.contains(prefix))
+            {
+                return Err(FirewallError::InvalidPolicy);
             }
         }
         Ok(())
@@ -461,12 +472,13 @@ pub enum GatewayVerdict {
     /// The host's global forwarding is not enabled for a family the policy
     /// requires.
     ForwardingDisabled,
-    /// The administrator's parent does not invoke the managed anchor in both
-    /// rule classes.
+    /// The administrator's parent does not invoke the managed anchor in every
+    /// rule class the policy requires.
     ///
     /// The filter class and the NAT class are verified independently, exactly
     /// as the attachment verifier does, and a parent that invokes only one of
-    /// them never satisfies the requirement for both.
+    /// them never satisfies a requirement for both. A forward-only gateway
+    /// requires only the filter class.
     AttachmentMissing,
     /// The managed anchor's filter rules are not the rendered policy.
     FilterDrift,
@@ -518,6 +530,15 @@ pub struct FirewallPlanSummary {
     /// prerequisite instead of reporting a bare failure.
     #[serde(default)]
     pub gateway: Option<GatewayVerdict>,
+    /// Whether the gateway policy requires the NAT table's parent to invoke
+    /// the managed anchor.
+    ///
+    /// A masquerading gateway needs both rule classes; a forward-only gateway
+    /// needs only the filter class. Diagnostics condition their attachment
+    /// instructions on this so a forward-only gateway is not told to add a
+    /// NAT anchor it does not use.
+    #[serde(default)]
+    pub gateway_requires_nat: bool,
     /// IPv4 forwarding as last read. `None` means the read did not happen.
     #[serde(default)]
     pub observed_ipv4_forwarding: Option<bool>,
@@ -545,8 +566,8 @@ pub enum FirewallFailure {
     RouteConflict,
     /// The approved destinations are not reachable through the declared egress.
     UnsupportedTopology,
-    /// The administrator's parent does not invoke the managed anchor in both
-    /// rule classes.
+    /// The administrator's parent does not invoke the managed anchor in every
+    /// required rule class.
     GatewayAttachmentMissing,
     /// The managed anchor's NAT rules are not the rendered policy.
     NatDrift,
@@ -598,7 +619,7 @@ pub enum FirewallError {
     RouteConflict,
     #[error("the approved destinations are not reachable through the declared egress interface")]
     UnsupportedTopology,
-    #[error("the administrator's PF configuration does not invoke the installation anchor in both rule classes")]
+    #[error("the administrator's PF configuration does not invoke the installation anchor in every required rule class")]
     GatewayAttachmentMissing,
     #[error("the managed anchor's NAT rules do not match the rendered policy")]
     NatDrift,
@@ -795,17 +816,31 @@ mod tests {
         host_only.mode = NetworkPolicyMode::HostOnly;
         host_only.ipv4_forwarding = Ipv4Forwarding::NotRequired;
         host_only.nat = NatMode::Disabled;
+        assert!(
+            host_only.validate(&interface).is_ok(),
+            "a host-only policy may bind per-interface ingress entries"
+        );
+
+        let mut uncovered = valid.clone();
+        uncovered
+            .source_prefixes
+            .push("10.20.0.0/24".parse().unwrap());
         assert_eq!(
-            host_only.validate(&interface),
-            Err(FirewallError::InvalidPolicy)
+            uncovered.validate(&interface),
+            Err(FirewallError::InvalidPolicy),
+            "every active source prefix must be covered by an ingress entry"
         );
 
         let mut ipv6 = fixture().1;
         ipv6.source_prefixes.push("fd00::/64".parse().unwrap());
         ipv6.tunnel_ingress = vec![crate::domain::TunnelIngressPolicy {
             interface: "wg0".parse().unwrap(),
-            source_prefixes: vec!["fd00::/64".parse().unwrap()],
+            source_prefixes: vec!["10.8.0.0/24".parse().unwrap()],
         }];
+        assert_eq!(ipv6.validate(&interface), Err(FirewallError::InvalidPolicy));
+        ipv6.tunnel_ingress[0]
+            .source_prefixes
+            .push("fd00::/64".parse().unwrap());
         assert_eq!(ipv6.validate(&interface), Err(FirewallError::InvalidPolicy));
         ipv6.ipv6_forwarding = Ipv6Forwarding::Required;
         assert!(ipv6.validate(&interface).is_ok());

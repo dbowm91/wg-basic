@@ -275,8 +275,13 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
             let _ = wg_basic_win32_sys::delete_service(windows::NETD_SERVICE);
         }
         if created_user {
-            let _ = wg_basic_win32_sys::delete_local_user(windows::SERVE_ACCOUNT);
-            let _ = remove_account_ownership_marker();
+            // Keep the marker until deletion is confirmed: the next retry
+            // needs it to know this installer created the account.
+            if wg_basic_win32_sys::delete_local_user(windows::SERVE_ACCOUNT).is_ok()
+                && wg_basic_win32_sys::local_user_exists(windows::SERVE_ACCOUNT) == Ok(false)
+            {
+                let _ = remove_account_ownership_marker();
+            }
         } else if marker_written {
             let _ = remove_account_ownership_marker();
         }

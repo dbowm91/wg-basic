@@ -932,7 +932,7 @@ fn promote(temporary: &Path, destination: &Path) -> Result<(), StateError> {
 fn promote_with(
     temporary: &Path,
     destination: &Path,
-    sync: fn(&Path) -> Result<(), StateError>,
+    mut sync: impl FnMut(&Path) -> Result<(), StateError>,
 ) -> Result<(), StateError> {
     match fs::hard_link(temporary, destination) {
         Ok(()) => {}
@@ -945,8 +945,15 @@ fn promote_with(
     }
     let parent = parent_of(destination)?;
     if let Err(error) = sync(&parent) {
-        let _ = fs::remove_file(destination);
-        let _ = sync(&parent);
+        // A failed promotion must not leave a destination behind. Report a
+        // failed rollback explicitly instead of hiding it behind the original
+        // durability error; when cleanup succeeds, the original error is what
+        // the caller sees.
+        remove_file_if_present(
+            destination,
+            "backup rollback could not remove the destination",
+        )?;
+        sync(&parent)?;
         return Err(error);
     }
     let _ = fs::remove_file(temporary);
@@ -1123,16 +1130,92 @@ mod tests {
         let destination = root.join("destination.db");
         fs::write(&temporary, b"replacement").unwrap();
 
+        let mut calls = 0;
         let error = promote_with(&temporary, &destination, |_| {
-            Err(StateError::Corrupt("simulated directory sync failure"))
+            calls += 1;
+            if calls == 1 {
+                Err(StateError::Corrupt("simulated directory sync failure"))
+            } else {
+                Ok(())
+            }
         })
         .unwrap_err();
-        assert!(matches!(error, StateError::Corrupt(_)));
+        assert!(
+            matches!(
+                error,
+                StateError::Corrupt("simulated directory sync failure")
+            ),
+            "the original durability failure must be preserved when cleanup succeeds: {error:?}"
+        );
         assert!(
             !destination.exists(),
             "a failed promotion must not leave a destination behind"
         );
         assert_eq!(fs::read(&temporary).unwrap(), b"replacement");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_rollback_is_reported_instead_of_the_original_sync_error() {
+        let root = std::env::temp_dir().join(format!(
+            "wg-basic-promote-rollback-remove-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&root).unwrap();
+        crate::state::privacy::restrict_directory(&root).unwrap();
+        let temporary = root.join("temporary");
+        let destination = root.join("destination.db");
+        fs::write(&temporary, b"replacement").unwrap();
+
+        let error = promote_with(&temporary, &destination, |_| {
+            // Replace the just-linked destination with a directory so the
+            // rollback removal cannot unlink it.
+            fs::remove_file(&destination).unwrap();
+            fs::create_dir(&destination).unwrap();
+            Err(StateError::Corrupt("simulated directory sync failure"))
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StateError::Corrupt("backup rollback could not remove the destination")
+            ),
+            "an incomplete rollback must be reported: {error:?}"
+        );
+        assert!(destination.is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_rollback_resync_is_reported_instead_of_the_original_sync_error() {
+        let root = std::env::temp_dir().join(format!(
+            "wg-basic-promote-rollback-sync-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&root).unwrap();
+        crate::state::privacy::restrict_directory(&root).unwrap();
+        let temporary = root.join("temporary");
+        let destination = root.join("destination.db");
+        fs::write(&temporary, b"replacement").unwrap();
+
+        let mut calls = 0;
+        let error = promote_with(&temporary, &destination, |_| {
+            calls += 1;
+            if calls == 1 {
+                Err(StateError::Corrupt("simulated directory sync failure"))
+            } else {
+                Err(StateError::Corrupt("simulated rollback resync failure"))
+            }
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StateError::Corrupt("simulated rollback resync failure")
+            ),
+            "a rollback resync failure must be reported: {error:?}"
+        );
+        assert!(!destination.exists());
         fs::remove_dir_all(root).unwrap();
     }
 

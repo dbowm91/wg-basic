@@ -484,6 +484,13 @@ pub fn filter_installed(name: &str, listen_port: u16) -> Result<bool, SysError> 
     ffi::filter_installed(name, listen_port)
 }
 
+/// Whether any firewall rule with this owned display name exists, even if it
+/// is disabled or has drifted from the installed configuration.
+pub fn filter_present(name: &str) -> Result<bool, SysError> {
+    owned_name(name)?;
+    ffi::filter_present(name)
+}
+
 fn owned_name(name: &str) -> Result<(), SysError> {
     let Some(rest) = name.strip_prefix("wg-basic-") else {
         return Err(SysError::invalid("object name"));
