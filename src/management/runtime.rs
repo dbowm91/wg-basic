@@ -152,7 +152,21 @@ impl ManagementRuntime {
         &self,
         deadline: Option<Instant>,
     ) -> Result<Option<ReconcileOutcome>, ManagementError> {
-        let intents = self.all_intents()?;
+        let intents = match self.all_intents() {
+            Ok(intents) => intents,
+            Err(error) => {
+                // A local failure to even form the intent is fail-fast state
+                // conflict evidence; stale convergence must not survive it.
+                let disposition = error
+                    .evidence_category()
+                    .unwrap_or(AttemptDisposition::StateConflict);
+                if let Ok(generation) = self.store.current_generation() {
+                    let _ = self.store.record_attempt_start(generation);
+                    let _ = self.store.record_attempt_result(generation, &disposition);
+                }
+                return Err(error);
+            }
+        };
         let Some(first) = intents.first() else {
             return Ok(None);
         };
@@ -1953,6 +1967,31 @@ mod tests {
         let runtime = ManagementRuntime::open(&temp.db(), temp.socket()).unwrap();
         let generation = runtime.store().current_generation().unwrap();
         (runtime, generation)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_projection_failure_records_fail_fast_state_conflict_evidence() {
+        let temp = TempDir::new();
+        let state = sample_state(InterfaceId::new());
+        let interface_id = state.interfaces[0].id;
+        let (runtime, generation) = prepared_runtime(&temp, state);
+        {
+            let connection = runtime.store().lock().unwrap();
+            connection
+                .execute(
+                    "UPDATE managed_interfaces SET listen_port = NULL WHERE id = ?1",
+                    rusqlite::params![interface_id.to_string()],
+                )
+                .unwrap();
+        }
+
+        let error = runtime.reconcile_current().unwrap_err();
+        assert!(matches!(error, ManagementError::Projection(_)), "{error:?}");
+        let convergence = runtime.store().convergence().unwrap();
+        assert_eq!(convergence.last_attempted_generation, Some(generation));
+        assert_eq!(convergence.last_outcome.as_deref(), Some("state_conflict"));
+        assert_eq!(convergence.last_converged_generation, None);
     }
 
     #[cfg(unix)]

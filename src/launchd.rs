@@ -1401,7 +1401,8 @@ pub fn recorded_management_identity(root: &Path) -> Option<ServiceIdentity> {
     recorded_management_identity_with(root, resolve_service_identity(ServiceRole::Serve))
 }
 
-/// The installed service status an operator can read without privileges.
+/// The installed service status an operator reads as effective root: the
+/// receipt lives in the management-owned state directory.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstalledStatus {
@@ -1417,7 +1418,8 @@ pub struct InstalledStatus {
     pub layout_verified: bool,
 }
 
-/// Reads the installed status of a root, verifying the owned layout.
+/// Reads the installed status of a root, verifying the owned layout. Callers
+/// that must read the management-owned receipt need effective root.
 pub fn installed_status(root: &Path) -> InstalledStatus {
     let receipt = verify_installed_root(root).ok();
     InstalledStatus {

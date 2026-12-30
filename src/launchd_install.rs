@@ -454,7 +454,8 @@ pub fn uninstall(root: &Path) -> Result<(), InstallError> {
     launchd::uninstall_preserving_state(root)
 }
 
-/// The installed deployment status an operator can read.
+/// The installed deployment status an operator reads as effective root: the
+/// receipt lives in the management-owned state directory.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DarwinSystemStatus {

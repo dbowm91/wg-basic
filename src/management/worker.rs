@@ -1180,10 +1180,13 @@ fn run(
     // apply already omits their peers. A state failure here is fatal for the
     // same reason a session purge failure is: the store cannot be trusted.
     // A reconcile that does not converge is not fatal.
-    if let Err(error) = expire_due_commits(&runtime) {
-        let _ = startup.send(StartupOutcome::Fatal(error));
-        return;
-    }
+    let expired = match expire_due_commits(&runtime) {
+        Ok(expired) => expired,
+        Err(error) => {
+            let _ = startup.send(StartupOutcome::Fatal(error));
+            return;
+        }
+    };
 
     // ADR-002 requires an unconditional startup attempt. It is deliberately not
     // conditional on stored convergence evidence, and a degraded result is
@@ -1197,6 +1200,7 @@ fn run(
             category: outcome.disposition,
         },
         Err(error) if error.is_fatal_without_authority() => {
+            record_expired_degraded_enforcement(&runtime, &expired);
             let _ = startup.send(StartupOutcome::Fatal(error));
             return;
         }
@@ -1206,6 +1210,9 @@ fn run(
                 .unwrap_or(AttemptDisposition::BackendUnavailable),
         },
     };
+    if matches!(&reconcile, StartupReconcile::Degraded { .. }) {
+        record_expired_degraded_enforcement(&runtime, &expired);
+    }
 
     // Publish the startup read snapshot before reporting readiness, so the
     // first `/healthz` or metrics scrape never races an empty cache.
@@ -1253,19 +1260,25 @@ fn product_snapshot(runtime: &ManagementRuntime) -> Result<ProductSnapshotReply,
     })
 }
 
-/// Observes every managed interface and maps kernel public keys onto durable
-/// product IDs.
+/// Observes every operationally enabled managed interface and maps kernel
+/// public keys onto durable product IDs.
 ///
 /// An interface belongs to the managed set independently of its dataplane
 /// protocol, so the optional AmneziaWG interface is observed alongside the
-/// primary WireGuard one. An unobservable interface fails the whole snapshot
-/// rather than reporting its clients as absent.
+/// primary WireGuard one. An operationally disabled network projects no
+/// managed interface, so its clients are reported missing without asking netd
+/// for an absent device. An unobservable enabled interface fails the whole
+/// snapshot rather than reporting its clients as absent.
 fn client_telemetry(
     runtime: &ManagementRuntime,
 ) -> Result<ClientTelemetrySnapshot, ProductFailure> {
     let service = ProductService::new(runtime.store());
     let clients = service
         .list_clients()
+        .map_err(|_| ProductFailure::StateUnavailable)?;
+    let product = runtime
+        .store()
+        .load_product()
         .map_err(|_| ProductFailure::StateUnavailable)?;
     let interfaces = service
         .managed_interfaces()
@@ -1284,6 +1297,14 @@ fn client_telemetry(
     }
     let mut devices = Vec::with_capacity(interfaces.len());
     for interface in interfaces {
+        if product
+            .state
+            .network_operational_enabled
+            .get(&interface.interface_id)
+            .is_some_and(|enabled| !enabled)
+        {
+            continue;
+        }
         devices.push(
             runtime
                 .observe_wireguard_device(interface.name, interface.dataplane_protocol)
@@ -1471,6 +1492,26 @@ fn record_degraded_enforcement_audit(
     );
 }
 
+/// Records degraded enforcement for every client the expiry pass disabled.
+///
+/// Best effort for the same reason as the mutation handlers: the disables are
+/// already durable.
+fn record_expired_degraded_enforcement(
+    runtime: &ManagementRuntime,
+    expired: &[(crate::domain::ClientId, DesiredGeneration)],
+) {
+    for (client_id, generation) in expired {
+        let pending = ProductMutationReceipt::pending(*generation);
+        record_degraded_enforcement_audit(
+            runtime,
+            None,
+            *client_id,
+            AuditResourceKind::Client,
+            &pending,
+        );
+    }
+}
+
 fn product_failure(error: ProductCommandError) -> ProductFailure {
     match error {
         ProductCommandError::Product(error) => ProductFailure::classify(&error),
@@ -1482,7 +1523,8 @@ fn product_failure(error: ProductCommandError) -> ProductFailure {
 /// The loop is exhaustive over [`WorkerCommand`] on purpose: adding a command
 /// without deciding how it is served is a compile error, so the bounded queue
 /// can never grow a path that quietly does something else.
-/// Disables every due client and returns the latest committed generation.
+/// Disables every due client and returns each expired client with its
+/// committed generation.
 ///
 /// Each expired client is its own generation commit; the caller reconciles
 /// only the latest one, because applying it includes every earlier due client.
@@ -1491,7 +1533,7 @@ fn product_failure(error: ProductCommandError) -> ProductFailure {
 /// wait for a duration computed up front. There is no poll.
 fn expire_due_commits(
     runtime: &ManagementRuntime,
-) -> Result<Option<DesiredGeneration>, ManagementError> {
+) -> Result<Vec<(crate::domain::ClientId, DesiredGeneration)>, ManagementError> {
     let service = ProductService::new(runtime.store());
     let expired = service
         .expire_due_clients(crate::state::now_seconds())
@@ -1501,7 +1543,10 @@ fn expire_due_commits(
                 "client expiry could not be committed",
             )),
         })?;
-    Ok(expired.last().map(|(_, receipt)| receipt.generation))
+    Ok(expired
+        .into_iter()
+        .map(|(client, receipt)| (client.client_id, receipt.generation))
+        .collect())
 }
 
 /// How long to sleep until the next expiry check.
@@ -1567,12 +1612,15 @@ fn serve(
             // Due clients are disabled first so the reconcile below also covers
             // expiry. After startup an expiry failure must not take the
             // listener down: the next wake tries the same clients again.
-            let expired_generation = expire_due_commits(&runtime).ok().flatten();
-            if let Some(generation) = expired_generation {
-                let pending = ProductMutationReceipt::pending(generation);
+            let expired = expire_due_commits(&runtime).unwrap_or_default();
+            if let Some((_, generation)) = expired.last() {
+                let pending = ProductMutationReceipt::pending(*generation);
                 let receipt = reconcile_receipt(&runtime, pending, background_reconcile_budget);
                 publish_read_snapshot(&runtime, read_snapshot);
                 note_mutation_retry(&mut reconcile_retry_at, &receipt);
+                if !receipt.is_enforced() {
+                    record_expired_degraded_enforcement(&runtime, &expired);
+                }
             } else if reconcile_retry_at.is_some_and(|at| std::time::Instant::now() >= at) {
                 // A committed mutation whose inline reconcile exhausted its
                 // reply budget is retried here, never by delaying the reply
@@ -2343,6 +2391,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn telemetry_succeeds_when_the_network_is_operationally_disabled() {
+        let temp = TempDir::new();
+        let startup = spawn(config_without_backend(&temp)).expect("worker starts");
+        let client = startup.client().clone();
+        let admin = client
+            .set_admin_password("admin".into(), "an administrator password".into())
+            .await
+            .expect("provision admin");
+        let setup = client
+            .setup_server(ServerSetupCommand {
+                principal_id: admin.principal_id,
+                expected_generation: DesiredGeneration::default(),
+                interface_name: "wg0".parse().unwrap(),
+                tunnel_prefix: crate::domain::NetworkPrefix::new("10.8.0.0/24".parse().unwrap()),
+                ipv6_tunnel_prefix: None,
+                server_address: None,
+                ipv6_server_address: None,
+                listen_port: 51820,
+                advertised_endpoint: crate::product::AdvertisedEndpoint::new(
+                    "vpn.example.com",
+                    51820,
+                )
+                .unwrap(),
+                egress_interface: "eth0".parse().unwrap(),
+                ipv4_forwarding_required: true,
+                ipv6_forwarding_required: false,
+                masquerade: true,
+                mode: None,
+                destination_prefixes: Vec::new(),
+                default_client_route_policy: crate::domain::ClientRoutePolicy::default(),
+            })
+            .await
+            .expect("server setup");
+        let created = client
+            .create_client(ClientCreateCommand {
+                principal_id: admin.principal_id,
+                expected_generation: setup.receipt.generation,
+                interface_id: setup.server.interface_id,
+                label: crate::product::ClientLabel::new("disabled-network").unwrap(),
+                requested_address: None,
+                requested_ipv6_address: None,
+                route_policy: None,
+                dns_servers: Vec::new(),
+                client_keepalive_seconds: None,
+                expires_at: None,
+                preshared_key: None,
+                mtu: None,
+                client_public_key: None,
+            })
+            .await
+            .expect("client create");
+        startup.stop().await.expect("clean shutdown");
+
+        let store = StateStore::open(temp.db()).expect("state store");
+        ProductService::new(&store)
+            .set_network_enabled(created.receipt.generation, false)
+            .expect("disable network");
+        drop(store);
+
+        let startup = spawn(config_without_backend(&temp)).expect("worker restarts");
+        let telemetry = startup
+            .client()
+            .client_telemetry()
+            .await
+            .expect("disabled network telemetry is available");
+        let observed = telemetry
+            .clients
+            .iter()
+            .find(|telemetry| telemetry.client_id == created.client.client_id)
+            .expect("configured client is present in telemetry");
+        assert_eq!(
+            observed.observation,
+            crate::product::ClientObservationStatus::Missing
+        );
+        startup.stop().await.expect("clean shutdown");
+    }
+
+    #[tokio::test]
     async fn degraded_committed_mutations_emit_enforcement_degraded_audit_rows() {
         let temp = TempDir::new();
         let startup = spawn(config_without_backend(&temp)).expect("worker starts");
@@ -2570,11 +2696,11 @@ mod tests {
         }
     }
 
-    fn runtime_with_expiring_client(
+    fn seed_expiring_client(
         temp: &TempDir,
         enabled: crate::product::ClientEnabled,
         expires_at: i64,
-    ) -> ManagementRuntime {
+    ) -> crate::domain::ClientId {
         let now = crate::state::now_seconds();
         let mut state = minimal_managed_state();
         let peer_id = crate::domain::PeerId::new();
@@ -2627,7 +2753,47 @@ mod tests {
             })
             .unwrap();
         drop(store);
+        client_id
+    }
+
+    fn runtime_with_expiring_client(
+        temp: &TempDir,
+        enabled: crate::product::ClientEnabled,
+        expires_at: i64,
+    ) -> ManagementRuntime {
+        let _ = seed_expiring_client(temp, enabled, expires_at);
         ManagementRuntime::open(&temp.db(), absent_socket(temp)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn degraded_auto_expiry_emits_an_enforcement_degraded_audit_row() {
+        let temp = TempDir::new();
+        let now = crate::state::now_seconds();
+        let client_id =
+            seed_expiring_client(&temp, crate::product::ClientEnabled::Enabled, now - 10);
+        let startup = spawn(config_without_backend(&temp)).expect("worker starts");
+        let page = startup.client().audit_page(None).await.expect("audit page");
+        let id = client_id.to_string();
+        let expired = page
+            .events
+            .iter()
+            .find(|event| {
+                event.action == crate::product::AuditAction::ClientExpire
+                    && event.resource_id.as_deref() == Some(id.as_str())
+            })
+            .expect("client_expire audit row");
+        assert_eq!(expired.principal_id, None);
+        let degraded = page
+            .events
+            .iter()
+            .find(|event| {
+                event.action == crate::product::AuditAction::EnforcementDegraded
+                    && event.resource_kind == AuditResourceKind::Client
+                    && event.resource_id.as_deref() == Some(id.as_str())
+            })
+            .expect("degraded expiry audit row");
+        assert_eq!(degraded.principal_id, None);
+        startup.stop().await.expect("clean shutdown");
     }
 
     #[test]

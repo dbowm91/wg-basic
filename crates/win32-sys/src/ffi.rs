@@ -27,10 +27,11 @@ use windows_sys::Win32::Devices::Properties::{DEVPROPKEY, DEVPROP_TYPE_STRING};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE,
     ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
-    ERROR_MORE_DATA, ERROR_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_OBJECT_ALREADY_EXISTS,
-    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SEM_TIMEOUT,
-    ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_SPECIFIC_ERROR, FALSE,
-    HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_MORE_DATA, ERROR_NOT_ALL_ASSIGNED, ERROR_NOT_FOUND, ERROR_NO_MORE_ITEMS,
+    ERROR_OBJECT_ALREADY_EXISTS, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    ERROR_SEM_TIMEOUT, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE,
+    ERROR_SERVICE_SPECIFIC_ERROR, FALSE, HANDLE, INVALID_HANDLE_VALUE, LUID, TRUE, WAIT_FAILED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToIndex, CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
@@ -49,9 +50,11 @@ use windows_sys::Win32::Security::Authorization::{
     SetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    EqualSid, GetTokenInformation, LookupAccountNameW, TokenIntegrityLevel, TokenUser,
-    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    AdjustTokenPrivileges, GetTokenInformation, LookupAccountNameW, LookupPrivilegeValueW,
+    TokenIntegrityLevel, TokenUser, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
+    SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileAttributesW, LockFileEx, MoveFileExW, ReadFile, WriteFile, CREATE_NEW,
@@ -107,6 +110,8 @@ const NERR_USER_NOT_FOUND: u32 = 2221;
 /// Well-known SID of the built-in Administrators group. It is compared by SID
 /// because the group's name is localized on non-English hosts.
 const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+/// Well-known SID of LocalSystem, which retains access to private state.
+const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
 const UF_SCRIPT: u32 = 0x0001;
 const UF_NORMAL_ACCOUNT: u32 = 0x0200;
 const UF_DONT_EXPIRE_PASSWD: u32 = 0x10000;
@@ -724,12 +729,87 @@ pub fn restrict_to_current_user(path: &str) -> Result<(), SysError> {
     restrict_to_sid(path, &sid)
 }
 
+/// Enable `SeRestorePrivilege` in the current process token so
+/// `SetNamedSecurityInfoW` may assign an owner SID other than the caller's.
+///
+/// `AdjustTokenPrivileges` returns success even when the token lacks the
+/// privilege; in that case `GetLastError()` is `ERROR_NOT_ALL_ASSIGNED`.
+fn enable_restore_privilege() -> Result<(), SysError> {
+    unsafe {
+        let mut token = INVALID_HANDLE_VALUE;
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
+            &mut token,
+        ) == FALSE
+        {
+            return Err(SysError::last("OpenProcessToken"));
+        }
+        let mut luid = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        let mut error = None;
+        if LookupPrivilegeValueW(ptr::null(), SE_RESTORE_NAME, &mut luid) == FALSE {
+            error = Some(SysError::last("LookupPrivilegeValueW"));
+        } else {
+            let privileges = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            if AdjustTokenPrivileges(
+                token,
+                FALSE,
+                &privileges,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ) == FALSE
+            {
+                error = Some(SysError::last("AdjustTokenPrivileges"));
+            } else {
+                let last = GetLastError();
+                if last == ERROR_NOT_ALL_ASSIGNED {
+                    error = Some(SysError::os("AdjustTokenPrivileges", last));
+                }
+            }
+        }
+        CloseHandle(token);
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A protected DACL granting full control to the owner, LocalSystem, and
+/// Administrators.
+///
+/// The installer runs elevated and may set the owner to the service identity;
+/// Administrators and LocalSystem retain access to the managed directory
+/// without granting any other trustee a right.
+fn private_sddl(owner_sid: &str) -> String {
+    let mut sddl = format!("D:P(A;;FA;;;{owner_sid})");
+    for trustee in [LOCAL_SYSTEM_SID, ADMINISTRATORS_SID] {
+        if trustee != owner_sid {
+            sddl.push_str(&format!("(A;;FA;;;{trustee})"));
+        }
+    }
+    sddl
+}
+
 pub fn restrict_to_sid(path: &str, sid: &str) -> Result<(), SysError> {
     if !sid.starts_with("S-1-") || sid.contains(|ch: char| ch.is_whitespace() || ch == '"') {
         return Err(SysError::invalid("sid"));
     }
+    if current_user_sid()? != sid {
+        enable_restore_privilege()?;
+    }
     let path = win32_path(path);
-    let sddl = format!("D:P(A;;FA;;;{sid})");
+    let sddl = private_sddl(sid);
     apply_sddl(&path, &sddl, sid)
 }
 
@@ -739,9 +819,9 @@ pub fn is_private(path: &str) -> Result<bool, SysError> {
         return Ok(false);
     }
     let sid = current_user_sid()?;
-    // Re-apply is not a proof. Read the DACL and require exactly one allow ACE
-    // for the current user by comparing to the SDDL we would have written:
-    // a protected DACL whose only trustee is the current user.
+    // Re-apply is not a proof. Read the DACL and require a protected DACL
+    // whose allow ACEs admit only the current user, LocalSystem, and
+    // Administrators, with full control for the owner.
     let path_w = wide(&path);
     unsafe {
         let mut sd = ptr::null_mut();
@@ -763,17 +843,16 @@ pub fn is_private(path: &str) -> Result<bool, SysError> {
         let owner_text = sid_string(owner);
         let private = owner_text
             .as_ref()
-            .is_ok_and(|text| text == &sid && dacl_only_user(dacl, owner));
+            .is_ok_and(|text| text == &sid && dacl_is_private(dacl, text));
         windows_sys::Win32::Foundation::LocalFree(sd.cast());
         owner_text?;
         Ok(private)
     }
 }
 
-unsafe fn dacl_only_user(
-    dacl: *mut windows_sys::Win32::Security::ACL,
-    owner: *mut std::ffi::c_void,
-) -> bool {
+/// Whether every ACE is an allow ACE for the owner, LocalSystem, or
+/// Administrators, and the owner is granted access at least once.
+unsafe fn dacl_is_private(dacl: *mut windows_sys::Win32::Security::ACL, owner_sid: &str) -> bool {
     use windows_sys::Win32::Security::{
         AclSizeInformation, GetAce, GetAclInformation, ACCESS_ALLOWED_ACE, ACL_SIZE_INFORMATION,
     };
@@ -790,23 +869,28 @@ unsafe fn dacl_only_user(
     {
         return false;
     }
-    if info.AceCount != 1 {
-        return false;
+    let mut owner_granted = false;
+    for index in 0..info.AceCount {
+        let mut ace = ptr::null_mut();
+        if GetAce(dacl, index, &mut ace) == FALSE {
+            return false;
+        }
+        let header = &*(ace as *const windows_sys::Win32::Security::ACE_HEADER);
+        // ACCESS_ALLOWED_ACE_TYPE = 0
+        if header.AceType != 0 {
+            return false;
+        }
+        let allowed = &*(ace as *const ACCESS_ALLOWED_ACE);
+        let Ok(sid) = sid_string(std::ptr::addr_of!(allowed.SidStart).cast_mut().cast()) else {
+            return false;
+        };
+        if sid == owner_sid {
+            owner_granted = true;
+        } else if sid != LOCAL_SYSTEM_SID && sid != ADMINISTRATORS_SID {
+            return false;
+        }
     }
-    let mut ace = ptr::null_mut();
-    if GetAce(dacl, 0, &mut ace) == FALSE {
-        return false;
-    }
-    let header = &*(ace as *const windows_sys::Win32::Security::ACE_HEADER);
-    // ACCESS_ALLOWED_ACE_TYPE = 0
-    if header.AceType != 0 {
-        return false;
-    }
-    let allowed = &*(ace as *const ACCESS_ALLOWED_ACE);
-    EqualSid(
-        std::ptr::addr_of!(allowed.SidStart).cast_mut().cast(),
-        owner,
-    ) == TRUE
+    owner_granted
 }
 
 fn is_reparse(path: &str) -> Result<bool, SysError> {
@@ -3242,6 +3326,19 @@ mod nat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_sddl_grants_only_owner_system_and_administrators() {
+        let user = "S-1-5-21-1-2-3-1000";
+        assert_eq!(
+            private_sddl(user),
+            "D:P(A;;FA;;;S-1-5-21-1-2-3-1000)(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-32-544)"
+        );
+        assert_eq!(
+            private_sddl(ADMINISTRATORS_SID),
+            "D:P(A;;FA;;;S-1-5-32-544)(A;;FA;;;S-1-5-18)"
+        );
+    }
 
     #[test]
     fn decode_rejects_unbounded_peer_and_allowed_ip_counts() {

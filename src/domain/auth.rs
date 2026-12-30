@@ -418,7 +418,9 @@ impl Drop for CsrfToken {
 fn encode_random(len: usize) -> Result<String, AuthError> {
     let mut bytes = vec![0u8; len];
     getrandom::fill(&mut bytes).map_err(|_| AuthError::RandomUnavailable)?;
-    Ok(URL_SAFE_NO_PAD.encode(&bytes))
+    let encoded = URL_SAFE_NO_PAD.encode(&bytes);
+    bytes.zeroize();
+    Ok(encoded)
 }
 
 /// The lowercase hex SHA-256 digest of `bytes`.

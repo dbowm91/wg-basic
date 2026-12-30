@@ -389,8 +389,9 @@ they can run while serve is active. Restore and purge take the exclusive
 maintenance lock.
 
 `wg-basic system install [--candidate PATH]` installs a local executable;
-`wg-basic system status` (requires effective root on Linux because the receipt
-is root-only) inspects ownership/service state; and
+`wg-basic system status` (requires effective root because the receipt is
+root-only on Linux and management-owned on macOS) inspects ownership/service
+state; and
 `wg-basic system uninstall` removes verified owned service/program files while
 preserving the state database and service identities for reinstall. Installation
 and uninstall require effective root and an active systemd system manager;

@@ -177,21 +177,26 @@ pub fn pipe_exists(name: &str) -> Result<bool, SysError> {
     ffi::pipe_exists(name)
 }
 
-/// Replaces a file or directory DACL with one ACE: the current user, full
-/// control, inheritance off. A NULL or inherited DACL is not left in place.
+/// Replaces a file or directory owner and DACL with a protected DACL granting
+/// full control to the current user, LocalSystem, and Administrators. A NULL
+/// or inherited DACL is not left in place.
 pub fn restrict_to_current_user(path: &Path) -> Result<(), SysError> {
     let path = path_string(path)?;
     ffi::restrict_to_current_user(&path)
 }
 
-/// Replaces the DACL with one allow ACE for `sid`. The SID is a host identity,
-/// never a protocol field.
+/// Replaces the owner and DACL with a protected DACL granting full control to
+/// `sid`, LocalSystem, and Administrators. The SID is a host identity, never a
+/// protocol field. Assigning an owner other than the current user enables
+/// `SeRestorePrivilege` for the call.
 pub fn restrict_to_sid(path: &Path, sid: &Sid) -> Result<(), SysError> {
     let path = path_string(path)?;
     ffi::restrict_to_sid(&path, sid.as_str())
 }
 
-/// A non-reparse file or directory whose DACL admits only the current user.
+/// A non-reparse file or directory owned by the current user whose DACL
+/// admits only that user, LocalSystem, and Administrators, with an allow ACE
+/// for the owner.
 pub fn is_private(path: &Path) -> Result<bool, SysError> {
     let path = path_string(path)?;
     ffi::is_private(&path)

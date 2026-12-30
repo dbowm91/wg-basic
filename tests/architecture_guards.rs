@@ -742,6 +742,28 @@ fn protocol_operation_vocabulary_is_closed_and_version_pinned() {
     ];
     assert_eq!(operations.len(), 10);
     for (operation, expected) in operations {
+        // Exhaustive so an added RequestOperation variant is a compile error
+        // here rather than a silently unpinned wire tag.
+        let pinned = match &operation {
+            RequestOperation::Ping => "ping",
+            RequestOperation::InspectCapabilities => "inspect_capabilities",
+            RequestOperation::ObserveWireGuardDevice { .. } => "observe_wire_guard_device",
+            RequestOperation::ApplyWireGuardDevice { .. } => "apply_wire_guard_device",
+            RequestOperation::PlanManagedInterface { .. } => "plan_managed_interface",
+            RequestOperation::ApplyManagedInterface { .. } => "apply_managed_interface",
+            RequestOperation::PlanNetworkPolicy { .. } => "plan_network_policy",
+            RequestOperation::ApplyNetworkPolicy { .. } => "apply_network_policy",
+            RequestOperation::PlanInstallationNetworkIntent { .. } => {
+                "plan_installation_network_intent"
+            }
+            RequestOperation::ApplyInstallationNetworkIntent { .. } => {
+                "apply_installation_network_intent"
+            }
+        };
+        assert_eq!(
+            pinned, expected,
+            "operation tag table must match the exhaustive request vocabulary"
+        );
         let value = serde_json::to_value(&operation).expect("operation encodes");
         assert_eq!(
             value["operation"].as_str(),

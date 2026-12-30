@@ -1106,18 +1106,24 @@ fn durable_copy(source: &Path, destination: &Path, mode: u32) -> Result<(), Stri
         .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
         .open(destination)
         .map_err(|_| "recovery destination could not be created without replacement")?;
-    io::copy(&mut input, &mut output).map_err(|_| "recovery artifact copy failed")?;
-    output
-        .set_permissions(fs::Permissions::from_mode(mode))
-        .and_then(|_| output.sync_all())
-        .map_err(|_| "recovery artifact could not be made durable")?;
-    let parent = destination
-        .parent()
-        .ok_or("recovery destination has no parent")?;
-    File::open(parent)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|_| "recovery directory entry could not be made durable")?;
-    Ok(())
+    let result = (|| -> Result<(), String> {
+        io::copy(&mut input, &mut output).map_err(|_| "recovery artifact copy failed")?;
+        output
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .and_then(|_| output.sync_all())
+            .map_err(|_| "recovery artifact could not be made durable")?;
+        let parent = destination
+            .parent()
+            .ok_or("recovery destination has no parent")?;
+        File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| "recovery directory entry could not be made durable")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(destination);
+    }
+    result
 }
 
 #[cfg(feature = "update-test-fixtures")]
@@ -1229,6 +1235,7 @@ fn reject_unresolved_journal() -> Result<Option<PathBuf>, String> {
             File::open(&journal.transaction_dir)
                 .and_then(|dir| dir.sync_all())
                 .map_err(|_| "committed journal archive could not be made durable")?;
+            cleanup_runtime_old_binary(&journal.transaction_id);
             Ok(Some(journal.transaction_dir))
         }
     }
@@ -1271,6 +1278,14 @@ fn validate_running_product_health(expected: &StateIdentity) -> Result<(), Strin
         return Err("terminal enabled product health endpoint is degraded".into());
     }
     Ok(())
+}
+
+/// Build the terminal rolled-back journal for a verified prior generation.
+fn completed_rollback_journal(expected: &UpdateJournal, identity: StateIdentity) -> UpdateJournal {
+    let mut completed = expected.clone();
+    completed.old_state_identity = Some(identity);
+    completed.phase = UpdatePhase::RolledBack;
+    completed
 }
 
 fn fail_before_services(journal: &UpdateJournal, cause: String) -> Result<(), String> {
@@ -1331,8 +1346,12 @@ fn fail_before_services(journal: &UpdateJournal, cause: String) -> Result<(), St
             "pre-update failure could not restore healthy services: {error}"
         ));
     }
-    advance_journal(path, &rolling, UpdatePhase::RolledBack)
+    let completed = completed_rollback_journal(&rolling, expected);
+    replace_journal(path, &rolling, completed)
         .map_err(|_| "pre-update rollback result could not be persisted")?;
+    #[cfg(feature = "update-test-fixtures")]
+    wait_at_update_test_gate(UpdatePhase::RolledBack);
+    cleanup_runtime_old_binary(&rolling.transaction_id);
     Err(cause)
 }
 
@@ -1438,6 +1457,32 @@ fn digest_hex(digest: &[u8]) -> String {
 
 fn runtime_old_binary_path(transaction_id: &str) -> PathBuf {
     Path::new("/usr/local/bin").join(format!(".wg-basic-old-{transaction_id}"))
+}
+
+/// Remove only the unprivileged runtime copy of the prior binary. A changed
+/// owner, mode, link count, or non-regular entry is left for operator review.
+fn remove_runtime_old_binary(path: &Path, expected_uid: u32) -> io::Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !metadata.file_type().is_file()
+        || metadata.uid() != expected_uid
+        || metadata.mode() & 0o777 != 0o755
+        || metadata.nlink() != 1
+    {
+        return Ok(());
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn cleanup_runtime_old_binary(transaction_id: &str) {
+    let _ = remove_runtime_old_binary(&runtime_old_binary_path(transaction_id), 0);
 }
 
 fn create_state_backup(
@@ -2191,7 +2236,13 @@ pub fn apply() -> Result<(), String> {
 
     let candidate = acquire_candidate(transport.as_ref(), &release, target, &transaction_dir)?;
     let _old_binary = save_old_binary(&install, &transaction_dir, &transaction_id)?;
-    let old_install_metadata_sha256 = save_old_install_metadata(&install, &transaction_dir)?;
+    let old_install_metadata_sha256 = match save_old_install_metadata(&install, &transaction_dir) {
+        Ok(sha256) => sha256,
+        Err(error) => {
+            cleanup_runtime_old_binary(&transaction_id);
+            return Err(error);
+        }
+    };
     let mut journal = UpdateJournal {
         schema: JOURNAL_SCHEMA,
         transaction_id: transaction_id.clone(),
@@ -2208,8 +2259,10 @@ pub fn apply() -> Result<(), String> {
         signing_key_id: signing_key_id.clone(),
         old_state_identity: None,
     };
-    write_journal(Path::new(UPDATE_JOURNAL_PATH), &journal)
-        .map_err(|_| "could not persist update transaction journal")?;
+    if write_journal(Path::new(UPDATE_JOURNAL_PATH), &journal).is_err() {
+        cleanup_runtime_old_binary(&transaction_id);
+        return Err("could not persist update transaction journal".into());
+    }
     #[cfg(feature = "update-test-fixtures")]
     wait_at_update_test_gate(UpdatePhase::Prepared);
 
@@ -2380,7 +2433,7 @@ pub fn apply() -> Result<(), String> {
     );
     match transaction {
         Ok(receipt) if receipt.disposition() == eggup_core::TransactionDisposition::Committed => {
-            let _ = fs::remove_file(&old_binary_for_restore);
+            cleanup_runtime_old_binary(&transaction_id);
             match receipt.cleanup() {
                 eggup_core::CleanupDisposition::Cleaned => {
                     if let Some(failure) = receipt.failure() {
@@ -2434,7 +2487,7 @@ pub fn apply() -> Result<(), String> {
                 }
                 advance_journal(&journal_path, &journal, UpdatePhase::RolledBack)
                     .map_err(|_| "rolled-back update journal could not be persisted")?;
-                let _ = fs::remove_file(&old_binary_for_restore);
+                cleanup_runtime_old_binary(&transaction_id);
                 Err(format!(
                     "candidate update failed ({}); previous binary and state were restored",
                     candidate_failure
@@ -2478,7 +2531,7 @@ pub fn apply() -> Result<(), String> {
                     .map_err(|_| "update rollback phase could not be persisted")?;
                 advance_journal(&journal_path, &rolling, UpdatePhase::RolledBack)
                     .map_err(|_| "update rollback completion could not be persisted")?;
-                let _ = fs::remove_file(&old_binary_for_restore);
+                cleanup_runtime_old_binary(&transaction_id);
                 return Err(
                     "candidate was not committed; previous installation was restarted".into(),
                 );
@@ -2598,6 +2651,7 @@ pub fn recover() -> Result<(), String> {
                 "rolled back"
             }
         );
+        cleanup_runtime_old_binary(&journal.transaction_id);
         return Ok(());
     }
 
@@ -2795,12 +2849,10 @@ pub fn recover() -> Result<(), String> {
             "prior generation was restored but failed recovery health: {error}"
         ));
     }
-    let mut completed = journal.clone();
-    completed.old_state_identity = Some(expected_identity);
-    completed.phase = UpdatePhase::RolledBack;
+    let completed = completed_rollback_journal(&journal, expected_identity);
     journal = replace_journal(journal_path, &journal, completed)
         .map_err(|_| "recovered rollback completion could not be persisted")?;
-    let _ = fs::remove_file(runtime_old_binary_path(&journal.transaction_id));
+    cleanup_runtime_old_binary(&journal.transaction_id);
     println!(
         "recovered update transaction {} to {}",
         journal.transaction_id, journal.version_from
@@ -3088,6 +3140,52 @@ mod tests {
         assert_eq!(parsed.schema, JOURNAL_SCHEMA);
         assert_eq!(parsed.old_state_identity, None);
         assert!(parsed.validate(root).is_ok());
+    }
+
+    #[test]
+    fn completed_rollback_journal_marks_the_verified_identity_terminal() {
+        let root = Path::new("/var/lib/wg-basic-system/rollback");
+        let mut rolling = journal(root);
+        rolling.phase = UpdatePhase::RollingBack;
+        let identity = StateIdentity {
+            installation_id: "00000000-0000-0000-0000-000000000000".into(),
+            schema_version: 5,
+            desired_generation: 4,
+            network_enabled: true,
+            product_identity_sha256: "d".repeat(64),
+        };
+        let completed = completed_rollback_journal(&rolling, identity.clone());
+        assert_eq!(completed.phase, UpdatePhase::RolledBack);
+        assert_eq!(completed.old_state_identity, Some(identity));
+        assert!(completed.validate(root).is_ok());
+    }
+
+    #[test]
+    fn runtime_old_binary_cleanup_removes_only_owned_regular_copies() {
+        let temp =
+            std::env::temp_dir().join(format!("wg-basic-old-binary-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp).unwrap();
+        let owner = nix::unistd::Uid::effective().as_raw();
+        let expected = temp.join("old-wg-basic");
+        fs::write(&expected, b"prior").unwrap();
+        fs::set_permissions(&expected, fs::Permissions::from_mode(0o755)).unwrap();
+        remove_runtime_old_binary(&expected, owner).unwrap();
+        assert!(fs::symlink_metadata(&expected).is_err());
+
+        let wrong_mode = temp.join("old-wg-basic-wrong-mode");
+        fs::write(&wrong_mode, b"prior").unwrap();
+        fs::set_permissions(&wrong_mode, fs::Permissions::from_mode(0o700)).unwrap();
+        remove_runtime_old_binary(&wrong_mode, owner).unwrap();
+        assert!(fs::symlink_metadata(&wrong_mode).is_ok());
+
+        let target = temp.join("target");
+        fs::write(&target, b"prior").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = temp.join("old-wg-basic-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        remove_runtime_old_binary(&link, owner).unwrap();
+        assert!(fs::symlink_metadata(&link).is_ok());
+        let _ = fs::remove_dir_all(temp);
     }
 
     #[test]

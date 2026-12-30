@@ -58,7 +58,7 @@ Part of the [architecture overview](overview.md). Role internals live in
 | `network status` | `--state` | read-only inspection | kernel, netd |
 | `network disable/enable` | `--state`, `--socket` | durable flag commit + reconcile attempt | kernel directly |
 | `system install` | `--candidate` (current executable by default) | root-owned system layout, sysusers, systemd units and services | automatic sudo, release discovery, signature claims |
-| `system status` | none (effective root on Linux) | installation receipt, file ownership and systemd lifecycle inspection | state mutation, kernel mutation |
+| `system status` | none (effective root) | installation receipt, file ownership and service lifecycle inspection | state mutation, kernel mutation |
 | `system uninstall` | none | removes verified owned units, sysusers definition, receipt, and binary | state database, service identities, foreign/modified installation material |
 | `update check` | none (effective root on Linux) | bounded release discovery with HTTPS and manifest-bound SHA-256 integrity (Minisign optional when a trust root is configured) | install mutation, service lifecycle |
 | `update run` | effective root | root-owned lock, integrity-verified artifact and transactional binary/state update | automatic sudo, arbitrary release URLs/keys |
@@ -70,7 +70,8 @@ with HTTPS plus manifest-bound SHA-256 integrity (checksums-only); Minisign
 verification remains optional and `PRODUCTION_PUBLIC_KEY` is unprovisioned.
 `check` is read-only but requires effective root on Linux because it validates
 the root-only installed receipt; `system status` requires effective root for
-the same reason on the systemd layout. `check`, `run`, and `recover` never
+the same reason (the systemd receipt is root-only on Linux and the launchd
+receipt is management-owned on macOS). `check`, `run`, and `recover` never
 invoke sudo. The root-owned transaction lock serializes mutating operations;
 contention returns an error and leaves the active transaction for its owner to
 finish.
@@ -83,10 +84,11 @@ finish.
   service layout, starts netd before serve, and writes the private receipt
   last. It refuses unowned or modified destinations and never invokes sudo.
   This is a local-candidate path and does not claim signature authenticity.
-- `status`: requires effective root on Linux so it can read the root-only
-  receipt. It validates the receipt, executable and exact product definition
-  digests, systemd registration/lifecycle, and state directory ownership. It
-  does not mutate the installation.
+- `status`: requires effective root so it can read the systemd root-only
+  receipt on Linux or the launchd management-owned receipt on macOS. It
+  validates the receipt, executable and exact product definition digests,
+  service registration/lifecycle, and state directory ownership. It does not
+  mutate the installation.
 - `uninstall`: requires effective root and the systemd system manager. It
   verifies the receipt and all owned files and both exact unit registrations
   before stopping either service. It removes only owned unit/sysusers/binary

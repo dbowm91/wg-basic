@@ -1185,6 +1185,7 @@ fn invalid_client_dns_is_refused_without_committing() {
     let generation = store.current_generation().unwrap();
     for dns_servers in [
         vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED)],
+        vec![IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255))],
         vec![IpAddr::V6("ff02::1".parse().unwrap())],
     ] {
         let result = service.create_client(ClientCreateCommand {

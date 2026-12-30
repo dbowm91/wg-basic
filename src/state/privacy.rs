@@ -1,8 +1,9 @@
 //! Secret-file privacy.
 //!
-//! Unix checks the owner uid and the mode bits. Windows checks a protected
-//! DACL with one allow ACE for the current user. A missing mode bit is not
-//! treated as success.
+//! Unix checks the owner uid and the mode bits. Windows requires the owner to
+//! be the current user and checks a protected DACL whose allow ACEs are limited
+//! to the current user, LocalSystem, and Administrators, with an owner grant.
+//! A missing mode bit is not treated as success.
 
 use std::fs::{self, File};
 use std::io;

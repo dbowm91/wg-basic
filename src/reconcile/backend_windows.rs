@@ -39,12 +39,22 @@ impl ReconcileBackend for WindowsNetworkBackend {
         let luid = nt::luid(interface).map_err(map_wg)?;
         let index = wg_basic_win32_sys::interface_index(luid)
             .map_err(|_| ReconcileError::BackendFailure)?;
-        let addresses = wg_basic_win32_sys::addresses_on(luid)
+        let addresses: Vec<IpNet> = wg_basic_win32_sys::addresses_on(luid)
             .map_err(|_| ReconcileError::BackendFailure)?
             .into_iter()
             .filter_map(|address| IpNet::new(address.addr, address.prefix_len).ok())
             .collect();
-        let routes = observe_routes(Some((luid, index)))?;
+        let mut routes = observe_routes(Some((luid, index)))?;
+        // Windows creates an on-link subnet route for every configured
+        // address; it is a kernel derivative of the address, not a planned
+        // route. Linux and Darwin filter the same facts.
+        routes.retain(|route| {
+            !(route.output_interface == Some(index)
+                && route.gateway.is_none()
+                && addresses
+                    .iter()
+                    .any(|address| address.trunc() == route.destination.network()))
+        });
         let wireguard =
             Some(nt::observe_device(interface).map_err(|_| ReconcileError::BackendFailure)?);
         let admin_up = nt::is_up(interface).ok();

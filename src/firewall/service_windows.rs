@@ -51,7 +51,27 @@ struct GatewayChanges {
     replaced_nat: Option<(String, String)>,
     deleted_nats: Vec<(String, String)>,
     installed_filter: Option<String>,
-    removed_filter: Option<(String, Option<u16>)>,
+    filters_to_restore: Vec<(String, Option<u16>)>,
+}
+
+impl GatewayChanges {
+    /// Remember a filter removed by this apply so rollback can restore it.
+    ///
+    /// Removal is by display name; keeping one entry per name avoids
+    /// recreating the same filter twice while preserving a later-known port.
+    fn remember_filter_removed(&mut self, name: &str, port: Option<u16>) {
+        if let Some(existing) = self
+            .filters_to_restore
+            .iter_mut()
+            .find(|(existing, _)| existing == name)
+        {
+            if existing.1.is_none() {
+                existing.1 = port;
+            }
+        } else {
+            self.filters_to_restore.push((name.to_owned(), port));
+        }
+    }
 }
 
 /// The facts one gateway plan or apply observes before deciding changes.
@@ -323,6 +343,24 @@ impl FirewallService {
                     .desired_filter
                     .as_ref()
                     .ok_or(FirewallError::BackendFailure)?;
+                // install_filter removes every rule with this display name
+                // before recreating it. Remember a pre-existing rule so a
+                // failure after the delete can restore it.
+                let preexisting = wg_basic_win32_sys::filter_present(new_filter)
+                    .map_err(|_| FirewallError::BackendFailure)?;
+                if preexisting {
+                    let recorded = observed
+                        .prior_receipt
+                        .as_ref()
+                        .and_then(|receipt| receipt.filter_name.as_deref())
+                        == Some(new_filter.as_str());
+                    let port = if recorded {
+                        prior_filter_port(observed.prior_receipt.as_ref(), new_filter)
+                    } else {
+                        Some(*new_port)
+                    };
+                    changes.remember_filter_removed(new_filter, port);
+                }
                 wg_basic_win32_sys::install_filter(new_filter, *new_port)
                     .map_err(|_| FirewallError::BackendFailure)?;
                 changes.installed_filter = Some(new_filter.clone());
@@ -335,22 +373,15 @@ impl FirewallService {
                         .and_then(|receipt| receipt.filter_name.clone())
                     {
                         let old_port = prior_filter_port(observed.prior_receipt.as_ref(), &old);
-                        changes.removed_filter = Some((old, old_port));
+                        changes.remember_filter_removed(&old, old_port);
                     }
                 }
             }
             for old in &observed.changes.remove_filters {
                 wg_basic_win32_sys::delete_filter(old)
                     .map_err(|_| FirewallError::BackendFailure)?;
-                if changes
-                    .removed_filter
-                    .as_ref()
-                    .map(|(name, _)| name.as_str())
-                    != Some(old.as_str())
-                {
-                    let old_port = prior_filter_port(observed.prior_receipt.as_ref(), old);
-                    changes.removed_filter = Some((old.clone(), old_port));
-                }
+                let old_port = prior_filter_port(observed.prior_receipt.as_ref(), old);
+                changes.remember_filter_removed(old, old_port);
             }
             if observed.changes.write_receipt {
                 let receipt = observed
@@ -575,8 +606,10 @@ fn rollback(changes: &GatewayChanges, prior_receipt_bytes: Option<&[u8]>) {
     if let Some(installed) = &changes.installed_filter {
         let _ = wg_basic_win32_sys::delete_filter(installed);
     }
-    if let Some((old, Some(old_port))) = &changes.removed_filter {
-        let _ = wg_basic_win32_sys::install_filter(old, *old_port);
+    for (old, port) in changes.filters_to_restore.iter().rev() {
+        if let Some(old_port) = port {
+            let _ = wg_basic_win32_sys::install_filter(old, *old_port);
+        }
     }
     if let Some((name, previous_prefix)) = &changes.replaced_nat {
         let _ = wg_basic_win32_sys::delete_nat(name);
@@ -798,8 +831,9 @@ fn write_receipt(receipt: &GatewayReceipt) -> Result<(), FirewallError> {
 /// The replacement must be all-or-nothing: a crash or failed sync that leaves
 /// a truncated receipt would turn the durable record of owned objects into an
 /// unreadable one, and `read_receipt` treats that as a failure. The temporary
-/// file is created owner-only in the same directory, so the replacement stays
-/// on one volume and no wider-readable copy ever holds the receipt's name.
+/// file is created with the private protected DACL in the same directory, so
+/// the replacement stays on one volume and only its private trustees ever hold
+/// the receipt's name.
 fn write_receipt_bytes(bytes: &[u8]) -> Result<(), FirewallError> {
     let directory = Path::new(windows::RUNTIME_DIR);
     std::fs::create_dir_all(directory).map_err(|_| FirewallError::BackendFailure)?;
@@ -897,6 +931,22 @@ mod tests {
             "an unparseable name with no recorded port is not guessed"
         );
         assert_eq!(prior_filter_port(None, "wg-basic-abc"), None);
+    }
+
+    #[test]
+    fn rollback_remembers_each_removed_filter_with_the_best_known_port() {
+        let mut changes = GatewayChanges::default();
+        changes.remember_filter_removed("wg-basic-abc-udp-51820", None);
+        changes.remember_filter_removed("wg-basic-def", Some(51821));
+        changes.remember_filter_removed("wg-basic-abc-udp-51820", Some(51820));
+        changes.remember_filter_removed("wg-basic-def", None);
+        assert_eq!(
+            changes.filters_to_restore,
+            vec![
+                ("wg-basic-abc-udp-51820".to_owned(), Some(51820)),
+                ("wg-basic-def".to_owned(), Some(51821)),
+            ]
+        );
     }
 
     #[test]

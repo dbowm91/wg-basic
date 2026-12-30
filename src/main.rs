@@ -587,6 +587,11 @@ fn darwin_system_install(
 /// Darwin `system status`: the owned layout and the launchd registration.
 #[cfg(target_os = "macos")]
 fn darwin_system_status() -> Result<(), String> {
+    if !nix::unistd::Uid::effective().is_root() {
+        return Err(
+            "system status requires effective root because the installation receipt is management-only; no automatic sudo is performed".into(),
+        );
+    }
     let status = wg_basic::launchd_install::status(std::path::Path::new("/"))
         .map_err(|error| error.to_string())?;
     println!(
@@ -3200,6 +3205,7 @@ fn set_network_enabled(state: PathBuf, socket: PathBuf, enabled: bool) -> Result
     if desired.state.interfaces.is_empty() {
         return Err("no managed server is configured".to_owned());
     }
+    let primary_interface_id = desired.state.interfaces[0].id;
     let was_enabled = desired.state.interfaces.iter().all(|interface| {
         product
             .state
@@ -3241,6 +3247,18 @@ fn set_network_enabled(state: PathBuf, socket: PathBuf, enabled: bool) -> Result
             "unknown"
         }
     };
+    if outcome != "enforced" {
+        // Committed but not confirmed enforced: record the same durable
+        // degraded-enforcement evidence the worker writes for HTTP mutations.
+        // The mutation is already durable, so an audit failure is not fatal.
+        if let Ok(store) = StateStore::open(&state) {
+            let _ = ProductService::new(&store).record_degraded_enforcement(
+                None,
+                primary_interface_id,
+                wg_basic::product::AuditResourceKind::Server,
+            );
+        }
+    }
     wg_basic::operational::emit(
         if enabled {
             "network.enabled"

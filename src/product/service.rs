@@ -1823,10 +1823,11 @@ fn validate_mtu(mtu: Option<u16>) -> Result<(), ProductError> {
 }
 
 fn validate_dns_servers(dns_servers: &[IpAddr]) -> Result<(), ProductError> {
-    if dns_servers
-        .iter()
-        .any(|address| address.is_unspecified() || address.is_multicast())
-    {
+    if dns_servers.iter().any(|address| {
+        address.is_unspecified()
+            || address.is_multicast()
+            || matches!(address, IpAddr::V4(address) if address.is_broadcast())
+    }) {
         return Err(ProductError::InvalidClientDnsServers);
     }
     Ok(())
