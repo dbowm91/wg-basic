@@ -122,8 +122,10 @@ pub(crate) fn supported_version() -> i64 {
 /// production migration. The production call site passes the real ones.
 ///
 /// Retention is deliberately bounded: the snapshot name carries the
-/// pre-migration version, and an existing snapshot for that same version is
-/// kept rather than replaced. wg-basic never accumulates automatic backups.
+/// pre-migration version, and an existing safe snapshot for that same version
+/// is kept rather than replaced. A pre-existing path that is not a regular,
+/// owner-private file fails the migration closed instead of being trusted as a
+/// snapshot. wg-basic never accumulates automatic backups.
 pub(super) fn recovery_snapshot(
     connection: &Connection,
     path: &Path,
@@ -139,9 +141,28 @@ pub(super) fn recovery_snapshot(
 
     let target = recovery_snapshot_path(path, current);
     // A snapshot that already exists corresponds to the same pre-migration
-    // schema, so it is kept rather than replaced.
-    if fs::symlink_metadata(&target).is_ok() {
-        return Ok(());
+    // schema, so it is kept rather than replaced -- but only when the path is a
+    // regular, owner-private file this process can trust as its snapshot.
+    match crate::state::privacy::inspect(&target, crate::state::privacy::current_uid()) {
+        Ok(inspection)
+            if inspection.is_file
+                && !inspection.is_symlink
+                && inspection.owner == inspection.expected
+                && inspection.mode & 0o077 == 0 =>
+        {
+            return Ok(());
+        }
+        Ok(_) => {
+            return Err(StateError::Corrupt(
+                "existing recovery snapshot is not a safe regular file",
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(StateError::Corrupt(
+                "existing recovery snapshot could not be inspected",
+            ))
+        }
     }
     // Another opener may have completed the migration after the caller read
     // `from_version`. A snapshot labelled with that version must not be taken

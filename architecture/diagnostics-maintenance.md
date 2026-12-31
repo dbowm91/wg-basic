@@ -138,7 +138,8 @@ stale lock files are free (contents not consulted); `EWOULDBLOCK` means held.
 `MaintenanceLease` allows shared–shared coexistence while any exclusive
 holder excludes everything. Restore additionally checks the per-process open
 registry (`src/state/inuse.rs`: every `StateStore` registers its normalized
-path): if this process holds the target or candidate open, restore refuses
+path and releases that claim only after its SQLite connection closes): if this
+process holds the target or candidate open, restore refuses
 with `TargetInUse`/`CandidateInUse` as defense in depth — the cross-process
 flock is the authority across processes.
 

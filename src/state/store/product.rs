@@ -38,6 +38,10 @@ use std::{collections::BTreeMap, net::IpAddr};
 pub const MAX_LIVE_ENROLLMENT_CAPABILITIES_PER_CLIENT: i64 = 8;
 /// Terminal link rows remain available for audit/debug correlation for seven days.
 pub const ENROLLMENT_TERMINAL_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
+/// Schema version from which every desired interface and client must have its
+/// complete product rows. Migration 012 backfills interface product settings
+/// for legacy interfaces, so earlier schemas may legitimately lack them.
+pub(crate) const PRODUCT_COVERAGE_SINCE_SCHEMA_VERSION: i64 = 12;
 /// Product audit is a bounded application history, not system-log retention.
 pub const MAX_AUDIT_EVENTS: i64 = 10_000;
 
@@ -182,6 +186,12 @@ impl StateStore {
         let (next_state, audit) = apply(&desired.state, &mut product)?;
         crate::domain::validate_desired_state(&next_state)?;
         validate_product(&next_state, &product)?;
+        let schema_version: i64 = transaction
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(StateError::database)?;
+        if schema_version >= PRODUCT_COVERAGE_SINCE_SCHEMA_VERSION {
+            validate_product_coverage(&next_state, &product)?;
+        }
 
         let next_generation = current.next().ok_or(StateError::GenerationExhausted)?;
 
@@ -570,6 +580,13 @@ pub fn validate_product(state: &DesiredState, product: &ProductState) -> Result<
             ));
         }
     }
+    for interface_id in product.network_operational_enabled.keys() {
+        if !interface_ids.contains(&interface_id) {
+            return Err(StateError::Corrupt(
+                "product operational state references an unknown interface",
+            ));
+        }
+    }
 
     let client_ids: Vec<&crate::domain::ClientId> = state
         .interfaces
@@ -587,6 +604,40 @@ pub fn validate_product(state: &DesiredState, product: &ProductState) -> Result<
             if dns.is_unspecified() || dns.is_multicast() {
                 return Err(StateError::Corrupt(
                     "client DNS list contains an unusable address",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks that every desired interface and client has its complete product rows.
+///
+/// [`validate_product`] proves that rows which exist reference real entities;
+/// this proves the converse, so a loaded snapshot cannot fail later on a missing
+/// operational row when the network is enabled or disabled.
+pub fn validate_product_coverage(
+    state: &DesiredState,
+    product: &ProductState,
+) -> Result<(), StateError> {
+    for interface in &state.interfaces {
+        if !product.interfaces.contains_key(&interface.id) {
+            return Err(StateError::Corrupt(
+                "product settings are missing for a managed interface",
+            ));
+        }
+        if !product
+            .network_operational_enabled
+            .contains_key(&interface.id)
+        {
+            return Err(StateError::Corrupt(
+                "operational state is missing for a managed interface",
+            ));
+        }
+        for client in &interface.clients {
+            if !product.clients.contains_key(&client.id) {
+                return Err(StateError::Corrupt(
+                    "product settings are missing for a managed client",
                 ));
             }
         }
@@ -997,8 +1048,8 @@ fn prune_terminal_enrollments(
     transaction
         .execute(
             "DELETE FROM enrollment_capabilities
-             WHERE created_at < ?1
-               AND (consumed_at IS NOT NULL OR revoked_at IS NOT NULL OR expires_at <= ?2)",
+             WHERE (consumed_at IS NOT NULL OR revoked_at IS NOT NULL OR expires_at <= ?2)
+               AND COALESCE(consumed_at, revoked_at, expires_at) < ?1",
             rusqlite::params![
                 now.saturating_sub(ENROLLMENT_TERMINAL_RETENTION_SECONDS),
                 now
@@ -1131,6 +1182,94 @@ mod retention_tests {
         let unique = ids.iter().collect::<std::collections::BTreeSet<_>>();
         assert_eq!(ids.len(), MAX_AUDIT_EVENTS as usize);
         assert_eq!(unique.len(), ids.len(), "pages have no duplicates");
+    }
+
+    #[test]
+    fn terminal_retention_runs_from_the_terminal_timestamp_not_creation() {
+        let scratch = Scratch::new();
+        let store = StateStore::initialize(scratch.0.join("state.db")).unwrap();
+        let now = 1_000_000_i64;
+        let retention = ENROLLMENT_TERMINAL_RETENTION_SECONDS;
+        let created = now - 3 * retention;
+        let rows = [
+            (
+                "keep-recent-consumed",
+                created,
+                now - 10,
+                Some(now - 10),
+                None,
+            ),
+            (
+                "keep-recent-revoked",
+                created,
+                now + 100,
+                None,
+                Some(now - 10),
+            ),
+            ("keep-live", created, now + 100, None, None),
+            ("delete-expired", created, now - retention - 1, None, None),
+            (
+                "delete-consumed",
+                created,
+                now + 100,
+                Some(now - retention - 1),
+                None,
+            ),
+            (
+                "delete-revoked",
+                created,
+                now + 100,
+                None,
+                Some(now - retention - 1),
+            ),
+        ];
+        {
+            let connection = store.lock().unwrap();
+            connection
+                .execute_batch("PRAGMA foreign_keys = OFF")
+                .unwrap();
+            for (index, (id, created_at, expires_at, consumed_at, revoked_at)) in
+                rows.iter().enumerate()
+            {
+                connection
+                    .execute(
+                        "INSERT INTO enrollment_capabilities
+                             (capability_id, client_id, token_digest, creator_principal_id,
+                              created_at, expires_at, consumed_at, revoked_at)
+                         VALUES (?1, 'missing-client', ?2, NULL, ?3, ?4, ?5, ?6)",
+                        rusqlite::params![
+                            id,
+                            format!("{index:064x}"),
+                            created_at,
+                            expires_at,
+                            consumed_at,
+                            revoked_at,
+                        ],
+                    )
+                    .unwrap();
+            }
+            connection
+                .execute_batch("PRAGMA foreign_keys = ON")
+                .unwrap();
+        }
+
+        let removed = store.prune_terminal_enrollment_capabilities(now).unwrap();
+        assert_eq!(
+            removed, 3,
+            "only rows terminal for longer than retention go"
+        );
+
+        let connection = store.lock().unwrap();
+        for id in ["keep-recent-consumed", "keep-recent-revoked", "keep-live"] {
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM enrollment_capabilities WHERE capability_id = ?1)",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(exists, "{id} must be retained");
+        }
     }
 
     #[test]

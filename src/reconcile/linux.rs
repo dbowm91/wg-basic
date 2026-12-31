@@ -1,4 +1,6 @@
-use super::apply::{failure_category, plan_reached, MutationBatchError, ReconcileBackend};
+use super::apply::{
+    failure_category, failure_status, plan_reached, MutationBatchError, ReconcileBackend,
+};
 use super::model::DesiredManagedInterface;
 use super::psk_cache::PresharedKeyApplyCache;
 use super::{Mutation, ObservedLinkKind, ObservedManagedInterface, ObservedRoute, ReconcileError};
@@ -80,6 +82,7 @@ impl ReconcileBackend for LinuxNetworkBackend {
             session
                 .apply_mutation(self, interface, protocol, mutation)
                 .await
+                .map_err(|failure| failure.error)
         })
     }
 
@@ -88,11 +91,20 @@ impl ReconcileBackend for LinuxNetworkBackend {
         interface: &InterfaceName,
         mutations: Vec<Mutation>,
     ) -> Result<(), MutationBatchError> {
-        let runtime = backend_runtime().map_err(|error| MutationBatchError { index: 0, error })?;
+        let runtime = backend_runtime().map_err(|error| MutationBatchError {
+            index: 0,
+            error,
+            partial_mutation: false,
+        })?;
         runtime.block_on(async {
-            let mut session = LinuxNetlinkSession::connect()
-                .await
-                .map_err(|error| MutationBatchError { index: 0, error })?;
+            let mut session =
+                LinuxNetlinkSession::connect()
+                    .await
+                    .map_err(|error| MutationBatchError {
+                        index: 0,
+                        error,
+                        partial_mutation: false,
+                    })?;
             let protocol = if mutations_use_amnezia(&mutations) {
                 DataplaneProtocol::AmneziaWireGuard
             } else if mutations
@@ -102,7 +114,11 @@ impl ReconcileBackend for LinuxNetworkBackend {
                 session
                     .interface_protocol(interface)
                     .await
-                    .map_err(|error| MutationBatchError { index: 0, error })?
+                    .map_err(|error| MutationBatchError {
+                        index: 0,
+                        error,
+                        partial_mutation: false,
+                    })?
             } else {
                 DataplaneProtocol::WireGuard
             };
@@ -110,6 +126,21 @@ impl ReconcileBackend for LinuxNetworkBackend {
                 .apply_mutations_coalesced(self, interface, protocol, mutations)
                 .await
         })
+    }
+}
+
+/// A failed single mutation and whether it left a partial change behind.
+struct MutationFailure {
+    error: ReconcileError,
+    partial_mutation: bool,
+}
+
+impl From<ReconcileError> for MutationFailure {
+    fn from(error: ReconcileError) -> Self {
+        Self {
+            error,
+            partial_mutation: false,
+        }
     }
 }
 
@@ -234,13 +265,7 @@ impl LinuxNetlinkSession {
             });
             return Ok(ApplyReceipt {
                 interface: desired.interface.clone(),
-                status: if raced_to_desired {
-                    ApplyStatus::AlreadyConverged
-                } else if completed_actions == 0 {
-                    ApplyStatus::FailedBeforeMutation
-                } else {
-                    ApplyStatus::PartialFailure
-                },
+                status: failure_status(completed_actions, error.partial_mutation, raced_to_desired),
                 failed_action: Some(planned_actions[error.index].clone()),
                 failure: (!raced_to_desired).then_some(failure_category(&error.error)),
                 planned_actions,
@@ -434,11 +459,15 @@ impl LinuxNetlinkSession {
                 continue;
             }
             let mutation = mutations[index].clone();
-            if let Err(error) = self
+            if let Err(failure) = self
                 .apply_mutation(backend, interface, protocol, mutation)
                 .await
             {
-                return Err(MutationBatchError { index, error });
+                return Err(MutationBatchError {
+                    index,
+                    error: failure.error,
+                    partial_mutation: failure.partial_mutation,
+                });
             }
             index += 1;
         }
@@ -466,7 +495,7 @@ impl LinuxNetlinkSession {
         interface: &InterfaceName,
         protocol: DataplaneProtocol,
         mutation: Mutation,
-    ) -> Result<(), ReconcileError> {
+    ) -> Result<(), MutationFailure> {
         let _ = backend;
         let handle = &self.rtnl;
         match mutation {
@@ -856,12 +885,16 @@ async fn tag_created_link(
     handle: &Handle,
     interface: &InterfaceName,
     owner_tag: &OwnerTag,
-) -> Result<(), ReconcileError> {
+) -> Result<(), MutationFailure> {
     if let Err(error) = set_owner_tag(handle, interface, owner_tag).await {
-        if let Ok(index) = lookup_link_index(handle, interface).await {
-            let _ = handle.link().del(index).execute().await;
-        }
-        return Err(error);
+        let partial_mutation = match lookup_link_index(handle, interface).await {
+            Ok(index) => handle.link().del(index).execute().await.is_err(),
+            Err(_) => true,
+        };
+        return Err(MutationFailure {
+            error,
+            partial_mutation,
+        });
     }
     Ok(())
 }
@@ -924,6 +957,7 @@ fn batch_error(start: usize, offset: usize, error: ReconcileError) -> MutationBa
     MutationBatchError {
         index: start + offset,
         error,
+        partial_mutation: false,
     }
 }
 
@@ -967,6 +1001,7 @@ mod tests {
     fn a_batched_failure_offset_maps_to_the_batch_mutation_index() {
         let failure = batch_error(2, 1, ReconcileError::BackendFailure);
         assert_eq!(failure.index, 3);
+        assert!(!failure.partial_mutation);
     }
 
     fn route_with_interface(ifindex: u32) -> RouteMessage {

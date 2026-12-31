@@ -131,8 +131,11 @@ The **plan reports what it observed; the apply is what refuses.** A plan
 carries the verdict and the exact rules the operator has to install
 (`FirewallPlanSummary::required_filter_rules`), so the diagnostics can name
 the missing prerequisite and the missing rules; the apply returns the
-refusal. Nothing is repaired by guessing, and a drifted filter is never
-rewritten.
+refusal. When the apply has already released the product's own anchor before
+hitting a routed-LAN prerequisite refusal, it returns a `PartialFailure`
+receipt carrying the specific refusal category instead of discarding that
+mutation in an error. Nothing is repaired by guessing, and a drifted filter is
+never rewritten.
 
 The rules reach the operator as **structured data**, not as prose: the
 doctor's `routed_lan` check carries them in `required_filter_rules`, because
@@ -349,8 +352,10 @@ overwritten even if the plan was stale.
 A product-owned file is replaceable stale state. The gateway is already
 converged only when the file bytes and both loaded rule classes match the
 rendered policy; a plan then reports no action and apply returns `NoChange`
-without writing. A markerless existing file is a conflict rather than drift:
-the product cannot prove it owns it. With no anchor file, an anchor holding
+without writing. After the anchor file is written, a failed observation or
+drift check returns a `PartialFailure` receipt with the specific failure
+category rather than an error that hides the mutation. A markerless existing
+file is a conflict rather than drift: the product cannot prove it owns it. With no anchor file, an anchor holding
 empty or already-matching loaded rules is ready to install; loaded rules that
 do not match the rendered policy are a conflict.
 

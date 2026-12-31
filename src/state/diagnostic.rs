@@ -4,7 +4,8 @@ use crate::{
     domain::{validate_desired_state, DesiredGeneration},
     state::{
         store::{desired, product, sql},
-        ConvergenceRecord, InstallationMetadata, PersistedDesiredState, ProductState, StateError,
+        AttemptDisposition, ConvergenceRecord, InstallationMetadata, PersistedDesiredState,
+        ProductState, StateError,
     },
 };
 use rusqlite::{Connection, OpenFlags};
@@ -210,6 +211,10 @@ pub fn inspect_readonly(path: &Path) -> Result<StateDiagnostic, StateError> {
     let desired = desired::load_desired(&connection)?;
     validate_desired_state(&desired.state)?;
     let product = product::read_product_at_schema(&connection, schema_version)?;
+    product::validate_product(&desired.state, &product)?;
+    if schema_version >= product::PRODUCT_COVERAGE_SINCE_SCHEMA_VERSION {
+        product::validate_product_coverage(&desired.state, &product)?;
+    }
     let convergence = connection
         .query_row(
             "SELECT last_attempted_generation, last_converged_generation,
@@ -227,11 +232,20 @@ pub fn inspect_readonly(path: &Path) -> Result<StateDiagnostic, StateError> {
         )
         .map_err(StateError::database)
         .and_then(|(attempted, converged, timestamp, outcome)| {
+            let last_outcome = match outcome {
+                None => None,
+                Some(value) => {
+                    if AttemptDisposition::parse_category(&value).is_none() {
+                        return Err(StateError::Corrupt("invalid stored convergence outcome"));
+                    }
+                    Some(value)
+                }
+            };
             Ok(ConvergenceRecord {
                 last_attempted_generation: parse_generation(attempted)?,
                 last_converged_generation: parse_generation(converged)?,
                 last_attempt_timestamp: timestamp,
-                last_outcome: outcome,
+                last_outcome,
             })
         })?;
 

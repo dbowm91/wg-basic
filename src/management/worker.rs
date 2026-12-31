@@ -2224,7 +2224,10 @@ mod tests {
 
         // The command budget is this deadline minus the one-second reply
         // margin. A stalled probe must return inside its budget so a queued
-        // login is still answered before the reply deadline.
+        // command is still answered before the reply deadline. The queued
+        // command is deliberately a cheap state read rather than a login:
+        // Argon2 verification is CPU-bound and would measure hashing time
+        // instead of the probe budget this test pins.
         let reply_deadline = Duration::from_secs(3);
         let startup = spawn(WorkerConfig {
             backend_startup_wait: Duration::ZERO,
@@ -2236,18 +2239,13 @@ mod tests {
 
         let client = startup.client();
         let started = std::time::Instant::now();
-        let (probe, login) = tokio::join!(
-            client.probe_backend(),
-            client.authenticate("admin".into(), "a long enough admin password".into())
-        );
+        let (probe, status) = tokio::join!(client.probe_backend(), client.admin_status());
         let elapsed = started.elapsed();
 
         let probe = probe.expect("a stalled backend is a non-answer, not a worker timeout");
         assert!(!probe.answered);
-        assert!(
-            matches!(login, Err(WorkerError::Rejected)),
-            "the queued login is answered after the bounded probe"
-        );
+        let status = status.expect("the queued command is answered after the bounded probe");
+        assert!(status.is_none(), "a fresh store has no administrator");
         assert!(
             elapsed < reply_deadline,
             "probe plus queued login must finish inside the reply deadline: {elapsed:?}"
@@ -2801,10 +2799,25 @@ mod tests {
             dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
         });
 
+        let interface_id = state.interfaces[0].id;
         let store = StateStore::initialize(temp.db()).unwrap();
         let generation = store.load().unwrap().generation;
         store
             .mutate_product(generation, None, |_, product| {
+                product.interfaces.insert(
+                    interface_id,
+                    crate::state::InterfaceProductState {
+                        interface_id,
+                        advertised_endpoint: crate::product::AdvertisedEndpoint::new(
+                            "vpn.example.com",
+                            51820,
+                        )
+                        .unwrap(),
+                    },
+                );
+                product
+                    .network_operational_enabled
+                    .insert(interface_id, true);
                 let mut record = crate::state::ClientProductRecord::new(
                     crate::product::ClientLabel::new("expiring").unwrap(),
                     now - 100,
@@ -2946,10 +2959,25 @@ mod tests {
             dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
         });
 
+        let interface_id = state.interfaces[0].id;
         let store = StateStore::initialize(temp.db()).unwrap();
         let generation = store.load().unwrap().generation;
         store
             .mutate_product(generation, None, |_, product| {
+                product.interfaces.insert(
+                    interface_id,
+                    crate::state::InterfaceProductState {
+                        interface_id,
+                        advertised_endpoint: crate::product::AdvertisedEndpoint::new(
+                            "vpn.example.com",
+                            51820,
+                        )
+                        .unwrap(),
+                    },
+                );
+                product
+                    .network_operational_enabled
+                    .insert(interface_id, true);
                 let mut record = crate::state::ClientProductRecord::new(
                     crate::product::ClientLabel::new("counted").unwrap(),
                     1_700_000_000,

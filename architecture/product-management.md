@@ -101,10 +101,11 @@ at most 100 immutable events and use timestamp plus event ID to continue
 newest-first ordering.
 
 Each client may have at most eight live enrollment capabilities. Startup and
-capability creation prune consumed, revoked, or expired capability rows older
-than seven days; their audit events remain. Audit storage retains the newest
-10,000 rows, deleting oldest rows deterministically by timestamp and event ID
-inside the writing transaction. Retention does not advance DesiredGeneration.
+capability creation prune consumed, revoked, or expired capability rows once
+seven days have passed since their terminal timestamp; their audit events
+remain. Audit storage retains the newest 10,000 rows, deleting oldest rows
+deterministically by timestamp and event ID inside the writing transaction.
+Retention does not advance DesiredGeneration.
 
 `GET /api/v1/network-prerequisites` is an authenticated read with no body and
 no CSRF token. `host_platform` is the platform this binary was built for: `linux`, `macos`,

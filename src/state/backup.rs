@@ -349,6 +349,9 @@ fn stage_restore(
     validate_desired_state(&persisted.state).map_err(StateError::Validation)?;
     let product = inspection.load_product()?;
     super::store::product::validate_product(&persisted.state, &product.state)?;
+    if schema_version >= super::store::product::PRODUCT_COVERAGE_SINCE_SCHEMA_VERSION {
+        super::store::product::validate_product_coverage(&persisted.state, &product.state)?;
+    }
     // Convergence evidence is not enforced by a CHECK constraint, so a tampered
     // or partially written database could carry an untypable generation. Refuse
     // it before promotion rather than installing a store whose convergence view

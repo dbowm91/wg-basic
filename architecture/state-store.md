@@ -150,10 +150,12 @@ survives this step, and desired generation does not move.
 
 Session storage is bounded to 32 live sessions per principal; expired sessions
 are pruned at serve startup and before successful issuance. Enrollment storage
-allows eight live capabilities per client and prunes terminal rows after seven
-days. Product audit history retains the newest 10,000 events, with deterministic
-timestamp/event-ID pruning in the same transaction as insertion. These retention
-operations do not independently advance DesiredGeneration.
+allows eight live capabilities per client and prunes consumed, revoked, or
+expired terminal rows once seven days have passed since their terminal
+timestamp (consumption, revocation, or expiry, whichever applies). Product audit
+history retains the newest 10,000 events, with deterministic timestamp/event-ID
+pruning in the same transaction as insertion. These retention operations do not
+independently advance DesiredGeneration.
 
 `serve` holds an advisory lock at `<state>.serve.lock` for its full lifetime.
 The kernel lock, not the file's PID text, proves ownership and is released on
@@ -195,7 +197,7 @@ The store also records what happened when a generation was applied:
 
 The first two methods store the generation they are given without re-checking it; the single reconciliation worker calls them serially, so an attempt's start and result cannot interleave with a newer generation's convergence update. Only `record_converged_if_current` is conditioned on the current generation. An apply can still be in flight when a newer generation commits. If its receipt advanced convergence unconditionally, an older generation would claim convergence on behalf of a newer one. Instead the generation is re-checked inside the same write transaction; when the store has moved on, the receipt is kept with the outcome `superseded` and convergence is left alone.
 
-Outcomes are stored as **categories**, never messages. A reconcile error string can carry kernel detail, so persisting it would risk accumulating sensitive text in the database. The categories are `converged`, `partial_failure`, `verification_failed`, `failed_before_mutation`, `superseded`, `state_conflict`, `backend_unavailable`, `unauthorized`, and `rejected`.
+Outcomes are stored as **categories**, never messages. A reconcile error string can carry kernel detail, so persisting it would risk accumulating sensitive text in the database. The categories are `converged`, `partial_failure`, `verification_failed`, `failed_before_mutation`, `superseded`, `state_conflict`, `backend_unavailable`, `unauthorized`, and `rejected`. A stored outcome outside that vocabulary is treated as corruption when read, inspected, or restored.
 
 The evidence is a record of a past apply, not a claim about the present kernel: the network may have drifted while the product was stopped. Startup therefore reconciles unconditionally rather than skipping work when the evidence looks complete. See [startup reconciliation and crash/restart recovery](startup-recovery.md).
 
@@ -209,11 +211,11 @@ The store is synchronous by design. It owns exactly one `rusqlite::Connection` b
 
 ## Backup, restore, and migration
 
-Backup uses SQLite's online backup API, never a file copy of a live WAL database, and holds the store's mutation lock. Promotion requires the artifact's installation identity to match the live store, and the receipt's generation and schema version are read from the verified artifact itself. Restore is offline and exclusive: it proves the candidate readable, integrity-clean, not-newer-than-this-binary, migratable, and fully loadable into typed state *before* anything is replaced, and it retains the previous database.
+Backup uses SQLite's online backup API, never a file copy of a live WAL database, and holds the store's mutation lock. Promotion requires the artifact's installation identity to match the live store, and the receipt's generation and schema version are read from the verified artifact itself. Restore is offline and exclusive: it proves the candidate readable, integrity-clean, not-newer-than-this-binary, migratable, and fully loadable into typed desired, product, and convergence state — including complete per-interface and per-client product rows on current schema versions — *before* anything is replaced, and it retains the previous database.
 
 The updater's `state identity` projection uses a separate SQLite read-only connection. It reads historical schema versions as they are stored and never runs pending migrations; while a service is live it reads committed WAL data only when both owner-private WAL sidecars are present. Recovery checks therefore cannot silently migrate a restored database before selecting the compatible binary.
 
-A schema-changing migration first writes a deterministic `<state>.pre-migration-v<N>` snapshot beside the database, staged as `<state>.pre-migration-v<N>.partial.<uuid>` and removed on both success and failure. Retention is bounded: the name carries the version, and wg-basic never accumulates automatic backups. A crash-left partial is a recognized purge artifact; the updater likewise removes its staged state copies on failure and purge recognizes crash-left `.wg-basic-update-<uuid>.db` / `.wg-basic-restore-<transaction-uuid>-<uuid>.db` files.
+A schema-changing migration first writes a deterministic `<state>.pre-migration-v<N>` snapshot beside the database, staged as `<state>.pre-migration-v<N>.partial.<uuid>` and removed on both success and failure. Retention is bounded: the name carries the version, and wg-basic never accumulates automatic backups. An existing snapshot is reused only if it is a regular, owner-only file; an unsafe path fails the migration closed. A crash-left partial is a recognized purge artifact; the updater likewise removes its staged state copies on failure and purge recognizes crash-left `.wg-basic-update-<uuid>.db` / `.wg-basic-restore-<transaction-uuid>-<uuid>.db` files.
 
 Backups contain the VPN secrets and are created `0600`. Neither operation contacts the kernel. See [state backup, restore, and migration](../docs/state-backup-restore.md) for the operator contract.
 

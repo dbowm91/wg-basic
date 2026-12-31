@@ -33,6 +33,12 @@ pub(crate) fn register(path: &Path) {
 
 /// Records that this process no longer holds `path` open.
 pub(crate) fn unregister(path: &Path) {
+    #[cfg(test)]
+    UNREGISTER_PROBE.with(|probe| {
+        if let Some(probe) = probe.borrow_mut().as_mut() {
+            probe(path);
+        }
+    });
     let key = canonical_key(path);
     if let Ok(mut open) = open_databases().lock() {
         if let Some(count) = open.get_mut(&key) {
@@ -42,6 +48,33 @@ pub(crate) fn unregister(path: &Path) {
             }
         }
     }
+}
+
+#[cfg(test)]
+type UnregisterProbe = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static UNREGISTER_PROBE: std::cell::RefCell<Option<UnregisterProbe>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Installs a thread-local observer called as a store releases its path claim.
+///
+/// Tests use this to prove the SQLite connection is already closed at the
+/// moment the in-process claim is released.
+#[cfg(test)]
+pub(crate) fn set_unregister_probe(probe: impl FnMut(&Path) + 'static) {
+    UNREGISTER_PROBE.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(probe));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn clear_unregister_probe() {
+    UNREGISTER_PROBE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
 }
 
 /// Whether this process currently holds `path` open.

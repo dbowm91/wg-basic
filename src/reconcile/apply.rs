@@ -51,7 +51,11 @@ pub(crate) trait ReconcileBackend {
     ) -> Result<(), MutationBatchError> {
         for (index, mutation) in mutations.into_iter().enumerate() {
             if let Err(error) = self.apply(interface, mutation) {
-                return Err(MutationBatchError { index, error });
+                return Err(MutationBatchError {
+                    index,
+                    error,
+                    partial_mutation: false,
+                });
             }
         }
         Ok(())
@@ -63,6 +67,9 @@ pub(crate) trait ReconcileBackend {
 pub(crate) struct MutationBatchError {
     pub(crate) index: usize,
     pub(crate) error: ReconcileError,
+    /// Whether the failed mutation itself left a partial change behind even
+    /// though its planned action did not complete.
+    pub(crate) partial_mutation: bool,
 }
 
 /// Whether a plan has reached the desired state.
@@ -195,8 +202,11 @@ pub(crate) fn apply_with_backend_and_cache(
     let planned_actions = plan.summary.actions;
     let mutation_count = planned_actions.len();
     let planned_mutations = plan.mutations.clone();
-    if let Err(MutationBatchError { index, error }) =
-        backend.apply_mutations(&desired.interface, plan.mutations)
+    if let Err(MutationBatchError {
+        index,
+        error,
+        partial_mutation,
+    }) = backend.apply_mutations(&desired.interface, plan.mutations)
     {
         let completed_actions = index;
         let failed = planned_mutations.get(index);
@@ -210,13 +220,7 @@ pub(crate) fn apply_with_backend_and_cache(
         });
         return Ok(ApplyReceipt {
             interface: desired.interface.clone(),
-            status: if raced_to_desired {
-                ApplyStatus::AlreadyConverged
-            } else if completed_actions == 0 {
-                ApplyStatus::FailedBeforeMutation
-            } else {
-                ApplyStatus::PartialFailure
-            },
+            status: failure_status(completed_actions, partial_mutation, raced_to_desired),
             failed_action: Some(planned_actions[index].clone()),
             failure: (!raced_to_desired).then_some(failure_category(&error)),
             planned_actions,
@@ -259,6 +263,24 @@ pub(crate) fn apply_with_backend_and_cache(
         failure: (!converged).then_some(SafeFailureCategory::KernelRejected),
         observed_after: Some(observed_after),
     })
+}
+
+/// Classifies a failed mutation batch into the receipt status.
+///
+/// A mutation that partially applied and could not be rolled back is a partial
+/// failure even when no planned action completed as a whole.
+pub(crate) fn failure_status(
+    completed_actions: usize,
+    partial_mutation: bool,
+    raced_to_desired: bool,
+) -> ApplyStatus {
+    if raced_to_desired {
+        ApplyStatus::AlreadyConverged
+    } else if completed_actions == 0 && !partial_mutation {
+        ApplyStatus::FailedBeforeMutation
+    } else {
+        ApplyStatus::PartialFailure
+    }
 }
 
 /// Maps a backend failure onto the portable, secret-safe failure vocabulary.
@@ -322,6 +344,17 @@ mod tests {
         derive_public_key, ObservedWireGuardDevice, ObservedWireGuardPeer, PeerMutation,
         WireGuardValidationError,
     };
+
+    #[test]
+    fn failure_status_distinguishes_no_mutation_from_leftover_state() {
+        assert_eq!(
+            failure_status(0, false, false),
+            ApplyStatus::FailedBeforeMutation
+        );
+        assert_eq!(failure_status(0, true, false), ApplyStatus::PartialFailure);
+        assert_eq!(failure_status(2, false, false), ApplyStatus::PartialFailure);
+        assert_eq!(failure_status(0, true, true), ApplyStatus::AlreadyConverged);
+    }
 
     struct PresharedKeyBackend {
         state: std::sync::Mutex<ObservedManagedInterface>,

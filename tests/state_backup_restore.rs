@@ -17,9 +17,11 @@ use wg_basic::{
         DesiredNetworkPolicy, DesiredPeer, DesiredState, InterfaceId, LinkLifecycle, NetworkPrefix,
         OwnershipDeclaration, PeerId, PrivateKey, PublicKey, ResourcePresence,
     },
+    product::{AdvertisedEndpoint, AuditAction, ClientLabel},
     state::{
-        restore, retained_previous_path, validate_candidate, verify_candidate_readonly,
-        AttemptDisposition, StateError, StateStore, INITIAL_DESIRED_GENERATION,
+        inspect_readonly, restore, retained_previous_path, validate_candidate,
+        verify_candidate_readonly, AttemptDisposition, ClientProductRecord, InterfaceProductState,
+        ProductAudit, ProductState, StateError, StateStore, INITIAL_DESIRED_GENERATION,
     },
 };
 
@@ -137,6 +139,30 @@ fn desired_state(interface_id: InterfaceId) -> DesiredState {
     }
 }
 
+/// A complete product snapshot for every desired interface and client.
+fn product_for(state: &DesiredState) -> ProductState {
+    let mut product = ProductState::default();
+    for interface in &state.interfaces {
+        product.interfaces.insert(
+            interface.id,
+            InterfaceProductState {
+                interface_id: interface.id,
+                advertised_endpoint: AdvertisedEndpoint::new("vpn.example.test", 51820).unwrap(),
+            },
+        );
+        product
+            .network_operational_enabled
+            .insert(interface.id, true);
+        for client in &interface.clients {
+            product.clients.insert(
+                client.id,
+                ClientProductRecord::new(ClientLabel::new("backup-client").unwrap(), 1_700_000_000),
+            );
+        }
+    }
+    product
+}
+
 /// Initializes a store and commits a real snapshot at exactly `generation`.
 fn seed(path: &Path, generation: u64) -> (StateStore, InterfaceId) {
     let interface_id = InterfaceId::new();
@@ -150,7 +176,14 @@ fn seed(path: &Path, generation: u64) -> (StateStore, InterfaceId) {
                 InterfaceId::new()
             },
         );
-        let committed = store.mutate(expected, |_| Ok(snapshot)).unwrap();
+        let committed = store
+            .mutate_product(expected, None, |_, product| {
+                *product = product_for(&snapshot);
+                let audit =
+                    ProductAudit::server(AuditAction::ServerSetup, snapshot.interfaces[0].id);
+                Ok((snapshot, audit))
+            })
+            .unwrap();
         expected = committed.generation;
     }
     (store, interface_id)
@@ -584,21 +617,24 @@ fn a_restore_refuses_a_backup_with_invalid_product_state() {
         .unwrap();
     connection
         .execute(
-            "INSERT INTO client_product_settings
-                 (client_id, label, enabled, client_keepalive_seconds, created_at, updated_at)
-             VALUES (?1, 'bad-dns', 1, NULL, 1, 1)",
-            rusqlite::params![client_id],
-        )
-        .unwrap();
-    connection
-        .execute(
             "INSERT INTO client_dns_servers (client_id, position, address)
              VALUES (?1, 0, '0.0.0.0')",
             rusqlite::params![client_id],
         )
         .unwrap();
     drop(connection);
+    remove_sidecars(&destination);
 
+    let inspection = inspect_readonly(&destination)
+        .err()
+        .expect("read-only inspection must fail");
+    assert!(
+        matches!(
+            inspection,
+            StateError::Corrupt("client DNS list contains an unusable address")
+        ),
+        "read-only inspection must apply the same product validation: {inspection:?}"
+    );
     let target = TempDir::new();
     let error = restore(&destination, target.db()).unwrap_err();
     assert!(
@@ -649,6 +685,123 @@ fn a_restore_refuses_a_backup_with_invalid_convergence_state() {
             "a refused restore must not install the target"
         );
     }
+}
+
+#[test]
+fn a_restore_refuses_a_backup_with_an_unknown_convergence_outcome() {
+    let temp = TempDir::new();
+    let (store, destination) = seed_and_backup(&temp, 2);
+    drop(store);
+
+    execute_sql(
+        &destination,
+        "UPDATE convergence_state SET last_outcome = 'not-a-category' WHERE singleton = 1;",
+    );
+    remove_sidecars(&destination);
+
+    let inspection = inspect_readonly(&destination)
+        .err()
+        .expect("read-only inspection must fail");
+    assert!(
+        matches!(
+            inspection,
+            StateError::Corrupt("invalid stored convergence outcome")
+        ),
+        "read-only inspection must reject an untypable outcome: {inspection:?}"
+    );
+    let target = TempDir::new();
+    let error = restore(&destination, target.db()).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StateError::Corrupt("invalid stored convergence outcome")
+        ),
+        "restore must validate convergence evidence before promotion: {error:?}"
+    );
+    assert!(!target.db().exists(), "a refused restore leaves no target");
+}
+
+#[test]
+fn restore_and_inspection_require_complete_product_rows() {
+    for (table, expected) in [
+        (
+            "interface_product_settings",
+            "product settings are missing for a managed interface",
+        ),
+        (
+            "network_operational_state",
+            "operational state is missing for a managed interface",
+        ),
+        (
+            "client_product_settings",
+            "product settings are missing for a managed client",
+        ),
+    ] {
+        let temp = TempDir::new();
+        let (store, destination) = seed_and_backup(&temp, 2);
+        drop(store);
+
+        execute_sql(&destination, &format!("DELETE FROM {table};"));
+        remove_sidecars(&destination);
+
+        let inspection = inspect_readonly(&destination)
+            .err()
+            .expect("read-only inspection must fail");
+        assert!(
+            matches!(&inspection, StateError::Corrupt(message) if *message == expected),
+            "inspection must refuse missing {table}: {inspection:?}"
+        );
+        let target = TempDir::new();
+        let error = restore(&destination, target.db()).unwrap_err();
+        assert!(
+            matches!(&error, StateError::Corrupt(message) if *message == expected),
+            "restore must refuse missing {table}: {error:?}"
+        );
+        assert!(
+            !target.db().exists(),
+            "a refused restore must not install the target"
+        );
+    }
+}
+
+#[test]
+fn a_product_mutation_must_keep_product_rows_total() {
+    let temp = TempDir::new();
+    let store = StateStore::initialize(temp.db()).expect("initialize");
+    let interface_id = InterfaceId::new();
+    let snapshot = desired_state(interface_id);
+
+    let error = store
+        .mutate_product(INITIAL_DESIRED_GENERATION, None, |_, product| {
+            *product = ProductState::default();
+            let audit = ProductAudit::server(AuditAction::ServerSetup, interface_id);
+            Ok((desired_state(interface_id), audit))
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StateError::Corrupt("product settings are missing for a managed interface")
+        ),
+        "a mutation that drops product rows must be refused: {error:?}"
+    );
+    assert_eq!(
+        store.current_generation().unwrap(),
+        INITIAL_DESIRED_GENERATION,
+        "a refused mutation must not advance the generation"
+    );
+
+    let committed = store
+        .mutate_product(INITIAL_DESIRED_GENERATION, None, |_, product| {
+            *product = product_for(&snapshot);
+            let audit = ProductAudit::server(AuditAction::ServerSetup, interface_id);
+            Ok((snapshot, audit))
+        })
+        .expect("complete product coverage must commit");
+    assert_eq!(
+        committed.generation,
+        INITIAL_DESIRED_GENERATION.next().unwrap()
+    );
 }
 
 #[test]
@@ -978,6 +1131,14 @@ fn execute_sql(path: &Path, sql: &str) {
     connection
         .execute_batch(sql)
         .expect("fixture SQL must apply");
+}
+
+fn remove_sidecars(path: &Path) {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = fs::remove_file(std::path::PathBuf::from(sidecar));
+    }
 }
 
 /// Injects one orphan session row for the foreign-key verification fixtures.

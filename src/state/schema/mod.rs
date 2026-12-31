@@ -1347,6 +1347,49 @@ mod tests {
     }
 
     #[test]
+    fn an_existing_recovery_snapshot_must_be_a_safe_regular_file() {
+        let temp = TempDir::new();
+        migrations::initialize_at_version(&temp.db(), 1).unwrap();
+        let connection = Connection::open(temp.db()).unwrap();
+        let target = recovery_snapshot_path(&temp.db(), 1);
+        fs::create_dir(&target).unwrap();
+        let error = recovery_snapshot(&connection, &temp.db(), 1, 2).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StateError::Corrupt("existing recovery snapshot is not a safe regular file")
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_existing_safe_snapshot_is_kept_and_a_permissive_one_is_refused() {
+        let temp = TempDir::new();
+        migrations::initialize_at_version(&temp.db(), 1).unwrap();
+        let connection = Connection::open(temp.db()).unwrap();
+        let target = recovery_snapshot_path(&temp.db(), 1);
+        recovery_snapshot(&connection, &temp.db(), 1, 2).unwrap();
+        let bytes = fs::read(&target).unwrap();
+        recovery_snapshot(&connection, &temp.db(), 1, 2).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), bytes, "a safe snapshot is kept");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+            let error = recovery_snapshot(&connection, &temp.db(), 1, 2).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    StateError::Corrupt("existing recovery snapshot is not a safe regular file")
+                ),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_stale_partial_snapshot_does_not_block_or_get_deleted() {
         let temp = TempDir::new();
         migrations::initialize_at_version(&temp.db(), 1).unwrap();

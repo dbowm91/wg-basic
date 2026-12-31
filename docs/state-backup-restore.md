@@ -69,9 +69,11 @@ Restore validates the candidate before replacing anything. It checks that the
 candidate is a regular file owned by the caller, checks SQLite integrity and
 foreign keys, rejects a schema newer than the binary supports, copies the
 candidate to a private staging database, applies migrations to that copy, and
-validates the full typed desired state. It then syncs the staged file and
-retains the previous database and its `-wal`/`-shm` sidecars as
-`<state>.pre-restore` before promotion.
+validates the full typed desired state, the stored product state including a
+complete per-interface and per-client product/operational row set (for current
+schema versions), and the convergence evidence (valid generations and outcome
+category). It then syncs the staged file and retains the previous database and
+its `-wal`/`-shm` sidecars as `<state>.pre-restore` before promotion.
 
 If validation or promotion fails, the current database remains in place and
 the candidate is not modified. Do not start an older binary against a database
@@ -95,8 +97,11 @@ Migrations run in order and each migration is transactional. Historical
 migration SQL is not rewritten. Before migrating an existing database, the
 program writes a recovery snapshot named `<state>.pre-migration-v<N>`, where
 `N` is the schema version being migrated from. New databases and databases
-with no pending migration do not get a snapshot. Existing snapshots are kept,
-not overwritten, so wg-basic does not accumulate repeated automatic backups.
+with no pending migration do not get a snapshot. An existing snapshot that is
+a regular, owner-only file is kept and not overwritten, so wg-basic does not
+accumulate repeated automatic backups; a path that is not a safe regular
+owner-only file (for example a symlink or directory) fails the migration
+closed rather than being trusted as a snapshot.
 
 A snapshot is staged as `<state>.pre-migration-v<N>.partial.<uuid>` and the
 staging file is removed on success or failure; a crash-left partial is

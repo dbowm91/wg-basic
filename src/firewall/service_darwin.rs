@@ -59,7 +59,7 @@
 use super::pf;
 use super::pfctl;
 use super::policy::{
-    DesiredNetworkPolicy, FirewallActionKind, FirewallApplyReceipt, FirewallError,
+    DesiredNetworkPolicy, FirewallActionKind, FirewallApplyReceipt, FirewallError, FirewallFailure,
     FirewallPlanSummary, FirewallWarning, GatewayVerdict, Ipv4Forwarding, Ipv6Forwarding, NatMode,
     RoutedLanVerdict,
 };
@@ -69,6 +69,18 @@ use crate::wireguard::darwin_backend::{
     classify_device_observation, observe_utun_interfaces, prove_ownership, DeviceObservation,
 };
 use std::sync::Arc;
+
+/// Outcome of the gateway anchor write step.
+///
+/// Pre-write refusals stay an `Err`; a failure after the anchor file and rules
+/// were written is reported in a `PartialFailure` receipt so the mutation is
+/// not lost.
+#[derive(Debug)]
+enum GatewayAnchorInstall {
+    NotNeeded,
+    Installed,
+    FailedAfterWrite(FirewallError),
+}
 
 /// The Darwin firewall service.
 pub struct FirewallService {
@@ -244,6 +256,21 @@ impl FirewallService {
                     let verdict =
                         self.observe_routed_lan(installation_id, policy, device.as_deref());
                     if let Some(error) = verdict.error() {
+                        // `release_if_owned` may already have cleared the
+                        // product's anchor. A later prerequisite failure must be
+                        // reported as a partial receipt, not thrown away by
+                        // returning `Err` after the mutation.
+                        if status == ApplyStatus::Applied {
+                            return Ok(FirewallApplyReceipt {
+                                wireguard_interface: wireguard_interface.clone(),
+                                status: ApplyStatus::PartialFailure,
+                                actions,
+                                forwarding_changed: false,
+                                table_changed: false,
+                                failure: Some(failure_from(&error)),
+                                warnings,
+                            });
+                        }
                         return Err(error);
                     }
                     // A teardown does not remove the operator-managed filter; it
@@ -272,12 +299,27 @@ impl FirewallService {
                         .actions
                         .contains(&FirewallActionKind::InstallManagedPfAnchor)
                     {
-                        if self.install_gateway_anchor(installation_id, policy, &device)? {
-                            status = ApplyStatus::Applied;
-                        } else {
-                            actions.retain(|action| {
-                                *action != FirewallActionKind::InstallManagedPfAnchor
-                            });
+                        match self.install_gateway_anchor(installation_id, policy, &device)? {
+                            GatewayAnchorInstall::Installed => status = ApplyStatus::Applied,
+                            GatewayAnchorInstall::NotNeeded => {
+                                actions.retain(|action| {
+                                    *action != FirewallActionKind::InstallManagedPfAnchor
+                                });
+                            }
+                            GatewayAnchorInstall::FailedAfterWrite(error) => {
+                                if !actions.contains(&FirewallActionKind::InstallManagedPfAnchor) {
+                                    actions.push(FirewallActionKind::InstallManagedPfAnchor);
+                                }
+                                return Ok(FirewallApplyReceipt {
+                                    wireguard_interface: wireguard_interface.clone(),
+                                    status: ApplyStatus::PartialFailure,
+                                    actions,
+                                    forwarding_changed: false,
+                                    table_changed: false,
+                                    failure: Some(failure_from(&error)),
+                                    warnings,
+                                });
+                            }
                         }
                     }
                 }
@@ -470,7 +512,7 @@ impl FirewallService {
         installation_id: InstallationId,
         policy: &DesiredNetworkPolicy,
         device: &str,
-    ) -> Result<bool, FirewallError> {
+    ) -> Result<GatewayAnchorInstall, FirewallError> {
         // Token refusal happens before any anchor-file write and before any
         // `pfctl` spawn. A name PF would read as an operator or a list leaves
         // the installation's anchor unchanged.
@@ -483,21 +525,32 @@ impl FirewallService {
             return Err(error);
         }
         if !state.install_needed {
-            return Ok(false);
+            return Ok(GatewayAnchorInstall::NotNeeded);
         }
         let anchor = pf::anchor_name(installation_id);
         let content = pf::anchor_file_content(installation_id, &expected);
         pfctl::install_anchor(&anchor, &content).map_err(map_apply_error)?;
-        let observation = pfctl::observe(&anchor).map_err(map_observation_error)?;
+        let observation = match pfctl::observe(&anchor) {
+            Ok(observation) => observation,
+            Err(error) => {
+                return Ok(GatewayAnchorInstall::FailedAfterWrite(
+                    map_observation_error(error),
+                ))
+            }
+        };
         let filter = observation.anchor_filter.as_deref().unwrap_or_default();
         if !pf::anchor_content_matches(filter, &expected) {
-            return Err(FirewallError::FilterDrift);
+            return Ok(GatewayAnchorInstall::FailedAfterWrite(
+                FirewallError::FilterDrift,
+            ));
         }
         let nat = observation.anchor_nat.as_deref().unwrap_or_default();
         if !pf::nat_content_matches(nat, &expected) {
-            return Err(FirewallError::NatDrift);
+            return Ok(GatewayAnchorInstall::FailedAfterWrite(
+                FirewallError::NatDrift,
+            ));
         }
-        Ok(true)
+        Ok(GatewayAnchorInstall::Installed)
     }
 
     /// Empties the installation's own anchor when the product owns it.
@@ -1015,6 +1068,32 @@ fn map_apply_error(error: pfctl::ApplyError) -> FirewallError {
     }
 }
 
+/// Maps a post-mutation firewall failure onto the receipt's safe vocabulary.
+///
+/// Every Darwin-specific refusal keeps its exact category so the receipt names
+/// the check that actually failed.
+fn failure_from(error: &FirewallError) -> FirewallFailure {
+    match error {
+        FirewallError::PermissionDenied => FirewallFailure::PermissionDenied,
+        FirewallError::Unsupported => FirewallFailure::Unsupported,
+        FirewallError::TableOwnershipConflict
+        | FirewallError::LegacyTableOwnership
+        | FirewallError::ForeignNetNat
+        | FirewallError::AnchorConflict => FirewallFailure::Conflict,
+        FirewallError::InvalidPolicy
+        | FirewallError::BackendFailure
+        | FirewallError::ResourceLimitExceeded => FirewallFailure::BackendFailure,
+        FirewallError::ForwardingDisabled => FirewallFailure::ForwardingDisabled,
+        FirewallError::FilterMissing => FirewallFailure::FilterMissing,
+        FirewallError::FilterDrift => FirewallFailure::FilterDrift,
+        FirewallError::MissingReturnRoute => FirewallFailure::MissingReturnRoute,
+        FirewallError::RouteConflict => FirewallFailure::RouteConflict,
+        FirewallError::UnsupportedTopology => FirewallFailure::UnsupportedTopology,
+        FirewallError::GatewayAttachmentMissing => FirewallFailure::GatewayAttachmentMissing,
+        FirewallError::NatDrift => FirewallFailure::NatDrift,
+    }
+}
+
 impl GatewayVerdict {
     /// The refusal this verdict produces when the apply refuses it.
     pub(crate) fn error(self) -> Option<FirewallError> {
@@ -1094,6 +1173,48 @@ mod tests {
             destination_prefixes: vec!["192.168.9.0/24".parse::<NetworkPrefix>().unwrap()],
             nat: super::super::policy::NatMode::Disabled,
             tunnel_ingress: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn post_mutation_failure_categories_preserve_darwin_refusals() {
+        for (error, expected) in [
+            (
+                FirewallError::ForwardingDisabled,
+                FirewallFailure::ForwardingDisabled,
+            ),
+            (FirewallError::FilterMissing, FirewallFailure::FilterMissing),
+            (FirewallError::FilterDrift, FirewallFailure::FilterDrift),
+            (
+                FirewallError::MissingReturnRoute,
+                FirewallFailure::MissingReturnRoute,
+            ),
+            (FirewallError::RouteConflict, FirewallFailure::RouteConflict),
+            (
+                FirewallError::UnsupportedTopology,
+                FirewallFailure::UnsupportedTopology,
+            ),
+            (
+                FirewallError::GatewayAttachmentMissing,
+                FirewallFailure::GatewayAttachmentMissing,
+            ),
+            (FirewallError::NatDrift, FirewallFailure::NatDrift),
+            (FirewallError::AnchorConflict, FirewallFailure::Conflict),
+            (
+                FirewallError::PermissionDenied,
+                FirewallFailure::PermissionDenied,
+            ),
+            (FirewallError::Unsupported, FirewallFailure::Unsupported),
+            (
+                FirewallError::BackendFailure,
+                FirewallFailure::BackendFailure,
+            ),
+            (
+                FirewallError::InvalidPolicy,
+                FirewallFailure::BackendFailure,
+            ),
+        ] {
+            assert_eq!(failure_from(&error), expected);
         }
     }
 

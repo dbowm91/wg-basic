@@ -65,6 +65,32 @@ pub struct IntegrityVerdict {
 pub struct StateStore {
     path: PathBuf,
     connection: Mutex<Connection>,
+    /// Declared after the connection so the SQLite connection closes before
+    /// this process releases its claim on the database path.
+    _open_claim: OpenClaim,
+}
+
+/// Releases this process's claim on a database path when dropped.
+///
+/// Constructed only after the store's connection exists and declared after it,
+/// so field drop order closes the connection before the path becomes reusable.
+struct OpenClaim {
+    path: PathBuf,
+}
+
+impl OpenClaim {
+    fn new(path: &Path) -> Self {
+        super::inuse::register(path);
+        Self {
+            path: path.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for OpenClaim {
+    fn drop(&mut self) {
+        super::inuse::unregister(&self.path);
+    }
 }
 
 impl std::fmt::Debug for StateStore {
@@ -73,16 +99,6 @@ impl std::fmt::Debug for StateStore {
         f.debug_struct("StateStore")
             .field("path", &self.path)
             .finish_non_exhaustive()
-    }
-}
-
-impl Drop for StateStore {
-    /// Releases this process's claim on the database path.
-    ///
-    /// Restoring over a path this process still holds open would corrupt the
-    /// live store, so the claim is released exactly when the connection closes.
-    fn drop(&mut self) {
-        super::inuse::unregister(&self.path);
     }
 }
 
@@ -115,10 +131,10 @@ impl StateStore {
     pub(crate) fn open_staging_for_restore(path: &Path) -> Result<Self, StateError> {
         let connection = schema::open_staging_connection(path, current_uid())?;
         schema::enforce_singleton(&connection)?;
-        super::inuse::register(path);
         Ok(Self {
             path: path.to_path_buf(),
             connection: Mutex::new(connection),
+            _open_claim: OpenClaim::new(path),
         })
     }
 
@@ -132,10 +148,10 @@ impl StateStore {
         // check holds for a brand-new store and a missing installation row
         // fails closed on reopen of an already-migrated database.
         schema::enforce_singleton(&connection)?;
-        super::inuse::register(path);
         Ok(Self {
             path: path.to_path_buf(),
             connection: Mutex::new(connection),
+            _open_claim: OpenClaim::new(path),
         })
     }
 
@@ -151,10 +167,10 @@ impl StateStore {
         let path = path.as_ref();
         let connection = schema::open_connection_without_migrating(path, current_uid())?;
         schema::enforce_singleton(&connection)?;
-        super::inuse::register(path);
         Ok(Self {
             path: path.to_path_buf(),
             connection: Mutex::new(connection),
+            _open_claim: OpenClaim::new(path),
         })
     }
 
@@ -206,4 +222,49 @@ fn current_uid() -> u32 {
     // The management role runs unprivileged; the store refuses a database or
     // parent directory it does not own rather than widening access to it.
     super::privacy::current_uid()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_path_claim_is_released_after_the_connection_closes() {
+        use std::{cell::Cell, rc::Rc};
+
+        let root =
+            std::env::temp_dir().join(format!("wg-basic-store-claim-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        super::super::privacy::restrict_directory(&root).unwrap();
+        let database = root.join("state.db");
+        let store = StateStore::initialize(&database).unwrap();
+        let canonical = std::fs::canonicalize(&database).unwrap();
+
+        // At the instant the in-process claim is released, the main database
+        // file descriptor must already be gone from this process.
+        let connection_still_open = Rc::new(Cell::new(false));
+        let observed = Rc::clone(&connection_still_open);
+        super::super::inuse::set_unregister_probe(move |_| {
+            let open = std::fs::read_dir("/proc/self/fd")
+                .map(|entries| {
+                    entries.flatten().any(|entry| {
+                        std::fs::read_link(entry.path())
+                            .map(|target| target == canonical)
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            observed.set(open);
+        });
+        drop(store);
+        super::super::inuse::clear_unregister_probe();
+
+        assert!(
+            !connection_still_open.get(),
+            "the SQLite connection must close before the path claim is released"
+        );
+        assert!(!crate::state::is_open_in_this_process_for_test(&database));
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

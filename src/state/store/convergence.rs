@@ -44,11 +44,19 @@ impl StateStore {
             )
             .map_err(StateError::database)
             .and_then(|(attempted, converged, timestamp, outcome)| {
+                let last_outcome = match outcome {
+                    None => None,
+                    Some(value) => {
+                        AttemptDisposition::parse_category(&value)
+                            .ok_or(StateError::Corrupt("invalid stored convergence outcome"))?;
+                        Some(value)
+                    }
+                };
                 Ok(ConvergenceRecord {
                     last_attempted_generation: read_optional_generation(attempted, "attempted")?,
                     last_converged_generation: read_optional_generation(converged, "converged")?,
                     last_attempt_timestamp: timestamp,
-                    last_outcome: outcome,
+                    last_outcome,
                 })
             })
     }
@@ -134,5 +142,38 @@ impl StateStore {
             .map_err(StateError::database)?;
         transaction.commit().map_err(StateError::database)?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_stored_outcome_is_corruption() {
+        let root =
+            std::env::temp_dir().join(format!("wg-basic-convergence-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        crate::state::privacy::restrict_directory(&root).unwrap();
+        let path = root.join("state.db");
+        let store = StateStore::initialize(&path).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE convergence_state SET last_outcome = 'not-a-category' WHERE singleton = 1",
+                [],
+            )
+            .unwrap();
+        let error = store.convergence().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StateError::Corrupt("invalid stored convergence outcome")
+            ),
+            "{error:?}"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
