@@ -65,6 +65,9 @@ use super::policy::{
 };
 use crate::domain::{InstallationId, InterfaceName, NetworkPolicyMode};
 use crate::reconcile::ApplyStatus;
+use crate::wireguard::darwin_backend::{
+    classify_device_observation, observe_utun_interfaces, prove_ownership, DeviceObservation,
+};
 use std::sync::Arc;
 
 /// The Darwin firewall service.
@@ -307,11 +310,24 @@ impl FirewallService {
     }
 
     /// The kernel device that currently backs the logical managed interface.
+    ///
+    /// A receipt alone is only a claim: the recorded device must still be in
+    /// the host's utun inventory and the receipt's joint ownership proof
+    /// (helper process, executable digest, UAPI socket) must still hold.
+    /// Returning `None` for an unproven receipt keeps a dead tunnel from
+    /// being reported as a live gateway.
     fn tunnel_device(&self, wireguard_interface: &InterfaceName) -> Option<String> {
-        self.registry
-            .as_ref()?
-            .get(wireguard_interface)
-            .map(|runtime| runtime.utun_name)
+        let runtime = self.registry.as_ref()?.get(wireguard_interface)?;
+        if !matches!(
+            classify_device_observation(observe_utun_interfaces(), &runtime.utun_name),
+            DeviceObservation::Present
+        ) {
+            return None;
+        }
+        if !prove_ownership(&runtime, true).is_proven() {
+            return None;
+        }
+        Some(runtime.utun_name)
     }
 
     /// Proves that a routed LAN is actually available on this host.
@@ -1090,6 +1106,53 @@ mod tests {
             .unwrap();
         assert!(plan.actions.is_empty());
         assert!(plan.required_filter_rules.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_firewall_tunnel_device_must_re_prove_its_receipt() {
+        use crate::domain::{InterfaceId, OwnerTag};
+        use crate::wireguard::{ManagedRuntime, RuntimeRegistry};
+
+        let root = std::env::temp_dir().join(format!(
+            "wg-basic-firewall-receipt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("registry root");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                .expect("private registry root");
+        }
+        let registry = Arc::new(RuntimeRegistry::open(&root).expect("open the registry"));
+        let owner = OwnerTag::new(InstallationId::new(), InterfaceId::new());
+        let managed = interface();
+        registry
+            .insert(ManagedRuntime {
+                installation_id: owner.installation_id(),
+                interface_id: owner.interface_id(),
+                interface: managed.as_str().to_owned(),
+                utun_name: "utun4242".to_owned(),
+                helper_pid: 0,
+                helper_path: "/nonexistent/wireguard-go".to_owned(),
+                helper_sha256: "0".repeat(64),
+                uapi_socket: "/nonexistent/utun4242.sock".to_owned(),
+                created_unix_ms: 0,
+            })
+            .expect("record the stale receipt");
+        let service = FirewallService {
+            registry: Some(registry),
+        };
+        assert!(
+            service.tunnel_device(&managed).is_none(),
+            "a receipt whose device and ownership proof are gone must not yield a device"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn gateway_policy() -> DesiredNetworkPolicy {

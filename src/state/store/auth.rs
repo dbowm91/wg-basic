@@ -104,6 +104,53 @@ pub struct StoredSession {
 }
 
 impl StateStore {
+    /// Inserts the first local administrator only if none exists yet.
+    ///
+    /// The existence check and the insert share one immediate transaction, so
+    /// two concurrent first-time provisions with different usernames cannot
+    /// both observe an empty table and leave two administrators behind.
+    /// Returns `None` when a principal already existed.
+    pub fn insert_initial_principal(
+        &self,
+        id: PrincipalId,
+        username: &str,
+        verifier: PasswordVerifier,
+        enabled: bool,
+        now: i64,
+    ) -> Result<Option<PrincipalRecord>, StateError> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StateError::database)?;
+        let count: i64 = transaction
+            .query_row("SELECT COUNT(*) FROM admin_principals", [], |row| {
+                row.get(0)
+            })
+            .map_err(StateError::database)?;
+        if count > 0 {
+            transaction.commit().map_err(StateError::database)?;
+            return Ok(None);
+        }
+        transaction
+            .execute(
+                "INSERT INTO admin_principals (id, username, verifier, enabled, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![
+                    id.to_string(),
+                    username,
+                    verifier.expose_for_storage(),
+                    enabled as i64,
+                    now
+                ],
+            )
+            .map_err(StateError::database)?;
+        let principal = Self::read_principal_by_username(&transaction, username)?.ok_or(
+            StateError::Corrupt("the administrator row vanished immediately after being written"),
+        )?;
+        transaction.commit().map_err(StateError::database)?;
+        Ok(Some(principal))
+    }
+
     /// Creates or replaces the local administrator.
     ///
     /// Provisioning and password reset are the same write on purpose: both set a

@@ -194,8 +194,14 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
         // The management account must remain a standard user on upgrades too;
         // an account added to Administrators after installation would otherwise
         // keep the serving role privileged.
-        if wg_basic_win32_sys::account_in_administrators(windows::SERVE_ACCOUNT).unwrap_or(true) {
-            return Err("the serve account is in Administrators".into());
+        match wg_basic_win32_sys::account_in_administrators(windows::SERVE_ACCOUNT) {
+            Ok(true) => return Err("the serve account is in Administrators".into()),
+            Ok(false) => {}
+            // Fail closed on a lookup failure, but do not misreport it as
+            // proven membership: the operator needs the real fault.
+            Err(error) => {
+                return Err(format!("querying serve account membership: {error}"));
+            }
         }
         for action in &actions {
             match action {
@@ -309,7 +315,28 @@ pub fn install(candidate: &Path, dll: &Path) -> Result<InstallStatus, String> {
         }
         return Err(error);
     }
-    status()
+    match status() {
+        Ok(status) => Ok(status),
+        // The installation is already committed: the receipt is written and
+        // both services are registered and started. A read-only status probe
+        // failing afterwards must not turn a completed install into a
+        // reported failure, which would invite a retry or rollback against a
+        // live deployment. Report the facts the install itself proved.
+        Err(_) => Ok(install_status_fallback(&receipt)),
+    }
+}
+
+/// Builds the post-install status from facts the committed install proved.
+fn install_status_fallback(receipt: &windows::InstallReceipt) -> InstallStatus {
+    InstallStatus {
+        sku_ok: true,
+        serve_registered: true,
+        netd_registered: true,
+        serve_is_administrator: false,
+        receipt_valid: true,
+        receipt_version: Some(receipt.version.clone()),
+        pipe_present: wg_basic_win32_sys::pipe_exists(windows::DEFAULT_PIPE).unwrap_or(false),
+    }
 }
 
 pub fn status() -> Result<InstallStatus, String> {

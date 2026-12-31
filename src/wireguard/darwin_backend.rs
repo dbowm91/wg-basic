@@ -221,9 +221,26 @@ impl RuntimeRegistry {
     /// This is the only way to decide whether a claim may be refused: a
     /// receipt's existence says nothing on its own.
     pub fn claim(&self, owner_tag: &OwnerTag) -> OwnerClaim {
-        let Some(runtime) = self.find_by_owner_tag(owner_tag) else {
-            return OwnerClaim::Absent;
-        };
+        match self.find_by_owner_tag(owner_tag) {
+            Some(runtime) => Self::classify_claim(runtime),
+            None => OwnerClaim::Absent,
+        }
+    }
+
+    /// The receipt that claims one logical managed interface, re-proved
+    /// against the live host.
+    ///
+    /// A create must resolve a stale receipt occupying its target interface
+    /// even when that receipt carries an older owner tag; otherwise the insert
+    /// refuses the new receipt after the helper has already spawned.
+    pub fn claim_interface(&self, interface: &InterfaceName) -> OwnerClaim {
+        match self.get(interface) {
+            Some(runtime) => Self::classify_claim(runtime),
+            None => OwnerClaim::Absent,
+        }
+    }
+
+    fn classify_claim(runtime: ManagedRuntime) -> OwnerClaim {
         match classify_device_observation(observe_utun_interfaces(), &runtime.utun_name) {
             DeviceObservation::Present => {
                 if prove_ownership(&runtime, true).is_proven() {

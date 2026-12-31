@@ -1033,8 +1033,18 @@ fn create_private_file_with_share(path: &str, share_mode: u32) -> io::Result<Fil
             return Err(io::Error::from_raw_os_error(GetLastError() as i32));
         }
         let file = File::from_raw_handle(handle as RawHandle);
-        restrict_to_current_user(&path)
-            .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error.to_string()))?;
+        if let Err(error) = restrict_to_current_user(&path) {
+            // The handle created the file before the DACL was applied. A file
+            // that could not be restricted is not a private secret and must
+            // not outlive this call: leaving it behind would make every later
+            // creation fail as AlreadyExists against a non-private path.
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                error.to_string(),
+            ));
+        }
         Ok(file)
     }
 }

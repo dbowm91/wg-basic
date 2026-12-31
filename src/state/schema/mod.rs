@@ -325,6 +325,21 @@ mod tests {
         open_connection(path, OpenIntent::Reopen, current_test_uid())
     }
 
+    #[test]
+    fn reopening_a_missing_database_in_an_existing_directory_reports_not_found() {
+        let temp = TempDir::new();
+        let path = temp.db();
+        let error = open_inspection(&path).unwrap_err();
+        assert!(
+            matches!(error, StateError::DatabaseNotFound { .. }),
+            "a missing database file is not a missing parent: {error:?}"
+        );
+        let error = crate::state::StateStore::open(&path).unwrap_err();
+        assert!(matches!(error, StateError::DatabaseNotFound { .. }));
+        crate::state::StateStore::initialize(&path).expect("the missing database initializes");
+        assert!(crate::state::StateStore::open(&path).is_ok());
+    }
+
     /// A minimal valid snapshot: one present managed interface with one peer.
     fn populated_state() -> crate::domain::DesiredState {
         use crate::domain::{

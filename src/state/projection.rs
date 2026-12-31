@@ -63,19 +63,33 @@ impl ClientVisibility {
     /// Builds the withheld set from the product snapshot's client records.
     ///
     /// A peer with no managed client is never withheld, so unmanaged peers keep
-    /// projecting exactly as they did before product semantics existed.
+    /// projecting exactly as they did before product semantics existed. A peer
+    /// referenced by more than one managed client is withheld only when every
+    /// referencing client is disabled; one enabled client still needs it.
     pub fn from_product(state: &DesiredState, product: &crate::state::ProductState) -> Self {
-        let disabled: Vec<crate::domain::ClientId> = product
-            .clients
-            .iter()
-            .filter(|(_, record)| !record.settings.enabled.is_enabled())
-            .map(|(client_id, _)| *client_id)
-            .collect();
         let mut visibility = Self::default();
         for interface in &state.interfaces {
-            for client in &interface.clients {
-                if disabled.contains(&client.id) {
-                    visibility.disabled_peer_ids.insert(client.peer_id);
+            for peer in &interface.peers {
+                let mut referenced = false;
+                let mut any_enabled = false;
+                for client in &interface.clients {
+                    if client.peer_id != peer.id {
+                        continue;
+                    }
+                    referenced = true;
+                    // A client missing from the product snapshot predates
+                    // product settings and stays projected.
+                    let disabled = product
+                        .clients
+                        .get(&client.id)
+                        .is_some_and(|record| !record.settings.enabled.is_enabled());
+                    if !disabled {
+                        any_enabled = true;
+                        break;
+                    }
+                }
+                if referenced && !any_enabled {
+                    visibility.disabled_peer_ids.insert(peer.id);
                 }
             }
         }
@@ -348,6 +362,54 @@ mod tests {
                 tunnel_ingress: Vec::new(),
             }),
         }
+    }
+
+    #[test]
+    fn a_shared_peer_is_withheld_only_when_every_referencing_client_is_disabled() {
+        use crate::product::{ClientEnabled, ClientLabel};
+        use crate::state::ClientProductRecord;
+
+        let mut state = state();
+        let peer_id = state.interfaces[0].peers[0].id;
+        let first_id = state.interfaces[0].clients[0].id;
+        state.interfaces[0].clients.push(DesiredClient {
+            id: ClientId::new(),
+            peer_id,
+            assigned_address: "10.8.0.3/32".parse().unwrap(),
+            assigned_ipv6_address: None,
+            route_policy: Default::default(),
+            dataplane_protocol: crate::domain::DataplaneProtocol::WireGuard,
+        });
+        let second_id = state.interfaces[0].clients[1].id;
+        let mut product = crate::state::ProductState::default();
+        for (index, id) in [first_id, second_id].into_iter().enumerate() {
+            let mut record =
+                ClientProductRecord::new(ClientLabel::new(format!("client-{index}")).unwrap(), 0);
+            record.settings.enabled = if index == 0 {
+                ClientEnabled::Disabled
+            } else {
+                ClientEnabled::Enabled
+            };
+            product.clients.insert(id, record);
+        }
+
+        let visibility = ClientVisibility::from_product(&state, &product);
+        assert!(
+            visibility.projects(peer_id),
+            "an enabled client still needs the shared peer"
+        );
+
+        product
+            .clients
+            .get_mut(&second_id)
+            .unwrap()
+            .settings
+            .enabled = ClientEnabled::Disabled;
+        let visibility = ClientVisibility::from_product(&state, &product);
+        assert!(
+            !visibility.projects(peer_id),
+            "with every referencing client disabled the peer is withheld"
+        );
     }
 
     #[test]

@@ -1271,7 +1271,11 @@ fn product_snapshot(runtime: &ManagementRuntime) -> Result<ProductSnapshotReply,
 /// snapshot rather than reporting its clients as absent.
 fn client_telemetry(
     runtime: &ManagementRuntime,
+    budget: Duration,
 ) -> Result<ClientTelemetrySnapshot, ProductFailure> {
+    // One overall deadline across every interface so a multi-interface
+    // observation cannot multiply the worker's reply budget.
+    let deadline = std::time::Instant::now() + budget;
     let service = ProductService::new(runtime.store());
     let clients = service
         .list_clients()
@@ -1305,9 +1309,17 @@ fn client_telemetry(
         {
             continue;
         }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ProductFailure::StateUnavailable);
+        }
         devices.push(
             runtime
-                .observe_wireguard_device(interface.name, interface.dataplane_protocol)
+                .observe_wireguard_device_within(
+                    interface.name,
+                    interface.dataplane_protocol,
+                    remaining,
+                )
                 .map_err(|_| ProductFailure::StateUnavailable)?,
         );
     }
@@ -1671,8 +1683,11 @@ fn serve(
                 }
                 WorkerCommand::ProbeBackend { reply } => {
                     // Cannot fail by construction: the probe reports non-answer as a
-                    // value, so a backend outage is not a worker fault.
-                    let _ = reply.send(runtime.probe_backend());
+                    // value, so a backend outage is not a worker fault. The
+                    // backend call shares the command reply budget so a stalled
+                    // listener cannot hold every queued command past its reply
+                    // deadline.
+                    let _ = reply.send(runtime.probe_backend_within(mutation_reconcile_budget));
                 }
                 WorkerCommand::SetAdminPassword {
                     username,
@@ -1732,12 +1747,12 @@ fn serve(
                     let _ = reply.send(product_snapshot(&runtime));
                 }
                 WorkerCommand::ClientTelemetry { reply } => {
-                    let _ = reply.send(client_telemetry(&runtime));
+                    let _ = reply.send(client_telemetry(&runtime, mutation_reconcile_budget));
                 }
                 WorkerCommand::NetworkPrerequisites { reply } => {
                     let _ = reply.send(
                         runtime
-                            .network_prerequisites()
+                            .network_prerequisites_within(mutation_reconcile_budget)
                             .map_err(|_| ProductFailure::StateUnavailable),
                     );
                 }
@@ -2186,6 +2201,60 @@ mod tests {
             .expect("health is answerable without netd");
         assert!(health.database_healthy, "an opened store is healthy");
 
+        startup.stop().await.expect("a clean shutdown");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stalled_backend_cannot_block_the_worker_past_its_reply_deadline() {
+        use std::os::unix::net::UnixListener;
+
+        let temp = TempDir::new();
+        let socket = temp.path.join("stalled-backend.sock");
+        let listener = UnixListener::bind(&socket).expect("bind the stalled backend");
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let stall = thread::spawn(move || {
+            let mut held = Vec::new();
+            if let Ok((stream, _)) = listener.accept() {
+                held.push(stream);
+            }
+            let _ = released.recv();
+            drop(held);
+        });
+
+        // The command budget is this deadline minus the one-second reply
+        // margin. A stalled probe must return inside its budget so a queued
+        // login is still answered before the reply deadline.
+        let reply_deadline = Duration::from_secs(3);
+        let startup = spawn(WorkerConfig {
+            backend_startup_wait: Duration::ZERO,
+            reply_deadline,
+            ..WorkerConfig::new(temp.db(), socket)
+        })
+        .expect("a fresh store starts while the backend is stalled");
+        assert_eq!(startup.reconcile(), StartupReconcile::NothingToApply);
+
+        let client = startup.client();
+        let started = std::time::Instant::now();
+        let (probe, login) = tokio::join!(
+            client.probe_backend(),
+            client.authenticate("admin".into(), "a long enough admin password".into())
+        );
+        let elapsed = started.elapsed();
+
+        let probe = probe.expect("a stalled backend is a non-answer, not a worker timeout");
+        assert!(!probe.answered);
+        assert!(
+            matches!(login, Err(WorkerError::Rejected)),
+            "the queued login is answered after the bounded probe"
+        );
+        assert!(
+            elapsed < reply_deadline,
+            "probe plus queued login must finish inside the reply deadline: {elapsed:?}"
+        );
+
+        release.send(()).ok();
+        stall.join().unwrap();
         startup.stop().await.expect("a clean shutdown");
     }
 

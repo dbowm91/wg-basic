@@ -147,7 +147,10 @@ fn open_or_initialize(
     let path = path.as_ref();
     match StateStore::open(path) {
         Ok(store) => Ok(store),
-        Err(crate::state::StateError::MissingParent { .. }) => {
+        Err(
+            crate::state::StateError::MissingParent { .. }
+            | crate::state::StateError::DatabaseNotFound { .. },
+        ) => {
             match StateStore::initialize(path) {
                 Ok(store) => Ok(store),
                 // A concurrent first start won the creation race after our
@@ -223,34 +226,60 @@ impl<'a> AuthService<'a> {
             .principal_by_username(&username)
             .map_err(|_| AuthError::StorageUnavailable)?;
         match existing {
-            Some(principal) => {
-                // Reset and revocation are one transaction: a password change
-                // that failed to revoke sessions would leave a stolen cookie
-                // valid after the operator locked the attacker out.
-                self.store
-                    .reset_password_and_revoke_sessions(principal.id, verifier, now)
-                    .map_err(|_| AuthError::StorageUnavailable)?;
-                self.store
-                    .principal_by_username(&username)
-                    .map_err(|_| AuthError::StorageUnavailable)?
-                    .ok_or(AuthError::NoPrincipal)
-            }
+            Some(principal) => self.reset_existing_password(principal.id, &username, verifier, now),
             None => {
-                // Refusing a second distinct username keeps "who can log in" a single
-                // answer rather than a list an operator has to audit.
-                if self
+                // Checking for an existing principal and inserting the first
+                // one is a single immediate transaction: two concurrent
+                // first-time provisions must not both insert an administrator.
+                match self
                     .store
-                    .principal_count()
+                    .insert_initial_principal(
+                        PrincipalId::new(),
+                        &username,
+                        verifier.clone(),
+                        true,
+                        now,
+                    )
                     .map_err(|_| AuthError::StorageUnavailable)?
-                    > 0
                 {
-                    return Err(AuthError::PrincipalExists);
+                    Some(principal) => Ok(principal),
+                    None => {
+                        // Another provision won the race. The same username
+                        // means this call is its reset; a different username
+                        // keeps "who can log in" a single answer rather than a
+                        // list an operator has to audit.
+                        let Some(principal) = self
+                            .store
+                            .principal_by_username(&username)
+                            .map_err(|_| AuthError::StorageUnavailable)?
+                        else {
+                            return Err(AuthError::PrincipalExists);
+                        };
+                        self.reset_existing_password(principal.id, &username, verifier, now)
+                    }
                 }
-                self.store
-                    .upsert_principal(PrincipalId::new(), &username, verifier, true, now)
-                    .map_err(|_| AuthError::StorageUnavailable)
             }
         }
+    }
+
+    /// Resets an existing principal and revokes every session in one transaction.
+    fn reset_existing_password(
+        &self,
+        principal_id: PrincipalId,
+        username: &str,
+        verifier: PasswordVerifier,
+        now: i64,
+    ) -> Result<PrincipalRecord, AuthError> {
+        // Reset and revocation are one transaction: a password change that
+        // failed to revoke sessions would leave a stolen cookie valid after
+        // the operator locked the attacker out.
+        self.store
+            .reset_password_and_revoke_sessions(principal_id, verifier, now)
+            .map_err(|_| AuthError::StorageUnavailable)?;
+        self.store
+            .principal_by_username(username)
+            .map_err(|_| AuthError::StorageUnavailable)?
+            .ok_or(AuthError::NoPrincipal)
     }
 
     /// Verifies a username and password, issuing a session on success.
@@ -264,6 +293,11 @@ impl<'a> AuthService<'a> {
         // not be hashed, so a login cannot be used to submit unbounded Argon2
         // work.
         check_password_policy(password.as_bytes()).map_err(|_| AuthError::CredentialsRejected)?;
+
+        // Provisioning trims the username before storing it, so authentication
+        // must look up the trimmed value too: a login typed with surrounding
+        // whitespace would otherwise never match the principal just created.
+        let username = username.trim();
 
         // Every refusal below costs one Argon2 verification, even the ones that
         // find no principal at all. Without that, "no such username" answers in
@@ -518,6 +552,91 @@ mod tests {
         let resolved = auth.resolve_session(issued.token.expose_once()).unwrap();
         assert_eq!(resolved.session.id, issued.session.id);
         assert!(auth.resolve_session("not the token").is_err());
+    }
+
+    #[test]
+    fn authentication_uses_the_same_trimmed_username_as_provisioning() {
+        let (_dir, store) = store();
+        let auth = AuthService::new(&store);
+        let principal = auth.set_password("  admin  ", PASSWORD).unwrap();
+        assert_eq!(principal.username, "admin");
+        let issued = auth
+            .authenticate("  admin  ", PASSWORD)
+            .expect("login trims the same way provisioning does");
+        assert_eq!(issued.session.principal_id, principal.id);
+        assert_eq!(
+            auth.authenticate("\tadmin\n", "a different long password")
+                .err(),
+            Some(AuthError::CredentialsRejected)
+        );
+    }
+
+    #[test]
+    fn insert_initial_principal_refuses_once_a_principal_exists() {
+        let (_dir, store) = store();
+        let verifier = PasswordVerifier::hash(PASSWORD).unwrap();
+        let first = store
+            .insert_initial_principal(
+                PrincipalId::new(),
+                "first",
+                verifier.clone(),
+                true,
+                now_seconds(),
+            )
+            .unwrap()
+            .expect("the empty store accepts its initial principal");
+        assert_eq!(first.username, "first");
+        let second = store
+            .insert_initial_principal(PrincipalId::new(), "second", verifier, true, now_seconds())
+            .unwrap();
+        assert!(
+            second.is_none(),
+            "a second initial insert must observe the existing principal"
+        );
+        assert_eq!(store.principal_count().unwrap(), 1);
+        assert!(store.principal_by_username("second").unwrap().is_none());
+    }
+
+    #[test]
+    fn concurrent_initial_provisioning_creates_only_one_administrator() {
+        let (dir, store) = store();
+        drop(store);
+        let path = dir.db();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = ["first", "second"]
+            .into_iter()
+            .map(|username| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let store = StateStore::open(&path).unwrap();
+                    let auth = AuthService::new(&store);
+                    barrier.wait();
+                    auth.set_password(username, PASSWORD).map(|p| p.username)
+                })
+            })
+            .collect();
+        let mut successes = Vec::new();
+        let mut conflicts = 0;
+        for handle in handles {
+            match handle.join().unwrap() {
+                Ok(username) => successes.push(username),
+                Err(AuthError::PrincipalExists) => conflicts += 1,
+                Err(other) => panic!("unexpected provisioning failure: {other:?}"),
+            }
+        }
+        assert_eq!(
+            successes.len(),
+            1,
+            "exactly one distinct username may create the administrator"
+        );
+        assert_eq!(conflicts, 1, "the loser must report PrincipalExists");
+        let reopened = StateStore::open(&path).unwrap();
+        assert_eq!(reopened.principal_count().unwrap(), 1);
+        assert!(reopened
+            .principal_by_username(&successes[0])
+            .unwrap()
+            .is_some());
     }
 
     #[test]

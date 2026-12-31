@@ -513,7 +513,7 @@ impl DarwinNetworkBackend {
     ) -> Result<(), ReconcileError> {
         let registry = self.registry()?;
         let helper = self.helper()?;
-        self.resolve_owner_claim(owner_tag)?;
+        self.resolve_owner_claim(interface, owner_tag)?;
         // A helper that is still supervised for this interface is stopped
         // first: the tunnel it backed is gone, and a second helper would
         // leak the first one.
@@ -560,9 +560,34 @@ impl DarwinNetworkBackend {
     /// receipt-matched helper and waiting boundedly for teardown, and a
     /// timeout fails closed with the receipt kept. Refusing every stale claim
     /// would leave the installation unable to bring its tunnel back at all.
-    fn resolve_owner_claim(&self, owner_tag: &OwnerTag) -> Result<(), ReconcileError> {
+    fn resolve_owner_claim(
+        &self,
+        interface: &InterfaceName,
+        owner_tag: &OwnerTag,
+    ) -> Result<(), ReconcileError> {
         let registry = self.registry()?;
-        match registry.claim(owner_tag) {
+        // The owner tag and the target interface are independent claims. A
+        // receipt carrying this owner tag may sit on another interface, and a
+        // stale receipt with an older owner tag may occupy the target
+        // interface. Both must be resolved before a spawn; otherwise the
+        // insert refuses the new receipt after the helper is already running.
+        let owner_claim = registry.claim(owner_tag);
+        self.resolve_claim(&registry, owner_claim)?;
+        if let Some(runtime) = registry.get(interface) {
+            if runtime.owner_tag() != *owner_tag {
+                let interface_claim = registry.claim_interface(interface);
+                self.resolve_claim(&registry, interface_claim)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_claim(
+        &self,
+        registry: &RuntimeRegistry,
+        claim: OwnerClaim,
+    ) -> Result<(), ReconcileError> {
+        match claim {
             OwnerClaim::Absent => Ok(()),
             OwnerClaim::Live => Err(ReconcileError::Conflict),
             // The host's device inventory could not be read. The claim is
@@ -936,12 +961,40 @@ mod tests {
             .expect("record the stale receipt");
 
         backend
-            .resolve_owner_claim(&owner)
+            .resolve_owner_claim(&interface, &owner)
             .expect("a stale claim is dropped, not refused");
         assert!(
             registry.get(&interface).is_none(),
             "the stale claim is gone, so a create may proceed"
         );
+    }
+
+    #[test]
+    fn a_stale_receipt_under_another_owner_tag_does_not_wedge_creation() {
+        // The interface, not only the owner tag, carries a claim. A receipt
+        // left behind under an older installation must be cleared before a
+        // create, or the insert refuses the new receipt after the helper has
+        // already spawned and every retry repeats the spawn.
+        let root = protected_root("stale-interface-claim");
+        let registry = Arc::new(RuntimeRegistry::open(&root).expect("open the registry"));
+        let backend = DarwinNetworkBackend::new(Ok(Arc::clone(&registry)), Err(RegistryError::Io));
+        let old_owner = OwnerTag::new(InstallationId::new(), InterfaceId::new());
+        let new_owner = OwnerTag::new(InstallationId::new(), InterfaceId::new());
+        let interface = InterfaceName::new("wg-receipt").expect("interface name");
+        registry
+            .insert(stale_runtime(&old_owner, &interface))
+            .expect("record the stale receipt under the older owner");
+
+        backend
+            .resolve_owner_claim(&interface, &new_owner)
+            .expect("a stale receipt on the target interface is dropped");
+        assert!(
+            registry.get(&interface).is_none(),
+            "the interface is free for the new owner"
+        );
+        registry
+            .insert(stale_runtime(&new_owner, &interface))
+            .expect("the new owner can insert its receipt");
     }
 
     #[test]

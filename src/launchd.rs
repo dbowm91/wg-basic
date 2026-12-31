@@ -1260,7 +1260,11 @@ fn verify_installed_root_inner(
         verify_file(&format!("{PLIST_DIR}/{label}.plist"), PLIST_MODE)?;
     }
     verify_directory_mode(root, STATE_DIR, STATE_DIR_MODE)?;
-    verify_directory_mode(root, RUNTIME_DIR, RUNTIME_DIR_MODE)?;
+    // macOS recreates `/var/run` at every boot and `netd` creates its own
+    // runtime directory when it starts. Its absence before that start is the
+    // documented boot state, not layout tampering; once present it is checked
+    // exactly like the other owned directories.
+    verify_runtime_directory_mode(root, RUNTIME_DIR, RUNTIME_DIR_MODE)?;
     verify_directory_mode(root, LOG_DIR, LOG_DIR_MODE)?;
     Ok(receipt)
 }
@@ -1269,6 +1273,28 @@ fn verify_installed_root_inner(
 fn verify_directory_mode(root: &Path, absolute: &str, mode: u32) -> Result<(), InstallError> {
     let path = owned_path(root, absolute);
     let metadata = std::fs::symlink_metadata(&path).map_err(|_| InstallError::Modified)?;
+    verify_directory_metadata(&metadata, mode)
+}
+
+/// Verifies the volatile runtime directory when it exists.
+///
+/// Only a genuinely absent runtime directory is tolerated: a symlink, a
+/// non-directory, or an incorrectly widened directory at the same path is
+/// still layout damage.
+fn verify_runtime_directory_mode(
+    root: &Path,
+    absolute: &str,
+    mode: u32,
+) -> Result<(), InstallError> {
+    let path = owned_path(root, absolute);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => verify_directory_metadata(&metadata, mode),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(InstallError::Modified),
+    }
+}
+
+fn verify_directory_metadata(metadata: &std::fs::Metadata, mode: u32) -> Result<(), InstallError> {
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(InstallError::Modified);
     }
@@ -1279,6 +1305,8 @@ fn verify_directory_mode(root: &Path, absolute: &str, mode: u32) -> Result<(), I
             return Err(InstallError::Modified);
         }
     }
+    #[cfg(not(unix))]
+    let _ = mode;
     Ok(())
 }
 
@@ -1684,6 +1712,35 @@ mod tests {
             verify_installed_root(&root).unwrap_err(),
             InstallError::Modified
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_boot_time_runtime_directory_is_not_layout_damage() {
+        let root = temp_root("runtime-dir-missing-verify");
+        install_to_root(
+            &root,
+            "0.1.0",
+            "aarch64-apple-darwin",
+            b"fake-binary-bytes",
+            b"fake-helper-bytes",
+        )
+        .unwrap();
+        let runtime = root.join(RUNTIME_DIR.strip_prefix('/').unwrap());
+        std::fs::remove_dir(&runtime).expect("remove the volatile runtime directory");
+        verify_installed_root(&root).expect("status tolerates the boot-time absence");
+        verify_installed_root_for_uninstall(&root).expect("uninstall tolerates the absence");
+        // A symlink in its place is still refused, not treated as absent.
+        #[cfg(unix)]
+        {
+            let target = root.join("var/run/elsewhere");
+            std::fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(&target, &runtime).unwrap();
+            assert_eq!(
+                verify_installed_root(&root).unwrap_err(),
+                InstallError::Modified
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

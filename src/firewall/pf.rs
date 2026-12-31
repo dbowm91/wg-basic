@@ -473,11 +473,14 @@ fn parse_filter_rule(line: &str) -> Option<FilterRule> {
     let destination = (*tokens.get(index + 3)?).to_owned();
     index += 4;
     // PF prints the state flags the rule resolved to, before the `keep state`
-    // it resolved them from. Only that exact optional clause and the terminal
-    // `keep state` are part of the product's grammar: any other trailing
-    // constraint would describe a rule the product did not render.
+    // it resolved them from. Only the canonical `flags S/SA` clause and the
+    // terminal `keep state` are part of the product's grammar: any other
+    // flag set or trailing constraint would describe a rule the product did
+    // not render, so it fails closed as drift rather than comparing equal.
     if tokens.get(index) == Some(&"flags") {
-        tokens.get(index + 1)?;
+        if tokens.get(index + 1) != Some(&"S/SA") {
+            return None;
+        }
         index += 2;
     }
     if tokens.get(index) != Some(&"keep")
@@ -1368,6 +1371,38 @@ pass out on en0 inet6 from 2001:db8:77::/64 to 2001:db8:20::/64 flags S/SA keep 
             1,
         );
         assert!(!anchor_content_matches(&dangling_flags, &rendered));
+    }
+
+    #[test]
+    fn only_canonical_state_flags_match_the_anchor_grammar() {
+        let egress: crate::domain::InterfaceName = "en0".parse().unwrap();
+        let tunnel: crate::domain::InterfaceName = "utun0".parse().unwrap();
+        let sources = vec!["10.77.0.0/24".parse().unwrap()];
+        let destinations = vec!["10.20.20.0/24".parse().unwrap()];
+        let rendered = render_routed_policy(&sources, &destinations, &egress, &tunnel)
+            .expect("token-safe fixture");
+        let plain = format!(
+            "{}
+",
+            rendered.filter.join("\n")
+        );
+        assert!(anchor_content_matches(&plain, &rendered));
+        let canonical = plain.replacen("keep state", "flags S/SA keep state", 1);
+        assert!(
+            anchor_content_matches(&canonical, &rendered),
+            "PF's canonical S/SA flags still match the rendered rule"
+        );
+        for drifted in [
+            "flags S keep state",
+            "flags A/A keep state",
+            "flags S/SA/S keep state",
+        ] {
+            let observed = plain.replacen("keep state", drifted, 1);
+            assert!(
+                !anchor_content_matches(&observed, &rendered),
+                "a non-canonical flags clause ({drifted}) is drift"
+            );
+        }
     }
 
     #[test]

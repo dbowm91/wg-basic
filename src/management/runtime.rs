@@ -604,12 +604,34 @@ impl ManagementRuntime {
     /// Never fails as an error: the *answer* is "not answering", which is the
     /// information an operator asked for. A panic would be the one thing a health
     /// check must never do.
+    /// A request id that cannot collide with a reconcile's: those are
+    /// generation numbers, and a probe is not one of them.
+    const BACKEND_PROBE_REQUEST_ID: u64 = u64::MAX;
+
     pub fn probe_backend(&self) -> BackendProbe {
-        // A request id that cannot collide with a reconcile's: those are
-        // generation numbers, and a probe is not one of them.
-        const PROBE_REQUEST_ID: u64 = u64::MAX;
-        let answer =
-            crate::protocol::request(&self.socket, RequestOperation::Ping, PROBE_REQUEST_ID);
+        let answer = crate::protocol::request(
+            &self.socket,
+            RequestOperation::Ping,
+            Self::BACKEND_PROBE_REQUEST_ID,
+        );
+        Self::probe_answer(answer)
+    }
+
+    /// Asks the backend under an explicit transport timeout.
+    ///
+    /// The single management worker calls this with its reply budget so a
+    /// stalled backend cannot hold every queued command behind it.
+    pub fn probe_backend_within(&self, timeout: std::time::Duration) -> BackendProbe {
+        let answer = crate::protocol::request_within(
+            &self.socket,
+            RequestOperation::Ping,
+            Self::BACKEND_PROBE_REQUEST_ID,
+            timeout,
+        );
+        Self::probe_answer(answer)
+    }
+
+    fn probe_answer(answer: std::io::Result<ResponseBody>) -> BackendProbe {
         match answer {
             Ok(ResponseBody::Pong { service, .. }) => BackendProbe {
                 answered: true,
@@ -639,14 +661,36 @@ impl ManagementRuntime {
         interface: crate::domain::InterfaceName,
         dataplane_protocol: crate::domain::DataplaneProtocol,
     ) -> Result<crate::wireguard::ObservedWireGuardDevice, ManagementError> {
-        let response = crate::protocol::request(
-            &self.socket,
-            RequestOperation::ObserveWireGuardDevice {
-                interface,
-                dataplane_protocol,
-            },
-            u64::MAX - 1,
-        )
+        self.observe_wireguard_device_with(interface, dataplane_protocol, None)
+    }
+
+    /// Observes one device under an explicit transport timeout.
+    pub fn observe_wireguard_device_within(
+        &self,
+        interface: crate::domain::InterfaceName,
+        dataplane_protocol: crate::domain::DataplaneProtocol,
+        timeout: std::time::Duration,
+    ) -> Result<crate::wireguard::ObservedWireGuardDevice, ManagementError> {
+        self.observe_wireguard_device_with(interface, dataplane_protocol, Some(timeout))
+    }
+
+    fn observe_wireguard_device_with(
+        &self,
+        interface: crate::domain::InterfaceName,
+        dataplane_protocol: crate::domain::DataplaneProtocol,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<crate::wireguard::ObservedWireGuardDevice, ManagementError> {
+        let operation = RequestOperation::ObserveWireGuardDevice {
+            interface,
+            dataplane_protocol,
+        };
+        let request_id = u64::MAX - 1;
+        let response = match timeout {
+            Some(timeout) => {
+                crate::protocol::request_within(&self.socket, operation, request_id, timeout)
+            }
+            None => crate::protocol::request(&self.socket, operation, request_id),
+        }
         .map_err(classify_io)?;
         match response {
             ResponseBody::WireGuardDevice(device) => Ok(device),
@@ -660,6 +704,22 @@ impl ManagementRuntime {
     /// that cannot be reached, or that refuses the plan, is still a reply:
     /// the caller renders that as an observation rather than a failure.
     pub fn network_prerequisites(&self) -> Result<NetworkPrerequisites, ManagementError> {
+        self.network_prerequisites_with(None)
+    }
+
+    /// Reads the current network prerequisites under an explicit transport
+    /// timeout so a stalled backend cannot hold the worker past its budget.
+    pub fn network_prerequisites_within(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<NetworkPrerequisites, ManagementError> {
+        self.network_prerequisites_with(Some(timeout))
+    }
+
+    fn network_prerequisites_with(
+        &self,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<NetworkPrerequisites, ManagementError> {
         let metadata = self.store.installation_metadata()?;
         let loaded = self.store.load()?;
         let projected = project(
@@ -674,15 +734,18 @@ impl ManagementRuntime {
             .or_else(|| crate::domain::InterfaceName::new("wg0").ok())
             .expect("wg0 is a valid interface name");
         let policy = projected.and_then(|intent| intent.network_policy);
-        let response = crate::protocol::request(
-            &self.socket,
-            RequestOperation::PlanNetworkPolicy {
-                installation_id: metadata.installation_id,
-                wireguard_interface: interface,
-                policy,
-            },
-            u64::MAX - 2,
-        );
+        let operation = RequestOperation::PlanNetworkPolicy {
+            installation_id: metadata.installation_id,
+            wireguard_interface: interface,
+            policy,
+        };
+        let request_id = u64::MAX - 2;
+        let response = match timeout {
+            Some(timeout) => {
+                crate::protocol::request_within(&self.socket, operation, request_id, timeout)
+            }
+            None => crate::protocol::request(&self.socket, operation, request_id),
+        };
         Ok(assemble_network_prerequisites(
             metadata.installation_id,
             response,
@@ -1206,7 +1269,7 @@ fn project_all_intents(
 fn open_store(path: &Path) -> Result<StateStore, StateError> {
     match StateStore::open(path) {
         Ok(store) => Ok(store),
-        Err(StateError::MissingParent { .. }) => {
+        Err(StateError::MissingParent { .. } | StateError::DatabaseNotFound { .. }) => {
             // A first start initializes the store; migrations run inside the
             // canonical initializer either way. If a concurrent starter won
             // the creation race after our probe, reopen the store it created.

@@ -104,27 +104,49 @@ fn lock_file(path: &Path, exclusive: bool, annotate: bool) -> Result<FileLock, L
     try_lock(path, exclusive, annotate)
 }
 
-fn try_lock(path: &Path, exclusive: bool, annotate: bool) -> Result<FileLock, LeaseError> {
-    let file = if path.exists() {
-        if !secret_file_owned_by_us(path) {
+/// Opens the shared lease file, creating it privately when it is absent.
+///
+/// First use is racy by design: two processes may both find the path absent,
+/// and the loser of `CreateFileW(CREATE_NEW)` sees AlreadyExists after the
+/// winner created the file but possibly before it finished applying the
+/// private DACL. A creator whose DACL step failed may also remove its
+/// non-private file again. Poll briefly for a verified private file instead
+/// of reporting a valid lease path as unsafe.
+fn open_shared_lease_file(path: &Path) -> Result<std::fs::File, LeaseError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        match privacy::create_shared_secret_file(path) {
+            Ok(file) => return Ok(file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if secret_file_owned_by_us(path) {
+                    match OpenOptions::new().read(true).write(true).open(path) {
+                        Ok(file) => return Ok(file),
+                        Err(error) if error.raw_os_error() == Some(32) => {
+                            // Another handle opened without share access denies
+                            // the open itself; that is still a held lease, not
+                            // an unsafe path.
+                            return Err(LeaseError::Busy);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            // The creator rolled back a non-private file; try
+                            // to create it again on the next iteration.
+                        }
+                        Err(_) => return Err(LeaseError::Unsafe),
+                    }
+                }
+            }
+            Err(error) if error.raw_os_error() == Some(32) => return Err(LeaseError::Busy),
+            Err(_) => return Err(LeaseError::Unsafe),
+        }
+        if std::time::Instant::now() >= deadline {
             return Err(LeaseError::Unsafe);
         }
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|error| {
-                // Another handle opened without share access denies the open
-                // itself; that is still a held lease, not an unsafe path.
-                if error.raw_os_error() == Some(32) {
-                    LeaseError::Busy
-                } else {
-                    LeaseError::Unsafe
-                }
-            })?
-    } else {
-        privacy::create_shared_secret_file(path).map_err(|_| LeaseError::Unsafe)?
-    };
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn try_lock(path: &Path, exclusive: bool, annotate: bool) -> Result<FileLock, LeaseError> {
+    let file = open_shared_lease_file(path)?;
     let locked = if exclusive {
         FileLock::try_exclusive(file)
     } else {
@@ -204,6 +226,31 @@ mod tests {
 
         drop(first);
         assert!(!ServiceLease::is_held(&state).expect("released lease is not held"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn concurrent_first_creation_opens_the_same_lease() {
+        let root = scratch("create-race");
+        let state = root.join("state.db");
+        let path = ServiceLease::path_for_state(&state).expect("lock path");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    open_shared_lease_file(&path).map(|_| ())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle
+                .join()
+                .unwrap()
+                .expect("a concurrent first creation is not reported as unsafe");
+        }
         let _ = fs::remove_dir_all(root);
     }
 

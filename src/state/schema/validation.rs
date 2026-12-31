@@ -90,7 +90,7 @@ pub(super) fn verify_path(
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if intent == OpenIntent::Reopen {
-                return Err(StateError::MissingParent {
+                return Err(StateError::DatabaseNotFound {
                     path: path.display().to_string(),
                 });
             }
