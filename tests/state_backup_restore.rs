@@ -612,6 +612,65 @@ fn a_restore_refuses_a_backup_with_invalid_product_state() {
 }
 
 #[test]
+fn a_restore_refuses_a_backup_with_invalid_convergence_state() {
+    for (column, value, expected) in [
+        (
+            "last_attempted_generation",
+            0_i64,
+            "invalid attempted generation",
+        ),
+        (
+            "last_converged_generation",
+            -1_i64,
+            "invalid converged generation",
+        ),
+    ] {
+        let temp = TempDir::new();
+        let (store, destination) = seed_and_backup(&temp, 2);
+        drop(store);
+
+        let connection = rusqlite_open(&destination);
+        connection
+            .execute(
+                &format!("UPDATE convergence_state SET {column} = ?1 WHERE singleton = 1"),
+                [value],
+            )
+            .unwrap();
+        drop(connection);
+
+        let target = TempDir::new();
+        let error = restore(&destination, target.db()).unwrap_err();
+        assert!(
+            matches!(error, StateError::Corrupt(message) if message == expected),
+            "restore must validate convergence state before promotion: {error:?}"
+        );
+        assert!(
+            !target.db().exists(),
+            "a refused restore must not install the target"
+        );
+    }
+}
+
+#[test]
+fn a_missing_restore_candidate_is_reported_as_not_found() {
+    let temp = TempDir::new();
+    let candidate = temp.path().join("absent.db");
+    let error = validate_candidate(&candidate).unwrap_err();
+    assert!(
+        matches!(error, StateError::DatabaseNotFound { .. }),
+        "a missing candidate must not be reported as a missing parent: {error:?}"
+    );
+
+    let target = TempDir::new();
+    let error = restore(&candidate, target.db()).unwrap_err();
+    assert!(
+        matches!(error, StateError::DatabaseNotFound { .. }),
+        "{error:?}"
+    );
+    assert!(!target.db().exists());
+}
+
+#[test]
 fn a_truncated_database_is_refused_by_the_integrity_check() {
     let temp = TempDir::new();
     let (store, destination) = seed_and_backup(&temp, 2);

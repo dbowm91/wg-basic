@@ -349,6 +349,11 @@ fn stage_restore(
     validate_desired_state(&persisted.state).map_err(StateError::Validation)?;
     let product = inspection.load_product()?;
     super::store::product::validate_product(&persisted.state, &product.state)?;
+    // Convergence evidence is not enforced by a CHECK constraint, so a tampered
+    // or partially written database could carry an untypable generation. Refuse
+    // it before promotion rather than installing a store whose convergence view
+    // cannot be read.
+    let _ = inspection.convergence()?;
     let metadata = inspection.installation_metadata()?;
     // The receipt describes the validated staged copy, not a path that could
     // have been re-read or replaced while the copy was made.
@@ -729,9 +734,13 @@ pub fn validate_candidate(candidate: &Path) -> Result<(), StateError> {
 
 /// Validates the candidate's path, ownership, permissions, and sidecars.
 fn verify_candidate_path(candidate: &Path) -> Result<(), StateError> {
-    let metadata = crate::state::privacy::inspect(candidate, current_uid()).map_err(|_| {
-        StateError::MissingParent {
-            path: candidate.display().to_string(),
+    let metadata = crate::state::privacy::inspect(candidate, current_uid()).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            StateError::DatabaseNotFound {
+                path: candidate.display().to_string(),
+            }
+        } else {
+            StateError::DatabaseOpenFailed
         }
     })?;
     if metadata.is_symlink {

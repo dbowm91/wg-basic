@@ -55,6 +55,13 @@ fn wal_carries_content(path: &Path) -> bool {
 }
 
 pub fn inspect_identity_readonly(path: &Path) -> Result<StateIdentity, StateError> {
+    inspect_identity_readonly_with_hook(path, || {})
+}
+
+fn inspect_identity_readonly_with_hook(
+    path: &Path,
+    after_read: impl FnOnce(),
+) -> Result<StateIdentity, StateError> {
     use sha2::Digest;
 
     // Portable: resolve macOS symlink components (`/var`, `/tmp`)
@@ -83,17 +90,18 @@ pub fn inspect_identity_readonly(path: &Path) -> Result<StateIdentity, StateErro
     }
     // An immutable read never creates a sidecar. A log carrying committed
     // transactions must still be observed through a normal read-only handle.
-    let connection = if wal_carries_content(&sidecar(&path, "-wal")) {
-        Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-    } else {
+    let immutable = !wal_carries_content(&sidecar(&path, "-wal"));
+    let connection = if immutable {
         Connection::open_with_flags(
             immutable_uri(&path)?,
             OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW
                 | OpenFlags::SQLITE_OPEN_URI,
+        )
+    } else {
+        Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
     }
     .map_err(|_| StateError::DatabaseOpenFailed)?;
@@ -122,7 +130,7 @@ pub fn inspect_identity_readonly(path: &Path) -> Result<StateIdentity, StateErro
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    Ok(StateIdentity {
+    let identity = StateIdentity {
         installation_id: metadata.installation_id.to_string(),
         schema_version,
         desired_generation: metadata.desired_generation.to_storage(),
@@ -131,7 +139,17 @@ pub fn inspect_identity_readonly(path: &Path) -> Result<StateIdentity, StateErro
             .values()
             .any(|enabled| *enabled),
         product_identity_sha256,
-    })
+    };
+    drop(connection);
+    // A writer that committed while the immutable read was in progress put
+    // its transactions in the WAL, which an immutable view cannot see.
+    if immutable {
+        after_read();
+        if wal_carries_content(&sidecar(&path, "-wal")) {
+            return Err(StateError::Busy);
+        }
+    }
+    Ok(identity)
 }
 
 /// Loads and validates one immutable SQLite snapshot without migrations,
@@ -308,10 +326,15 @@ fn verify_path_readonly(path: &Path) -> Result<(), StateError> {
             path: parent.display().to_string(),
         });
     }
-    let metadata =
-        crate::state::privacy::inspect(path, uid).map_err(|_| StateError::MissingParent {
-            path: path.display().to_string(),
-        })?;
+    let metadata = crate::state::privacy::inspect(path, uid).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            StateError::DatabaseNotFound {
+                path: path.display().to_string(),
+            }
+        } else {
+            StateError::DatabaseOpenFailed
+        }
+    })?;
     if metadata.is_symlink {
         return Err(StateError::DatabaseIsSymlink {
             path: path.display().to_string(),
@@ -591,6 +614,61 @@ mod tests {
         );
         crate::state::validate_candidate(&database)
             .expect("a clean database must remain a sidecar-free restore candidate");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_missing_database_is_reported_as_not_found() {
+        let directory = scratch_directory("wg-basic-diagnostic-missing");
+        fs::create_dir(&directory).unwrap();
+        crate::state::privacy::restrict_directory(&directory).unwrap();
+        let database = directory.join("state.db");
+
+        for error in [
+            inspect_readonly(&database).err().expect("inspection fails"),
+            inspect_identity_readonly(&database).expect_err("inspection fails"),
+        ] {
+            assert!(
+                matches!(error, StateError::DatabaseNotFound { .. }),
+                "a missing database must not be reported as a missing parent: {error:?}"
+            );
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn identity_inspection_detects_a_wal_created_during_an_immutable_read() {
+        let directory = scratch_directory("wg-basic-identity-wal-race");
+        fs::create_dir(&directory).unwrap();
+        crate::state::privacy::restrict_directory(&directory).unwrap();
+        let database = directory.join("state.db");
+        drop(crate::state::StateStore::initialize(&database).unwrap());
+
+        let wal = sidecar(&database, "-wal");
+        let shm = sidecar(&database, "-shm");
+        if !wal.exists() {
+            fs::write(&wal, b"").unwrap();
+        }
+        if !shm.exists() {
+            fs::write(&shm, [0u8; 32]).unwrap();
+        }
+        for path in [&wal, &shm] {
+            crate::state::privacy::restrict_secret(path).unwrap();
+        }
+        assert!(!wal_carries_content(&wal));
+        assert_eq!(wal.exists(), shm.exists());
+
+        let hook_ran = std::cell::Cell::new(false);
+        let error = inspect_identity_readonly_with_hook(&database, || {
+            hook_ran.set(true);
+            fs::write(&wal, [7u8; 64]).unwrap();
+        })
+        .unwrap_err();
+        assert!(hook_ran.get(), "the immutable branch must reach the hook");
+        assert!(
+            matches!(error, StateError::Busy),
+            "a WAL that gains content during the immutable read must be refused: {error:?}"
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 

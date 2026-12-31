@@ -205,8 +205,9 @@ verifies that an administrator's parent configuration actually attaches the
 anchor. It performs no I/O, spawns nothing, and mutates no host state; the
 live `pfctl` observation lives in `src/firewall/pfctl.rs`, whose observation
 half is strictly read-only. Every interface name a renderer would emit must
-be **one PF token** — one to fifteen bytes from `[A-Za-z0-9._-]`, and not
-`.` or `..`. A name PF would read as negation, a list, a quote, `;`, or `#`
+be **one PF token** — one to fifteen bytes from `[A-Za-z0-9._-]`, not `.`
+or `..`, and not the wildcard keyword `any` (case-insensitive). A name PF
+would read as negation, a list, a quote, `;`, `#`, or the wildcard keyword
 is refused before any rule text is produced and before any `pfctl` spawn;
 gateway apply returns the existing invalid-policy error and leaves the
 anchor file unchanged.

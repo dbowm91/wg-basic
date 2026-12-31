@@ -315,6 +315,9 @@ pub async fn run_publishing(
         }
     };
     let bound = handle.local_addr();
+    // Clones of the origin policy share the bound-port cell, so the API's
+    // service clone now generates share URLs with the real listener port.
+    config.origin.set_bound_port(bound.port());
     let (control, mut completion) = handle.into_parts();
 
     // 4. Report readiness, including the exposure mode an operator must be able

@@ -107,6 +107,22 @@ impl ManagedRuntime {
     }
 }
 
+/// Whether a receipt's interface and kernel device names are both valid.
+///
+/// A receipt naming an unparseable logical interface or a non-`utunN` /
+/// oversized device cannot be used by the firewall or ownership proof, so it is
+/// rejected on load and before it is written instead of being repaired by a
+/// guessed fallback.
+fn validate_runtime(runtime: &ManagedRuntime) -> Result<(), RegistryError> {
+    if runtime.interface_name().is_none()
+        || !is_utun_name(&runtime.utun_name)
+        || InterfaceName::new(runtime.utun_name.as_str()).is_err()
+    {
+        return Err(RegistryError::ReceiptRejected);
+    }
+    Ok(())
+}
+
 /// Why a managed-runtime receipt could not be used.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum RegistryError {
@@ -179,6 +195,7 @@ impl RuntimeRegistry {
                 continue;
             }
             let runtime = read_protected_receipt(&path)?;
+            validate_runtime(&runtime)?;
             if entries.contains_key(&runtime.interface)
                 || entries
                     .values()
@@ -261,6 +278,7 @@ impl RuntimeRegistry {
     /// limited to the identical owner; a conflicting receipt is refused so a
     /// reload cannot silently drop one of two claims.
     pub fn insert(&self, runtime: ManagedRuntime) -> Result<(), RegistryError> {
+        validate_runtime(&runtime)?;
         let name = receipt_name(&runtime.installation_id, &runtime.interface_id);
         let encoded = serde_json::to_vec_pretty(&runtime).map_err(|_| RegistryError::Io)?;
         let mut entries = self.entries.lock().map_err(|_| RegistryError::Io)?;
@@ -1562,6 +1580,59 @@ mod tests {
         let entries = registry.entries();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0], replacement);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_receipt_interface_and_tunnel_names_are_rejected() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = protected_registry_root("invalid-receipt");
+        let registry = RuntimeRegistry::open(&root).expect("open the registry");
+        let installation = InstallationId::new();
+
+        let mut bad_interface = receipt_runtime(installation, InterfaceId::new(), "bad/name");
+        assert!(matches!(
+            registry.insert(bad_interface.clone()),
+            Err(RegistryError::ReceiptRejected)
+        ));
+        bad_interface.interface = "..".to_owned();
+        assert!(matches!(
+            registry.insert(bad_interface),
+            Err(RegistryError::ReceiptRejected)
+        ));
+
+        for bad_utun in ["utun", "eth0", "utun123456789012"] {
+            let mut runtime = receipt_runtime(installation, InterfaceId::new(), "wg-ok");
+            runtime.utun_name = bad_utun.to_owned();
+            assert!(
+                matches!(
+                    registry.insert(runtime),
+                    Err(RegistryError::ReceiptRejected)
+                ),
+                "{bad_utun} must be rejected"
+            );
+        }
+        assert!(registry.entries().is_empty());
+
+        // A receipt persisted by an older build is validated on open too.
+        let persisted = receipt_runtime(installation, InterfaceId::new(), "wg-old");
+        let path = root.join(receipt_name(
+            &persisted.installation_id,
+            &persisted.interface_id,
+        ));
+        std::fs::write(&path, serde_json::to_vec(&persisted).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let opened = RuntimeRegistry::open(&root).expect("a valid receipt opens");
+        assert_eq!(opened.entries().len(), 1);
+
+        let mut invalid = persisted;
+        invalid.utun_name = "utun".to_owned();
+        std::fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(matches!(
+            RuntimeRegistry::open(&root),
+            Err(RegistryError::ReceiptRejected)
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

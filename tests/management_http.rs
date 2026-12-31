@@ -135,7 +135,8 @@ impl Harness {
             .runtime(config)
             .build()
             .expect("valid runtime config");
-        let mut api = api_for(client);
+        let origin = Arc::new(OriginPolicy::loopback_only("127.0.0.1:0".parse().unwrap()));
+        let mut api = api_for_with_origin(client, origin.clone());
         if let Some(limiter) = metrics_limiter {
             api = api.with_metrics_limiter(limiter);
         }
@@ -144,6 +145,7 @@ impl Harness {
             .await
             .expect("loopback bind succeeds");
         let addr = handle.local_addr();
+        origin.set_bound_port(addr.port());
         let (control, completion) = handle.into_parts();
 
         Self {
@@ -185,9 +187,16 @@ impl Harness {
 /// `tests/authenticated_api.rs` drives a saturated one on purpose.
 fn api_for(client: wg_basic::management::WorkerClient) -> AuthenticatedApi {
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    api_for_with_origin(client, Arc::new(OriginPolicy::loopback_only(bind)))
+}
+
+fn api_for_with_origin(
+    client: wg_basic::management::WorkerClient,
+    origin: Arc<OriginPolicy>,
+) -> AuthenticatedApi {
     AuthenticatedApi::new(
         client,
-        Arc::new(OriginPolicy::loopback_only(bind)),
+        origin,
         Arc::new(LoginLimiter::new(
             Bucket::per_second(1000, 1000),
             Bucket::per_second(1000, 1000),
@@ -1099,11 +1108,16 @@ async fn authenticated_product_crud_uses_generation_cas_and_reports_degraded_com
         )
         .build()
         .unwrap();
+    let origin_policy = Arc::new(OriginPolicy::loopback_only("127.0.0.1:0".parse().unwrap()));
     let handle = server
-        .start_with_service(ManagementService::new(api_for(client), false))
+        .start_with_service(ManagementService::new(
+            api_for_with_origin(client, origin_policy.clone()),
+            false,
+        ))
         .await
         .unwrap();
     let addr = handle.local_addr();
+    origin_policy.set_bound_port(addr.port());
     let host = addr.to_string();
     let origin = format!("http://{host}");
     let (control, mut completion) = handle.into_parts();
@@ -1265,6 +1279,14 @@ async fn authenticated_product_crud_uses_generation_cas_and_reports_degraded_com
     assert_eq!(link_response.header("cache-control"), Some("no-store"));
     let link: serde_json::Value = serde_json::from_str(&link_response.body).unwrap();
     let share_url = link["share_url"].as_str().unwrap();
+    let share_authority = share_url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap();
+    assert_eq!(
+        share_authority, host,
+        "share URL must name the real bound listener, not port 0: {share_url}"
+    );
     let (_, fragment) = share_url
         .split_once('#')
         .unwrap_or_else(|| panic!("share URL has no fragment: {share_url}"));

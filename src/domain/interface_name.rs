@@ -20,6 +20,9 @@ impl InterfaceName {
         if value.len() > 15 {
             return Err(InterfaceNameError::TooLong);
         }
+        if value == "." || value == ".." {
+            return Err(InterfaceNameError::ReservedName);
+        }
         if value.bytes().any(|b| {
             b == 0 || b.is_ascii_control() || b == b'/' || b == b':' || b.is_ascii_whitespace()
         }) {
@@ -65,6 +68,8 @@ pub enum InterfaceNameError {
         "interface name contains a forbidden control, whitespace, slash, colon, or NUL character"
     )]
     InvalidCharacter,
+    #[error("interface name must not be '.' or '..'")]
+    ReservedName,
 }
 
 #[cfg(test)]
@@ -88,6 +93,17 @@ mod tests {
         ] {
             assert!(InterfaceName::new(invalid).is_err(), "{invalid:?}");
         }
+        assert_eq!(
+            InterfaceName::new("."),
+            Err(InterfaceNameError::ReservedName)
+        );
+        assert_eq!(
+            InterfaceName::new(".."),
+            Err(InterfaceNameError::ReservedName)
+        );
+        // Dot-prefixed names remain valid; only the reserved dot components fail.
+        assert!(InterfaceName::new(".wg0").is_ok());
+        assert!(InterfaceName::new("wg.0").is_ok());
     }
 
     /// Darwin `utunN` names satisfy the same logical bounds, but they

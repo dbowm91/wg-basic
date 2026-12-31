@@ -123,10 +123,11 @@ plan. To perform the purge, repeat the command without `--dry-run`.
 Purge removes the retained `<state>.pre-restore` database and its
 `-wal`/`-shm` sidecars, plus any crash-left preserved recovery copy
 (`.state.db.pre-restore.prior.<uuid>` and its sidecars), migration snapshot
-partials, and updater staging files (`.wg-basic-update-<uuid>.db` and
-`.wg-basic-restore-<transaction-uuid>-<uuid>.db`), which the updater itself
-removes on every failure path. Every existing path is checked for regular-file
-ownership and private permissions before removal. Service and maintenance lock
+partials, legacy backup/restore staging artifacts, updater staging files
+(`.wg-basic-update-<uuid>.db` and `.wg-basic-restore-<transaction-uuid>-<uuid>.db`),
+and the `-wal`, `-shm`, or `-journal` SQLite sidecars of any staging artifact,
+which the updater itself removes on every failure path. Every existing path is
+checked for regular-file ownership and private permissions before removal. Service and maintenance lock
 files may remain after purge. Keeping them avoids locking a different inode if
 the state path is later recreated.
 

@@ -209,6 +209,16 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
     ffi::create_private_file(&path)
 }
 
+/// Creates a new private file whose handle permits other opens to share it.
+///
+/// Used for advisory lock files that a probe or nested maintenance lease must
+/// be able to open while the holding handle remains alive.
+pub fn create_private_file_shared(path: &Path) -> io::Result<File> {
+    let path =
+        path_string(path).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    ffi::create_private_file_shared(&path)
+}
+
 /// Atomically replaces `destination` with `source` on the same volume.
 ///
 /// Both paths are host paths the caller derived, never protocol input.
@@ -231,18 +241,23 @@ fn path_string(path: &Path) -> Result<String, SysError> {
 /// Advisory lock that the kernel releases when the handle closes, including
 /// on process death.
 pub struct FileLock {
-    _file: File,
+    file: File,
 }
 
 impl FileLock {
     pub fn try_exclusive(file: File) -> Result<Self, LockError> {
         ffi::lock_exclusive(&file).map_err(LockError::from_ffi)?;
-        Ok(Self { _file: file })
+        Ok(Self { file })
     }
 
     pub fn try_shared(file: File) -> Result<Self, LockError> {
         ffi::lock_shared(&file).map_err(LockError::from_ffi)?;
-        Ok(Self { _file: file })
+        Ok(Self { file })
+    }
+
+    /// The locked handle, for post-acquisition annotation by the lease owner.
+    pub fn file(&self) -> &File {
+        &self.file
     }
 }
 
@@ -369,13 +384,21 @@ pub fn remove_adapter(name: &str) -> Result<(), SysError> {
     ffi::remove_adapter(name)
 }
 
-fn validate_adapter_name(name: &str) -> Result<(), SysError> {
-    if name.is_empty()
-        || name.len() > 40
-        || !name
+/// Whether `name` is accepted by the Windows adapter create/open/remove
+/// boundary: non-empty, at most 40 bytes, and ASCII alphanumeric, `-`, or `_`.
+///
+/// Product setup checks this before committing durable state so an accepted
+/// logical interface name cannot fail only when the adapter is created.
+pub fn is_valid_adapter_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 40
+        && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-    {
+}
+
+fn validate_adapter_name(name: &str) -> Result<(), SysError> {
+    if !is_valid_adapter_name(name) {
         return Err(SysError::invalid("adapter name"));
     }
     Ok(())
@@ -632,6 +655,16 @@ pub fn account_in_administrators(account: &str) -> Result<bool, SysError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adapter_name_predicate_matches_the_ffi_boundary() {
+        assert!(is_valid_adapter_name("wg0"));
+        assert!(is_valid_adapter_name("wg-basic_1"));
+        assert!(!is_valid_adapter_name(""));
+        assert!(!is_valid_adapter_name("wg.0"));
+        assert!(!is_valid_adapter_name("wg 0"));
+        assert!(!is_valid_adapter_name(&"a".repeat(41)));
+    }
 
     #[test]
     fn foreign_service_names_are_refused_before_the_scm_is_called() {

@@ -96,6 +96,15 @@ pub(crate) fn create_secret_file(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Creates a new private file whose handle allows other opens to share it.
+///
+/// Advisory lock files need this because a probe or nested maintenance lease
+/// opens the same path while the creating handle is still held.
+#[cfg(windows)]
+pub(crate) fn create_shared_secret_file(path: &Path) -> io::Result<File> {
+    wg_basic_win32_sys::create_private_file_shared(path)
+}
+
 pub(crate) fn restrict_secret(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {

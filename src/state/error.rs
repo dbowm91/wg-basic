@@ -15,6 +15,9 @@ pub enum StateError {
     #[error("state parent directory {path} is missing")]
     MissingParent { path: String },
 
+    #[error("state database {path} does not exist")]
+    DatabaseNotFound { path: String },
+
     #[error("state parent directory {path} is not a real directory")]
     ParentNotDirectory { path: String },
 

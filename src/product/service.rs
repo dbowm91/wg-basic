@@ -435,6 +435,13 @@ impl<'a> ProductService<'a> {
             ));
         }
 
+        #[cfg(target_os = "windows")]
+        if !wg_basic_win32_sys::is_valid_adapter_name(interface_name.as_str()) {
+            return Err(ProductError::InvalidServerSetup(
+                "the interface name is not valid for the Windows WireGuard adapter",
+            ));
+        }
+
         let ipv4_prefix = match tunnel_prefix.network() {
             IpNet::V4(v4) => v4,
             IpNet::V6(_) => return Err(ProductError::Allocation(super::AllocationError::NotIpv4)),
@@ -1897,5 +1904,70 @@ impl ProductError {
                 StateError::Corrupt("a rejected client field reached the state transaction")
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_setup_tests {
+    use super::*;
+
+    #[test]
+    fn setup_rejects_an_adapter_invalid_interface_before_mutation() {
+        let root = std::env::temp_dir().join(format!(
+            "wg-basic-win-setup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("scratch directory");
+        crate::state::privacy::restrict_directory(&root).expect("private scratch directory");
+        let db = root.join("state.db");
+        drop(StateStore::initialize(&db).expect("fresh store"));
+        crate::management::set_password_at(&db, "admin", "an administrator password")
+            .expect("administrator provisioning");
+        let store = StateStore::open(&db).expect("reopen");
+        let principal = store.principals().expect("principals")[0].id;
+        let command = ServerSetupCommand {
+            principal_id: principal,
+            expected_generation: DesiredGeneration::default(),
+            interface_name: InterfaceName::new("wg.0").unwrap(),
+            tunnel_prefix: NetworkPrefix::new("10.8.0.0/24".parse().unwrap()),
+            ipv6_tunnel_prefix: None,
+            server_address: None,
+            ipv6_server_address: None,
+            listen_port: 51820,
+            advertised_endpoint: AdvertisedEndpoint::new("vpn.example.com", 51820).unwrap(),
+            egress_interface: "eth0".parse().unwrap(),
+            ipv4_forwarding_required: true,
+            ipv6_forwarding_required: false,
+            masquerade: true,
+            mode: None,
+            destination_prefixes: Vec::new(),
+            default_client_route_policy: ClientRoutePolicy::default(),
+        };
+        let error = ProductService::new(&store)
+            .setup_server(command)
+            .expect_err("a dot name is not a Windows adapter name");
+        assert!(
+            matches!(error, ProductError::InvalidServerSetup(_)),
+            "{error:?}"
+        );
+        assert!(store
+            .load()
+            .expect("load desired state")
+            .state
+            .interfaces
+            .is_empty());
+        assert!(store
+            .load_product()
+            .expect("load product state")
+            .state
+            .interfaces
+            .is_empty());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

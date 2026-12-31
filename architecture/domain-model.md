@@ -61,11 +61,12 @@ privileged side derives/verifies owner tags without opening the database.
 |---|---|
 | empty | `Empty` |
 | byte length > 15 | `TooLong` |
+| exactly `.` or `..` | `ReservedName` |
 | NUL, ASCII control, `/`, `:`, or ASCII whitespace anywhere | `InvalidCharacter` |
 
 Serde goes through `TryFrom<String>` / `Into<String>`, so deserialization
-validates. `"wg0"` and 15-char names pass; 16-char names and
-`"bad/name"`, `"bad:name"`, `"bad name"` fail.
+validates. `"wg0"` and 15-char names pass; 16-char names,
+`"."`, `".."`, and `"bad/name"`, `"bad:name"`, `"bad name"` fail.
 
 ### Prefixes and client addresses (`network.rs`)
 

@@ -114,8 +114,8 @@ impl FirewallService {
         wireguard_interface: &InterfaceName,
         policy: Option<&DesiredNetworkPolicy>,
     ) -> Result<FirewallPlanSummary, FirewallError> {
-        let (observed_ipv4_forwarding, observed_ipv6_forwarding) = host_forwarding_state();
         let Some(policy) = policy else {
+            let (observed_ipv4_forwarding, observed_ipv6_forwarding) = host_forwarding_state();
             let (actions, warnings) = self.release_plan(installation_id)?;
             return Ok(FirewallPlanSummary {
                 wireguard_interface: wireguard_interface.clone(),
@@ -130,6 +130,18 @@ impl FirewallService {
             });
         };
         policy.validate(wireguard_interface)?;
+        // A PF-operator or wildcard egress is invalid configuration for every
+        // mode that renders rules, not drift and not a missing tunnel. Refuse
+        // it before any host observation so apply never releases an anchor for
+        // a policy it cannot render.
+        if matches!(
+            policy.mode,
+            NetworkPolicyMode::Gateway | NetworkPolicyMode::RoutedLan
+        ) && !pf::is_pf_interface_token(policy.egress_interface.as_str())
+        {
+            return Err(FirewallError::InvalidPolicy);
+        }
+        let (observed_ipv4_forwarding, observed_ipv6_forwarding) = host_forwarding_state();
         match policy.mode {
             NetworkPolicyMode::HostOnly => {
                 let (actions, warnings) = self.release_plan(installation_id)?;
@@ -173,15 +185,17 @@ impl FirewallService {
                 let (actions, mut warnings) = self.release_plan(installation_id)?;
                 warnings.push(FirewallWarning::RoutedLanFilterIsOperatorManaged);
                 let device = self.tunnel_device(wireguard_interface);
+                let required_filter_rules = device
+                    .as_deref()
+                    .map(|device| render_routed_rules(policy, device))
+                    .transpose()?
+                    .unwrap_or_default();
                 let verdict = self.observe_routed_lan(installation_id, policy, device.as_deref());
                 Ok(FirewallPlanSummary {
                     wireguard_interface: wireguard_interface.clone(),
                     actions,
                     warnings,
-                    required_filter_rules: device
-                        .as_deref()
-                        .and_then(|device| render_routed_rules(policy, device).ok())
-                        .unwrap_or_default(),
+                    required_filter_rules,
                     routed_lan: Some(verdict),
                     gateway: None,
                     gateway_requires_nat: false,
@@ -221,7 +235,8 @@ impl FirewallService {
                         &mut actions,
                         &mut status,
                     )?;
-                    // The apply is what refuses. The plan only reports.
+                    // The plan reports a routed-LAN verdict; the apply refuses
+                    // any verdict that is not Ready.
                     let device = self.tunnel_device(wireguard_interface);
                     let verdict =
                         self.observe_routed_lan(installation_id, policy, device.as_deref());
@@ -337,6 +352,9 @@ impl FirewallService {
         policy: &DesiredNetworkPolicy,
         device: &str,
     ) -> Result<(), RoutedLanVerdict> {
+        let Some(tunnel) = tunnel_interface(device) else {
+            return Err(RoutedLanVerdict::TunnelUnavailable);
+        };
         let anchor = pf::anchor_name(installation_id);
         let observation = match pfctl::observe(&anchor) {
             Ok(observation) => observation,
@@ -357,11 +375,12 @@ impl FirewallService {
             &policy.source_prefixes,
             &policy.destination_prefixes,
             &policy.egress_interface,
-            &tunnel_interface(device),
+            &tunnel,
         ) {
             Ok(rules) => rules,
-            // A name that is not one PF token cannot match a rendered policy.
-            Err(_) => return Err(RoutedLanVerdict::FilterDrift),
+            // The plan already refuses a non-token egress; the only remaining
+            // render refusal here is a tunnel device PF cannot name.
+            Err(_) => return Err(RoutedLanVerdict::TunnelUnavailable),
         };
         if !pf::anchor_content_matches(content, &expected) {
             return Err(RoutedLanVerdict::FilterDrift);
@@ -678,11 +697,12 @@ fn render_routed_rules(
     policy: &DesiredNetworkPolicy,
     device: &str,
 ) -> Result<Vec<String>, FirewallError> {
+    let tunnel = tunnel_interface(device).ok_or(FirewallError::InvalidPolicy)?;
     Ok(pf::render_routed_policy(
         &policy.source_prefixes,
         &policy.destination_prefixes,
         &policy.egress_interface,
-        &tunnel_interface(device),
+        &tunnel,
     )
     .map_err(|_| FirewallError::InvalidPolicy)?
     .filter)
@@ -833,10 +853,11 @@ fn render_gateway_rules(
     policy: &DesiredNetworkPolicy,
     device: &str,
 ) -> Result<pf::PfRuleSet, FirewallError> {
+    let tunnel = tunnel_interface(device).ok_or(FirewallError::InvalidPolicy)?;
     pf::render_policy(
         &policy.source_prefixes,
         &policy.egress_interface,
-        &tunnel_interface(device),
+        &tunnel,
         policy.nat == NatMode::Masquerade,
     )
     .map_err(|_| FirewallError::InvalidPolicy)
@@ -854,8 +875,15 @@ enum AnchorRelease {
 }
 
 /// The interface name for a kernel tunnel device.
-fn tunnel_interface(device: &str) -> InterfaceName {
-    InterfaceName::new(device).unwrap_or_else(|_| InterfaceName::new("utun0").expect("static"))
+///
+/// A receipt may only name one `utunN` device that also fits `InterfaceName`.
+/// There is no fallback device: substituting `utun0` would bind rules to the
+/// wrong tunnel instead of reporting the receipt unavailable.
+fn tunnel_interface(device: &str) -> Option<InterfaceName> {
+    if !crate::wireguard::darwin::is_utun_name(device) {
+        return None;
+    }
+    InterfaceName::new(device).ok()
 }
 
 /// Refuses a policy whose families need forwarding the host does not have.
@@ -1112,6 +1140,68 @@ mod tests {
             .plan(installation(), &interface(), Some(&policy))
             .expect_err("the plan must also refuse a PF-operator egress");
         assert_eq!(plan_error, FirewallError::InvalidPolicy);
+        let apply_error = service
+            .apply(installation(), &interface(), Some(&policy))
+            .expect_err("the apply must refuse before releasing or spawning pfctl");
+        assert_eq!(apply_error, FirewallError::InvalidPolicy);
+    }
+
+    #[test]
+    fn routed_lan_refuses_pf_operator_and_wildcard_egress_before_release() {
+        for bad in ["!en0", "{en0,lo0}", "any", "ANY"] {
+            let service = FirewallService::new();
+            let mut policy = routed_lan_policy();
+            policy.egress_interface = InterfaceName::new(bad).unwrap();
+            assert_eq!(
+                service
+                    .plan(installation(), &interface(), Some(&policy))
+                    .unwrap_err(),
+                FirewallError::InvalidPolicy,
+                "plan must refuse {bad}"
+            );
+            assert_eq!(
+                service
+                    .apply(installation(), &interface(), Some(&policy))
+                    .unwrap_err(),
+                FirewallError::InvalidPolicy,
+                "apply must refuse {bad} before releasing the anchor"
+            );
+            assert_eq!(
+                render_routed_rules(&policy, "utun7"),
+                Err(FirewallError::InvalidPolicy),
+                "renderer must refuse {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_tunnel_devices_are_refused_without_a_utun0_fallback() {
+        let policy = routed_lan_policy();
+        let gateway = gateway_policy();
+        assert!(tunnel_interface("utun7").is_some());
+        assert!(tunnel_interface("not-a-tunnel").is_none());
+        assert_eq!(
+            render_gateway_rules(&gateway, "not-a-tunnel"),
+            Err(FirewallError::InvalidPolicy)
+        );
+        assert_eq!(
+            render_routed_rules(&policy, "not-a-tunnel"),
+            Err(FirewallError::InvalidPolicy)
+        );
+
+        let service = FirewallService::new();
+        assert_eq!(
+            service
+                .observe_operator_filter(installation(), &policy, "not-a-tunnel")
+                .unwrap_err(),
+            RoutedLanVerdict::TunnelUnavailable
+        );
+        assert_eq!(
+            service
+                .observe_gateway_state(installation(), &gateway, Some("not-a-tunnel"))
+                .unwrap_err(),
+            FirewallError::InvalidPolicy
+        );
     }
 
     #[test]

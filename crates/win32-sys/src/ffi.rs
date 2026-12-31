@@ -60,8 +60,9 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileAttributesW, LockFileEx, MoveFileExW, ReadFile, WriteFile, CREATE_NEW,
     FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -1004,13 +1005,25 @@ fn apply_sddl(path: &str, sddl: &str, owner_sid: &str) -> Result<(), SysError> {
 }
 
 pub fn create_private_file(path: &str) -> io::Result<File> {
+    create_private_file_with_share(path, 0)
+}
+
+/// Creates a new private file whose handle permits other opens to share it.
+///
+/// Lease lock files are opened by multiple processes (holder, probe, nested
+/// maintenance lease), so the creating handle must not deny sharing.
+pub fn create_private_file_shared(path: &str) -> io::Result<File> {
+    create_private_file_with_share(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+}
+
+fn create_private_file_with_share(path: &str, share_mode: u32) -> io::Result<File> {
     let path = win32_path(path);
     let path_w = wide(&path);
     unsafe {
         let handle = windows_sys::Win32::Storage::FileSystem::CreateFileW(
             path_w.as_ptr(),
             FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-            0,
+            share_mode,
             ptr::null(),
             CREATE_NEW,
             0x80, // FILE_ATTRIBUTE_NORMAL
@@ -3363,7 +3376,9 @@ mod tests {
         assert!(dacl_is_protected(SE_DACL_PROTECTED));
         assert!(!dacl_is_protected(0));
         assert!(owner_ace_grants_full_control(0, FILE_ALL_ACCESS));
-        assert!(owner_ace_grants_full_control(
+        assert!(owner_ace_grants_full_control(1, FILE_ALL_ACCESS));
+        // An inherit-only ACE does not grant access to the object itself.
+        assert!(!owner_ace_grants_full_control(
             u8::try_from(INHERIT_ONLY_ACE | 1).unwrap(),
             FILE_ALL_ACCESS
         ));

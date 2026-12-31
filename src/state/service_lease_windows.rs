@@ -105,7 +105,7 @@ fn lock_file(path: &Path, exclusive: bool, annotate: bool) -> Result<FileLock, L
 }
 
 fn try_lock(path: &Path, exclusive: bool, annotate: bool) -> Result<FileLock, LeaseError> {
-    let mut file = if path.exists() {
+    let file = if path.exists() {
         if !secret_file_owned_by_us(path) {
             return Err(LeaseError::Unsafe);
         }
@@ -113,29 +113,134 @@ fn try_lock(path: &Path, exclusive: bool, annotate: bool) -> Result<FileLock, Le
             .read(true)
             .write(true)
             .open(path)
-            .map_err(|_| LeaseError::Unsafe)?
+            .map_err(|error| {
+                // Another handle opened without share access denies the open
+                // itself; that is still a held lease, not an unsafe path.
+                if error.raw_os_error() == Some(32) {
+                    LeaseError::Busy
+                } else {
+                    LeaseError::Unsafe
+                }
+            })?
     } else {
-        privacy::create_secret_file(path).map_err(|_| LeaseError::Unsafe)?
+        privacy::create_shared_secret_file(path).map_err(|_| LeaseError::Unsafe)?
     };
-    if annotate {
-        file.set_len(0).map_err(|_| LeaseError::Io)?;
-        writeln!(
-            file,
-            "pid={} started={}",
-            std::process::id(),
-            crate::state::now_seconds()
-        )
-        .map_err(|_| LeaseError::Io)?;
-        file.flush().map_err(|_| LeaseError::Io)?;
-    }
     let locked = if exclusive {
         FileLock::try_exclusive(file)
     } else {
         FileLock::try_shared(file)
     };
-    match locked {
-        Ok(lock) => Ok(lock),
-        Err(WinLockError::Busy) => Err(LeaseError::Busy),
-        Err(WinLockError::Io) => Err(LeaseError::Io),
+    let lock = match locked {
+        Ok(lock) => lock,
+        Err(WinLockError::Busy) => return Err(LeaseError::Busy),
+        Err(WinLockError::Io) => return Err(LeaseError::Io),
+    };
+    // Annotation happens only after the lock is ours: a contender must not
+    // truncate or overwrite the holder's annotation before discovering Busy.
+    if annotate {
+        lock.file().set_len(0).map_err(|_| LeaseError::Io)?;
+        let mut writer = lock.file();
+        writeln!(
+            writer,
+            "pid={} started={}",
+            std::process::id(),
+            crate::state::now_seconds()
+        )
+        .map_err(|_| LeaseError::Io)?;
+        writer.flush().map_err(|_| LeaseError::Io)?;
+    }
+    Ok(lock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "wg-basic-win-lease-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).expect("scratch directory");
+        crate::state::privacy::restrict_directory(&root).expect("private scratch directory");
+        root
+    }
+
+    #[test]
+    fn lease_handles_are_shareable_and_nested_leases_obey_lock_modes() {
+        let root = scratch("modes");
+        let state = root.join("state.db");
+        let first = ServiceLease::acquire(&state).expect("first shared-access lease");
+        assert!(ServiceLease::is_held(&state).expect("probe can open the held lease"));
+        assert!(matches!(
+            ServiceLease::acquire(&state),
+            Err(LeaseError::Busy)
+        ));
+
+        let shared_one =
+            MaintenanceLease::shared(&state).expect("a shared maintenance lease nests");
+        let shared_two =
+            MaintenanceLease::shared(&state).expect("another shared maintenance lease nests");
+        assert!(matches!(
+            MaintenanceLease::exclusive(&state),
+            Err(LeaseError::Busy)
+        ));
+        drop(shared_one);
+        drop(shared_two);
+
+        let exclusive =
+            MaintenanceLease::exclusive(&state).expect("exclusive maintenance after shared drop");
+        assert!(matches!(
+            MaintenanceLease::shared(&state),
+            Err(LeaseError::Busy)
+        ));
+        drop(exclusive);
+
+        drop(first);
+        assert!(!ServiceLease::is_held(&state).expect("released lease is not held"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_contender_does_not_overwrite_the_holders_annotation() {
+        let root = scratch("annotation");
+        let state = root.join("state.db");
+        let first = ServiceLease::acquire(&state).expect("the first lease");
+        let path = ServiceLease::path_for_state(&state).expect("lock path");
+        let holder = first._file.file();
+
+        let mut reader = holder;
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        let mut annotation = String::new();
+        reader.read_to_string(&mut annotation).unwrap();
+        assert!(
+            annotation.starts_with("pid="),
+            "the holder wrote its annotation: {annotation:?}"
+        );
+
+        let mut writer = holder;
+        writer.set_len(0).unwrap();
+        writer.seek(SeekFrom::Start(0)).unwrap();
+        writer.write_all(b"sentinel").unwrap();
+        writer.flush().unwrap();
+
+        assert!(matches!(
+            ServiceLease::acquire(&state),
+            Err(LeaseError::Busy)
+        ));
+        let mut reader = holder;
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        let mut after = String::new();
+        reader.read_to_string(&mut after).unwrap();
+        assert_eq!(after, "sentinel", "contender truncated or rewrote the file");
+        assert!(fs::metadata(&path).expect("lock file exists").is_file());
+        drop(first);
+        let _ = fs::remove_dir_all(root);
     }
 }

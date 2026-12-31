@@ -3012,9 +3012,11 @@ fn purge_paths(state: &std::path::Path, schema_version: i64) -> Result<Vec<PathB
             source_schema,
         ));
     }
-    let parent = state
-        .parent()
-        .ok_or_else(|| "state path has no parent".to_owned())?;
+    let parent = match state.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        Some(_) => std::path::Path::new("."),
+        None => return Err("state path has no parent".to_owned()),
+    };
     let file_name = state
         .file_name()
         .ok_or_else(|| "state path has no file name".to_owned())?
@@ -3041,28 +3043,34 @@ fn purge_paths(state: &std::path::Path, schema_version: i64) -> Result<Vec<PathB
 ///
 /// Recognized structured forms: the legacy PID/UUID backup and restore names,
 /// the pre-migration snapshot partial (`state.db.pre-migration-v<N>.partial.<uuid>`),
-/// the preserved recovery copy (`.state.db.pre-restore.prior.<uuid>` and its
-/// `-wal`/`-shm` sidecars), and the updater's staged state copies
-/// (`.wg-basic-update-<uuid>.db` and `.wg-basic-restore-<uuid>-<uuid>.db`).
-/// Unstructured lookalikes stay unrecognized so purge refuses them rather than
-/// deleting an operator file.
+/// the preserved recovery copy (`.state.db.pre-restore.prior.<uuid>`), the
+/// updater's staged state copies (`.wg-basic-update-<uuid>.db` and
+/// `.wg-basic-restore-<uuid>-<uuid>.db`), and each of those bases with one
+/// trailing SQLite `-wal`, `-shm`, or `-journal` sidecar suffix. The directory
+/// scan passes the full entry path, so sidecars are removed as well.
+/// Unstructured lookalikes (including a double sidecar suffix) stay
+/// unrecognized so purge refuses them rather than deleting an operator file.
 fn is_staging_artifact_name(state_file_name: &str, entry_name: &str) -> bool {
+    let base = ["-wal", "-shm", "-journal"]
+        .iter()
+        .find_map(|suffix| entry_name.strip_suffix(suffix))
+        .unwrap_or(entry_name);
     let legacy = [
         format!(".{state_file_name}.backup."),
         format!(".{state_file_name}.restore."),
     ]
     .iter()
     .any(|prefix| {
-        entry_name.strip_prefix(prefix).is_some_and(|suffix| {
+        base.strip_prefix(prefix).is_some_and(|suffix| {
             (!suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()))
                 || uuid::Uuid::parse_str(suffix).is_ok()
         })
     });
     legacy
-        || is_pre_migration_partial_name(state_file_name, entry_name)
-        || is_preserved_prior_name(state_file_name, entry_name)
-        || is_update_staging_name(entry_name)
-        || is_restore_staging_name(entry_name)
+        || is_pre_migration_partial_name(state_file_name, base)
+        || is_preserved_prior_name(state_file_name, base)
+        || is_update_staging_name(base)
+        || is_restore_staging_name(base)
 }
 
 /// Whether a directory entry is a crash-left preserved recovery copy.
@@ -3073,14 +3081,9 @@ fn is_staging_artifact_name(state_file_name: &str, entry_name: &str) -> bool {
 /// those names behind.
 fn is_preserved_prior_name(state_file_name: &str, entry_name: &str) -> bool {
     let prefix = format!(".{state_file_name}.pre-restore.prior.");
-    let Some(rest) = entry_name.strip_prefix(&prefix) else {
-        return false;
-    };
-    let uuid = rest
-        .strip_suffix("-wal")
-        .or_else(|| rest.strip_suffix("-shm"))
-        .unwrap_or(rest);
-    uuid::Uuid::parse_str(uuid).is_ok()
+    entry_name
+        .strip_prefix(&prefix)
+        .is_some_and(|uuid| uuid::Uuid::parse_str(uuid).is_ok())
 }
 
 fn is_pre_migration_partial_name(state_file_name: &str, entry_name: &str) -> bool {
@@ -3389,18 +3392,30 @@ mod tests {
                 &format!(".state.db.restore.{suffix}")
             ));
         }
-        for accepted in [
+        for base in [
             format!("state.db.pre-migration-v1.partial.{uuid}"),
             format!(".state.db.pre-restore.prior.{uuid}"),
-            format!(".state.db.pre-restore.prior.{uuid}-wal"),
-            format!(".state.db.pre-restore.prior.{uuid}-shm"),
             format!(".wg-basic-update-{uuid}.db"),
             format!(".wg-basic-restore-{uuid}-{second_uuid}.db"),
+            format!(".state.db.backup.{uuid}"),
+            format!(".state.db.restore.{uuid}"),
+            ".state.db.backup.1234".to_owned(),
+            ".state.db.restore.1234".to_owned(),
         ] {
-            assert!(
-                is_staging_artifact_name("state.db", &accepted),
-                "{accepted}"
-            );
+            for sidecar in ["", "-wal", "-shm", "-journal"] {
+                let accepted = format!("{base}{sidecar}");
+                assert!(
+                    is_staging_artifact_name("state.db", &accepted),
+                    "{accepted}"
+                );
+            }
+            for double in ["-wal-wal", "-shm-shm", "-journal-journal"] {
+                let rejected = format!("{base}{double}");
+                assert!(
+                    !is_staging_artifact_name("state.db", &rejected),
+                    "{rejected} must not accept a double sidecar suffix"
+                );
+            }
         }
         for rejected in [
             ".state.db.backup.".to_owned(),
@@ -3454,6 +3469,24 @@ mod tests {
             }
         }
 
+        let restore_stage = root.join(format!(".state.db.restore.{}", uuid::Uuid::new_v4()));
+        let backup_stage = root.join(format!(".state.db.backup.{}", uuid::Uuid::new_v4()));
+        let pre_migration = root.join(format!(
+            "state.db.pre-migration-v1.partial.{}",
+            uuid::Uuid::new_v4()
+        ));
+        let updater = root.join(format!(".wg-basic-update-{}.db", uuid::Uuid::new_v4()));
+        for base in [&restore_stage, &backup_stage, &pre_migration, &updater] {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let mut name = base.as_os_str().to_os_string();
+                name.push(suffix);
+                let path = PathBuf::from(name);
+                std::fs::write(&path, b"secret state").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                expected.push(path);
+            }
+        }
+
         let paths = purge_paths(&state, 1).unwrap();
         for path in &expected {
             assert!(
@@ -3463,6 +3496,15 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn purge_paths_accepts_a_bare_relative_state_path() {
+        let paths = purge_paths(std::path::Path::new("state.db"), 1)
+            .expect("a bare relative state path resolves against the current directory");
+        assert!(paths.contains(&PathBuf::from("state.db")));
+        assert!(paths.contains(&PathBuf::from("state.db-wal")));
+        assert!(paths.contains(&PathBuf::from("state.db-shm")));
     }
 
     #[cfg(target_os = "linux")]

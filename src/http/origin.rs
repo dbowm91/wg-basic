@@ -31,7 +31,11 @@
 //! the operator has configured — which is why it needs an explicit acknowledgement
 //! flag rather than being merely permitted.
 
-use std::{fmt, net::IpAddr};
+use std::{
+    fmt,
+    net::IpAddr,
+    sync::{Arc, OnceLock},
+};
 
 /// How the listener is exposed, and therefore what origin is canonical.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -144,8 +148,16 @@ impl CanonicalOrigin {
         if host.is_empty() {
             return Err(OriginConfigError::NotAnAuthority(raw.to_owned()));
         }
+        // Equivalent IPv6 spellings name the same authority; store the
+        // canonical compressed form so Origin and Host normalization agree.
+        let host = match host.parse::<std::net::Ipv6Addr>() {
+            Ok(address) => address.to_string(),
+            Err(_) => host.to_ascii_lowercase(),
+        };
         let port = match port {
             Some(port) => port
+                .strip_suffix('.')
+                .unwrap_or(port)
                 .parse::<u16>()
                 .ok()
                 .filter(|port| *port > 0)
@@ -155,11 +167,7 @@ impl CanonicalOrigin {
                 OriginScheme::Http => 80,
             },
         };
-        Ok(Self {
-            scheme,
-            host: host.to_ascii_lowercase(),
-            port,
-        })
+        Ok(Self { scheme, host, port })
     }
 
     /// The `scheme://host[:port]` form, omitting the port when it is the default.
@@ -266,6 +274,9 @@ pub struct OriginPolicy {
     /// This is a test-and-integration affordance, not a production shape. The
     /// default bind is `127.0.0.1:8000`.
     port_is_ephemeral: bool,
+    /// The real port learned after an ephemeral listener binds, shared by
+    /// clones of this policy. Once set, generated URLs use it instead of `:0`.
+    bound_port: Arc<OnceLock<u16>>,
 }
 
 /// Whether `host` names an allowed host with any well-formed port spelled.
@@ -322,9 +333,26 @@ fn strip_host_port(host: &str) -> Option<String> {
 }
 
 impl OriginPolicy {
+    /// Records the real listener port once an ephemeral bind has completed.
+    ///
+    /// A fixed bind already knows its port, and port 0 is not a usable
+    /// listener, so both are ignored. The value is shared through clones of
+    /// this policy, including the clone held by the HTTP service.
+    pub fn set_bound_port(&self, port: u16) {
+        if self.port_is_ephemeral && port != 0 {
+            let _ = self.bound_port.set(port);
+        }
+    }
+
     /// The configured canonical origin used to construct same-origin share URLs.
     pub fn canonical_origin(&self) -> String {
-        self.canonical.as_header_value()
+        let mut canonical = self.canonical.clone();
+        if self.port_is_ephemeral {
+            if let Some(port) = self.bound_port.get() {
+                canonical.port = *port;
+            }
+        }
+        canonical.as_header_value()
     }
 
     /// Builds the default policy: loopback only, `http://127.0.0.1:<port>`.
@@ -345,6 +373,7 @@ impl OriginPolicy {
             canonical,
             exposure: ExposureMode::LoopbackOnly,
             port_is_ephemeral: bind.port() == 0,
+            bound_port: Arc::new(OnceLock::new()),
         }
     }
 
@@ -372,6 +401,7 @@ impl OriginPolicy {
             canonical,
             exposure: ExposureMode::LoopbackOnly,
             port_is_ephemeral: false,
+            bound_port: Arc::new(OnceLock::new()),
         })
     }
 
@@ -394,6 +424,7 @@ impl OriginPolicy {
             canonical,
             exposure: ExposureMode::AcknowledgedOffHost,
             port_is_ephemeral: false,
+            bound_port: Arc::new(OnceLock::new()),
         })
     }
 
@@ -538,16 +569,21 @@ fn allowed_hosts_for(canonical: &CanonicalOrigin, extra_loopback: &[&str]) -> Ve
 ///
 /// Lowercases and strips a DNS trailing dot from the host name, because
 /// `vpn.example.com.` and `vpn.example.com` are the same name to DNS and a
-/// browser may send either. It deliberately does **not** strip a port or a
-/// bracket: those change which origin is being addressed and must be compared,
-/// so a trailing dot before an explicit port is stripped from the host part
-/// while the port survives. A trailing dot after the port itself
-/// (`127.0.0.1:8000.` or `[::1]:8000.`) is stripped too.
+/// browser may send either. An IPv6 bracket literal is compressed to its
+/// canonical form so equivalent spellings compare equal. It deliberately does
+/// **not** strip a port or a bracket: those change which origin is being
+/// addressed and must be compared, so a trailing dot before an explicit port
+/// is stripped from the host part while the port survives. A trailing dot
+/// after the port itself (`127.0.0.1:8000.` or `[::1]:8000.`) is stripped
+/// too.
 pub(crate) fn normalize_host(host: &str) -> String {
     let trimmed = host.trim();
     if trimmed.starts_with('[') {
         if let Some(end) = trimmed.find(']') {
-            let literal = trimmed[..=end].to_ascii_lowercase();
+            let literal = match trimmed[1..end].parse::<std::net::Ipv6Addr>() {
+                Ok(address) => format!("[{}]", address),
+                Err(_) => trimmed[..=end].to_ascii_lowercase(),
+            };
             let after = &trimmed[end + 1..];
             if after.is_empty() {
                 return literal;
@@ -709,6 +745,61 @@ mod tests {
         assert_eq!(parsed.host, "::1");
         assert_eq!(parsed.port, 8000);
         assert_eq!(parsed.as_header_value(), "http://[::1]:8000");
+    }
+
+    #[test]
+    fn equivalent_ipv6_spellings_canonicalize_for_origin_and_host() {
+        let expanded = "http://[2001:0DB8:0000:0000:0000:0000:0000:0001]:8000";
+        let compressed = "http://[2001:db8::1]:8000";
+        let parsed = CanonicalOrigin::parse(expanded).unwrap();
+        assert_eq!(parsed.host, "2001:db8::1");
+        assert_eq!(parsed.as_header_value(), compressed);
+        assert_eq!(
+            normalize_host("[2001:0DB8:0000:0000:0000:0000:0000:0001]:8000"),
+            "[2001:db8::1]:8000"
+        );
+
+        let routable: SocketAddr = "0.0.0.0:8000".parse().unwrap();
+        let policy = OriginPolicy::acknowledged_off_host(routable, compressed).unwrap();
+        assert!(policy.accepts_host("[2001:0DB8:0000:0000:0000:0000:0000:0001]:8000"));
+        assert!(policy.accepts_origin(expanded));
+    }
+
+    #[test]
+    fn a_trailing_dot_after_a_port_is_accepted_by_origin_and_host_alike() {
+        let policy = OriginPolicy::loopback_only(bind(8000));
+        assert!(policy.accepts_host("127.0.0.1:8000."));
+        assert!(policy.accepts_origin("http://127.0.0.1:8000."));
+        assert_eq!(
+            CanonicalOrigin::parse("http://127.0.0.1:8000.")
+                .unwrap()
+                .as_header_value(),
+            "http://127.0.0.1:8000"
+        );
+        assert_eq!(
+            CanonicalOrigin::parse("http://[::1]:8000.")
+                .unwrap()
+                .as_header_value(),
+            "http://[::1]:8000"
+        );
+        assert!(CanonicalOrigin::parse("http://127.0.0.1:8000..").is_err());
+    }
+
+    #[test]
+    fn an_ephemeral_origin_uses_the_bound_port_once_known() {
+        let policy = OriginPolicy::loopback_only(bind(0));
+        assert_eq!(policy.canonical_origin(), "http://127.0.0.1:0");
+        policy.set_bound_port(0);
+        assert_eq!(policy.canonical_origin(), "http://127.0.0.1:0");
+        policy.set_bound_port(45123);
+        assert_eq!(policy.canonical_origin(), "http://127.0.0.1:45123");
+        let clone = policy.clone();
+        assert_eq!(clone.canonical_origin(), "http://127.0.0.1:45123");
+        assert!(clone.accepts_host("127.0.0.1:45123"));
+
+        let fixed = OriginPolicy::loopback_only(bind(8000));
+        fixed.set_bound_port(45123);
+        assert_eq!(fixed.canonical_origin(), "http://127.0.0.1:8000");
     }
 
     #[test]

@@ -57,9 +57,16 @@ pub struct PfRuleSet {
 /// PF treats `!` as negation and `{a,b}` as a list. A stored [`InterfaceName`]
 /// may still contain those characters; this predicate is the firewall-side
 /// refusal so a legal stored name cannot widen a rendered rule into a second
-/// grammar. One to fifteen bytes from `[A-Za-z0-9._-]`, and not `.` or `..`.
+/// grammar or turn `on <name>` into the PF wildcard `any`. One to fifteen
+/// bytes from `[A-Za-z0-9._-]`, and not `.`, `..`, or `any`
+/// (case-insensitive).
 pub fn is_pf_interface_token(name: &str) -> bool {
-    if name.is_empty() || name.len() > 15 || name == "." || name == ".." {
+    if name.is_empty()
+        || name.len() > 15
+        || name == "."
+        || name == ".."
+        || name.eq_ignore_ascii_case("any")
+    {
         return false;
     }
     name.bytes()
@@ -879,6 +886,8 @@ mod tests {
             "en0#",
             ".",
             "..",
+            "any",
+            "ANY",
             "",
             "en0 en1",
             "en0/1",
@@ -897,7 +906,7 @@ mod tests {
         let tunnel: crate::domain::InterfaceName = "utun4".parse().unwrap();
         let sources = vec!["10.8.0.0/24".parse().unwrap()];
         let destinations = vec!["192.168.9.0/24".parse().unwrap()];
-        for bad in ["!en0", "{en0,lo0}", "en0\"", "en0;", "en0#"] {
+        for bad in ["!en0", "{en0,lo0}", "en0\"", "en0;", "en0#", "any", "ANY"] {
             let egress: crate::domain::InterfaceName = bad.parse().unwrap();
             assert_eq!(
                 render_policy(&sources, &egress, &tunnel, true),
@@ -911,8 +920,8 @@ mod tests {
             );
         }
         for bad in [".", ".."] {
-            // `.` and `..` are refused by the token rule even though
-            // `InterfaceName` would accept them as ordinary strings.
+            // The token predicate stays independently strict for legacy names
+            // even though `InterfaceName` also rejects these components.
             assert!(!is_pf_interface_token(bad));
         }
         let egress: crate::domain::InterfaceName = "en0".parse().unwrap();
